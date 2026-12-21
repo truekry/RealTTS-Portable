@@ -46,6 +46,20 @@
     return `${v.toFixed(2).replace(".", ",")} s`;
   }
 
+  // Server offsets count Python code points; JS string indices count UTF-16 units (non-BMP = 2).
+  function cpToUtf16(text, base, offset) {
+    const cp = Number(offset) || 0;
+    if (cp <= 0 || base < 0 || base > text.length) return base + cp;
+    let index = base;
+    let remaining = cp;
+    while (remaining > 0 && index < text.length) {
+      const code = text.charCodeAt(index);
+      index += code >= 0xD800 && code <= 0xDBFF && index + 1 < text.length ? 2 : 1;
+      remaining -= 1;
+    }
+    return index;
+  }
+
   // Returns the character range to highlight in the editor, or null when it cannot be located.
   function highlightRange(full, meta, highlightFull, highlightBase) {
     if (!meta) return null;
@@ -53,8 +67,9 @@
     let start = 0;
     let end = 0;
     if (full === highlightFull) {
-      start = Number(highlightBase) + Number(meta.start);
-      end = Number(highlightBase) + Number(meta.end);
+      const base = Number(highlightBase) || 0;
+      start = cpToUtf16(full, base, meta.start);
+      end = cpToUtf16(full, base, meta.end);
     } else if (meta.text) {
       const found = full.indexOf(String(meta.text));
       if (found < 0) return null;
@@ -68,5 +83,31 @@
     return { start, end };
   }
 
-  return { decodePcmBase64, isTextFile, formatBytes, formatSeconds, highlightRange };
+  // Stable part of a voice id across languages: "clone:<id>:<lang>" / "design:<id>:<lang>" -> "clone:<id>".
+  function voiceIdentity(voiceId) {
+    const id = String(voiceId || "");
+    if (!id.startsWith("clone:") && !id.startsWith("design:")) return "";
+    const last = id.lastIndexOf(":");
+    return last > id.indexOf(":") ? id.slice(0, last) : "";
+  }
+
+  // Picks the voice for a new language: same clone/design identity, then same speaker, then first voice.
+  function nextVoiceForLanguage(voices, currentVoiceId, language) {
+    const all = Array.isArray(voices) ? voices : [];
+    const inLang = all.filter((v) => v && v.language === language);
+    if (!inLang.length) return null;
+    const current = all.find((v) => v && v.id === currentVoiceId) || null;
+    const identity = voiceIdentity(current ? current.id : currentVoiceId);
+    if (identity) {
+      const match = inLang.find((v) => voiceIdentity(v.id) === identity);
+      if (match) return match;
+    }
+    if (current && current.speaker) {
+      const match = inLang.find((v) => v.speaker === current.speaker);
+      if (match) return match;
+    }
+    return inLang[0];
+  }
+
+  return { decodePcmBase64, isTextFile, formatBytes, formatSeconds, highlightRange, nextVoiceForLanguage };
 });

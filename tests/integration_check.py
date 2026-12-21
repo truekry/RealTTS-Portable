@@ -213,18 +213,6 @@ class Pull:
 
 
 def activate(api: Api, model_id: str, timeout: float = 120.0) -> dict | None:
-    snap = api.state()
-    if snap["active_model"] == model_id and snap["loaded_model"] != model_id:
-        # Workaround (App-Bug, gemeldet): activate_model() ist ein No-Op, wenn das Modell laut
-        # settings.json bereits aktiv, aber noch nicht geladen ist. Einmal auf ein anderes
-        # installiertes Modell wechseln, damit die eigentliche Aktivierung Piper DE lädt.
-        other = next((m["id"] for m in snap["models"]
-                      if m["installed"] and m["id"] != model_id and m["engine"] == "piper"), None)
-        if other:
-            print(f"  Hinweis: {model_id} ist bereits aktiv, aber nicht geladen; wechsle kurz auf {other}", flush=True)
-            api.post("/api/models/activate", {"model_id": other}, expect_error=False)
-            api.wait(lambda s: s["state"] == "idle" and s["loaded_model"] == other, 60.0,
-                     f"Zwischenmodell {other} geladen")
     started = time.perf_counter()
     status, payload = api.post("/api/models/activate", {"model_id": model_id}, expect_error=False)
     snap = api.wait(

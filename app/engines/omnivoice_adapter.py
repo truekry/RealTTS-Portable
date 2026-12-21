@@ -36,6 +36,7 @@ _CREATE_NO_WINDOW = 0x08000000
 _GPU_CRASH_CODES = {0xC0000005, 0xC0000409, 0xC0000374}
 _CANCEL_POLL = 0.05
 _SERVER_READY_TIMEOUT = 30.0
+_RUN_TIMEOUT = 120.0
 
 
 def _is_native_crash(returncode: int) -> bool:
@@ -134,6 +135,9 @@ class OmniVoiceAdapter(TTSEngine):
         self._server_log = None
         self._server_voices: dict[str, str] = {}
         self._server_voice_cache: dict[tuple, str] = {}
+        self._root: Path | None = None
+        self._server_active = False
+        self._server_dirty = False
 
     # -- voices ----------------------------------------------------------------
     def list_voices(self) -> list[Voice]:
@@ -192,8 +196,11 @@ class OmniVoiceAdapter(TTSEngine):
         server_rel = self._omni.get("server_binary")
         server = (root / server_rel).resolve() if server_rel else binary.with_name("tts-server-windows-x86_64.exe")
         self._server_binary = server if server.is_file() else None
+        self._root = root
         self._loaded = True
         started = self._start_server(root)
+        self._server_active = started
+        self._server_dirty = False
         logging.info(
             "OmniVoice geladen (GGUF, %s, %s)", base.name,
             "Resident-Server" if started else "CLI-Fallback",
@@ -284,6 +291,24 @@ class OmniVoiceAdapter(TTSEngine):
             except OSError:
                 pass
 
+    def _ensure_server(self) -> None:
+        """Restart a resident server that was terminated to abort a cancelled request."""
+        if not self._server_dirty:
+            return
+        self._server_dirty = False
+        if not self._server_active or self._root is None:
+            return
+        logging.info("OmniVoice-Resident-Server nach Abbruch neu starten")
+        self._server_active = self._start_server(self._root)
+
+    def _abort_server(self) -> None:
+        """Terminate the resident server to abort in-flight inference (no native cancel)."""
+        if self._server_proc is None and self._server_port is None:
+            return
+        logging.info("OmniVoice-Anfrage abgebrochen; Resident-Server wird beendet.")
+        self._server_dirty = True
+        self._stop_server()
+
     def _http(self, method: str, path: str, payload: dict | None, timeout: float) -> bytes:
         port = self._server_port
         if port is None or self._server_proc is None or self._server_proc.poll() is not None:
@@ -323,6 +348,7 @@ class OmniVoiceAdapter(TTSEngine):
                 break
             except queue.Empty:
                 if cancel is not None and cancel.is_set():
+                    self._abort_server()
                     return None
                 if cancel is None:
                     continue
@@ -347,6 +373,7 @@ class OmniVoiceAdapter(TTSEngine):
         if voice.ref_audio and not Path(voice.ref_audio).is_file():
             raise EngineError("Die Referenz-Audiodatei der gewählten Stimme fehlt.")
         seed = self._seed_for(voice)
+        self._ensure_server()
 
         if self._server_port is not None and self._server_proc is not None and self._server_proc.poll() is None:
             yielded = False
@@ -506,6 +533,7 @@ class OmniVoiceAdapter(TTSEngine):
         with self._procs_lock:
             self._procs.append(proc)
         out_q: "queue.Queue[bytes | None]" = queue.Queue()
+        deadline = time.monotonic() + _RUN_TIMEOUT
         err_buf = bytearray()
         err_lock = threading.Lock()
 
@@ -536,11 +564,13 @@ class OmniVoiceAdapter(TTSEngine):
 
             buffer = bytearray()
             header_done = False
-            yielded_any = False
             while True:
                 if cancel.is_set():
                     _terminate(proc)
                     return
+                if time.monotonic() >= deadline:
+                    _terminate(proc)
+                    raise _RunError(self._timeout_error())
                 try:
                     item = out_q.get(timeout=_CANCEL_POLL)
                 except queue.Empty:
@@ -559,18 +589,30 @@ class OmniVoiceAdapter(TTSEngine):
                 while len(buffer) >= 4800:
                     chunk = bytes(buffer[:4800])
                     del buffer[:4800]
-                    yielded_any = True
+                    paused = time.monotonic()
                     yield AudioChunk(pcm=chunk, sample_rate=_SAMPLE_RATE)
+                    # Playback backpressure is not synthesis time.
+                    deadline += time.monotonic() - paused
             if header_done and len(buffer) >= 2:
                 usable = len(buffer) - (len(buffer) % 2)
                 if usable:
-                    yielded_any = True
+                    paused = time.monotonic()
                     yield AudioChunk(pcm=bytes(buffer[:usable]), sample_rate=_SAMPLE_RATE)
+                    deadline += time.monotonic() - paused
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate(proc)
+                raise _RunError(self._timeout_error())
             try:
-                proc.wait(timeout=15)
+                proc.wait(timeout=min(15.0, remaining))
             except subprocess.TimeoutExpired:
                 _terminate(proc)
-                proc.wait(timeout=5)
+                if time.monotonic() >= deadline:
+                    raise _RunError(self._timeout_error()) from None
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
             t_err.join(timeout=2)
             rc = proc.returncode
             if cancel.is_set():
@@ -579,9 +621,7 @@ class OmniVoiceAdapter(TTSEngine):
                 message = self._clean_error(err_buf.decode("utf-8", "replace"))
                 if _is_native_crash(rc):
                     raise _GpuCrash(message or f"Exit-Code {rc}")
-                if not yielded_any:
-                    raise _RunError(self._friendly_error(message, rc))
-                logging.warning("OmniVoice endete mit Code %s nach Teil-Audio: %s", rc, message[-300:])
+                raise _RunError(self._friendly_error(message, rc))
         finally:
             if proc.poll() is None:
                 _terminate(proc)
@@ -614,6 +654,10 @@ class OmniVoiceAdapter(TTSEngine):
             pos += 8 + size + (size & 1)
             if pos > 1024 * 1024:
                 raise _RunError("OmniVoice-WAV-Kopf ist unerwartet groß.")
+
+    @staticmethod
+    def _timeout_error() -> str:
+        return f"OmniVoice-Synthese hat das Zeitlimit von {_RUN_TIMEOUT:g} Sekunden überschritten."
 
     @staticmethod
     def _clean_error(text: str) -> str:
@@ -649,3 +693,6 @@ class OmniVoiceAdapter(TTSEngine):
         self._stop_server()
         self._loaded = False
         self._binary = self._base = self._tokenizer = None
+        self._root = None
+        self._server_active = False
+        self._server_dirty = False

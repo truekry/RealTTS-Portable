@@ -71,6 +71,19 @@ Close RealTTS Portable, then double-click `Update.bat` (or run `Update.bat --che
 - Preserves `config/config.yaml`, `config/settings.json`, `config/access_token.txt`, `voices/`, `models/`, `logs/`, `cache/`, `python_embeded/`, and `.git/`.
 - Requires an internet connection; `--check` only reports the remote commit and the list of changed managed files and never modifies files.
 
+### Creating a clean release package
+
+Do not zip the release folder directly: after the first start it contains local runtime data such as `config/access_token.txt`, `config/settings.json`, `logs/`, saved voices in `voices/`, and downloaded models in `models/`.
+
+Build a clean release folder from the Git-tracked files plus `python_embeded` (runtime data, secrets, settings, logs, cache, model and voice files are excluded; tracked `.gitkeep` files and `config/models.json` / `config/config.yaml` are kept; a fresh `.realtts-commit` from the current Git `HEAD` is written for the updater):
+
+```powershell
+python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.1
+python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.1 --zip
+```
+
+The target folder must not exist as a non-empty directory, and the source folder is never modified or deleted. If this folder has already been copied or shared with its runtime data, rotate the access token: delete `config/access_token.txt` (and clear any fixed `access-token` in `config/config.yaml`) so a new token is generated on the next start.
+
 ### Server mode (LAN)
 
 Edit `config/config.yaml`:
@@ -101,6 +114,7 @@ Other PCs open the address shown in the console (`http://<host>:8765/?token=…`
 RealTTS-Portable/
 ├─ Start.bat                  # Launcher for the portable Python runtime
 ├─ Update.bat                 # Separate updater launcher (checks GitHub main)
+├─ package_release.py         # Builds a clean release folder/zip from Git files + python_embeded
 ├─ app/
 │  ├─ main.py                 # Local HTTP server + browser UI launcher
 │  ├─ update.py               # GitHub source updater (stdlib only)
@@ -126,6 +140,8 @@ python_embeded\python.exe tests\test_core.py
 python_embeded\python.exe tests\test_web.py
 python_embeded\python.exe tests\test_omnivoice.py
 python_embeded\python.exe tests\test_update.py
+python_embeded\python.exe tests\test_main.py
+python_embeded\python.exe tests\test_package_release.py
 node --test tests\test_helpers.js
 ```
 

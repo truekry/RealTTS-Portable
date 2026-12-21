@@ -5,7 +5,9 @@
       "id": "piper-de-kerstin-medium",
       "engine": "piper",
       "name": "Piper – Kerstin (Deutsch)",
+      "name_en": "Piper – Kerstin (German)",
       "description": "Schnelle lokale Sprachausgabe auf der CPU. Eine Stimme, 22,05 kHz.",
+      "description_en": "Fast local speech output on the CPU. One voice, 22.05 kHz.",
       "languages": [
         "de"
       ],
@@ -55,7 +57,9 @@
       "id": "qwen3-tts-0.6b-customvoice-q8",
       "engine": "qwen",
       "name": "Qwen3-TTS 0.6B CustomVoice (Q8_0)",
+      "name_en": "Qwen3-TTS 0.6B CustomVoice (Q8_0)",
       "description": "Kompaktes, natürliches und mehrsprachiges Qwen3-TTS-Modell mit 9 benannten Stimmen. Läuft auf einer NVIDIA-GPU (CUDA 12).",
+      "description_en": "Compact, natural, multilingual Qwen3-TTS model with 9 named voices. Runs on an NVIDIA GPU (CUDA 12).",
       "languages": [
         "de",
         "en",
@@ -204,7 +208,9 @@
       "id": "qwen3-tts-1.7b-customvoice-q4",
       "engine": "qwen",
       "name": "Qwen3-TTS 1.7B CustomVoice (Q4_K_M)",
+      "name_en": "Qwen3-TTS 1.7B CustomVoice (Q4_K_M)",
       "description": "Größeres, natürlicheres Qwen3-TTS mit 1,7 Mrd. Parametern (Q4_K_M), 9 benannten Stimmen und optionalen Stil-Anweisungen. Platzsparende Quantisierung für 6-GB-GPUs.",
+      "description_en": "Larger, more natural Qwen3-TTS with 1.7 billion parameters (Q4_K_M), 9 named voices and optional style instructions. Space-saving quantization for 6 GB GPUs.",
       "languages": [
         "de",
         "en",
@@ -361,7 +367,9 @@
       "id": "qwen3-tts-1.7b-customvoice-q8",
       "engine": "qwen",
       "name": "Qwen3-TTS 1.7B CustomVoice (Q8_0)",
+      "name_en": "Qwen3-TTS 1.7B CustomVoice (Q8_0)",
       "description": "Größeres, natürlicheres Qwen3-TTS mit 1,7 Mrd. Parametern in höherer Q8_0-Qualität, 9 Stimmen und optionalen Stil-Anweisungen.",
+      "description_en": "Larger, more natural Qwen3-TTS with 1.7 billion parameters in higher Q8_0 quality, 9 voices and optional style instructions.",
       "languages": [
         "de",
         "en",
@@ -518,7 +526,9 @@
       "id": "qwen3-tts-1.7b-voicedesign-q4",
       "engine": "qwen",
       "name": "Qwen3-TTS 1.7B VoiceDesign (Q4_K_M)",
+      "name_en": "Qwen3-TTS 1.7B VoiceDesign (Q4_K_M)",
       "description": "Erzeugt eine Stimme allein aus einer Textbeschreibung (z. B. „warme weibliche Erzählstimme“). 1,7 Mrd. Parameter, Q4_K_M, 10 Sprachen.",
+      "description_en": "Creates a voice from a text description alone (e.g. “warm female narrator voice”). 1.7 billion parameters, Q4_K_M, 10 languages.",
       "languages": [
         "de",
         "en",
@@ -638,7 +648,9 @@
       "id": "qwen3-tts-1.7b-base-q4",
       "engine": "qwen",
       "name": "Qwen3-TTS 1.7B Base (Q4_K_M, Voice Cloning)",
+      "name_en": "Qwen3-TTS 1.7B Base (Q4_K_M, Voice Cloning)",
       "description": "1,7-Mrd.-Parameter-Basismodell für Voice Cloning: eigene Referenzstimme (WAV/FLAC/OGG) hochladen, optional mit Transkript für höhere Ähnlichkeit.",
+      "description_en": "1.7-billion-parameter base model for voice cloning: upload your own reference voice (WAV/FLAC/OGG), optionally with a transcript for higher similarity.",
       "languages": [
         "de",
         "en",
@@ -750,7 +762,9 @@
       "id": "piper-de-thorsten",
       "engine": "piper",
       "name": "Piper – Thorsten (Deutsch, high)",
+      "name_en": "Piper – Thorsten (German, high)",
       "description": "Schnelle lokale Sprachausgabe auf der CPU mit Piper (Deutsch, Qualität high, 22,05 kHz, Einzelstimme).",
+      "description_en": "Fast local speech output on the CPU with Piper (German, high quality, 22.05 kHz, single voice).",
       "languages": [
         "de"
       ],
@@ -800,7 +814,9 @@
       "id": "piper-en-us-kristin",
       "engine": "piper",
       "name": "Piper – Kristin (Englisch (US), medium)",
+      "name_en": "Piper – Kristin (English (US), medium)",
       "description": "Schnelle lokale Sprachausgabe auf der CPU mit Piper (Englisch (US), Qualität medium, 22,05 kHz, Einzelstimme).",
+      "description_en": "Fast local speech output on the CPU with Piper (English (US), medium quality, 22.05 kHz, single voice).",
       "languages": [
         "en"
       ],
@@ -850,7 +866,9 @@
       "id": "piper-en-us-joe",
       "engine": "piper",
       "name": "Piper – Joe (Englisch (US), medium)",
+      "name_en": "Piper – Joe (English (US), medium)",
       "description": "Schnelle lokale Sprachausgabe auf der CPU mit Piper (Englisch (US), Qualität medium, 22,05 kHz, Einzelstimme).",
+      "description_en": "Fast local speech output on the CPU with Piper (English (US), medium quality, 22.05 kHz, single voice).",
       "languages": [
         "en"
       ],
@@ -900,7 +918,9 @@
       "id": "piper-es-mx-claude",
       "engine": "piper",
       "name": "Piper – Claude (Spanisch (Mexiko), high)",
+      "name_en": "Piper – Claude (Spanish (Mexico), high)",
       "description": "Schnelle lokale Sprachausgabe auf der CPU mit Piper (Spanisch (Mexiko), Qualität high, 22,05 kHz, Einzelstimme).",
+      "description_en": "Fast local speech output on the CPU with Piper (Spanish (Mexico), high quality, 22.05 kHz, single voice).",
       "languages": [
         "es"
       ],
@@ -950,7 +970,9 @@
       "id": "piper-fr-siwis",
       "engine": "piper",
       "name": "Piper – Siwis (Französisch, medium)",
+      "name_en": "Piper – Siwis (French, medium)",
       "description": "Schnelle lokale Sprachausgabe auf der CPU mit Piper (Französisch, Qualität medium, 22,05 kHz, Einzelstimme).",
+      "description_en": "Fast local speech output on the CPU with Piper (French, medium quality, 22.05 kHz, single voice).",
       "languages": [
         "fr"
       ],
@@ -1000,7 +1022,9 @@
       "id": "omnivoice-bf16",
       "engine": "omnivoice",
       "name": "OmniVoice (BF16, 646 Sprachen, Voice Cloning)",
+      "name_en": "OmniVoice (BF16, 646 languages, Voice Cloning)",
       "description": "Mehrsprachige Zero-Shot-Sprachausgabe (k2-fsa/OmniVoice) in quellgetreuer BF16-Präzision mit Voice Cloning und Stimm-Presets. Native omnivoice.cpp-Laufzeit (Vulkan/CPU), 24 kHz mono.",
+      "description_en": "Multilingual zero-shot speech synthesis (k2-fsa/OmniVoice) in source-faithful BF16 precision with voice cloning and voice presets. Native omnivoice.cpp runtime (Vulkan/CPU), 24 kHz mono.",
       "languages": [
         "de",
         "en",
@@ -1190,7 +1214,9 @@
       "id": "omnivoice-q8",
       "engine": "omnivoice",
       "name": "OmniVoice (Q8_0, 646 Sprachen, Voice Cloning)",
+      "name_en": "OmniVoice (Q8_0, 646 languages, Voice Cloning)",
       "description": "Mehrsprachige Zero-Shot-Sprachausgabe (k2-fsa/OmniVoice) mit Voice Cloning und vorgefertigten Stimm-Presets – empfohlener Standard. Native omnivoice.cpp-Laufzeit (Vulkan/CPU), 24 kHz mono.",
+      "description_en": "Multilingual zero-shot speech synthesis (k2-fsa/OmniVoice) with voice cloning and ready-made voice presets – recommended default. Native omnivoice.cpp runtime (Vulkan/CPU), 24 kHz mono.",
       "languages": [
         "de",
         "en",
@@ -1380,7 +1406,9 @@
       "id": "omnivoice-q4",
       "engine": "omnivoice",
       "name": "OmniVoice (Q4_K_M, 646 Sprachen, Voice Cloning)",
+      "name_en": "OmniVoice (Q4_K_M, 646 languages, Voice Cloning)",
       "description": "Kleinste OmniVoice-Variante (Q4_K_M) für wenig VRAM: mehrsprachige Zero-Shot-Sprachausgabe mit Voice Cloning und Stimm-Presets. Native omnivoice.cpp-Laufzeit (Vulkan/CPU), 24 kHz mono.",
+      "description_en": "Smallest OmniVoice variant (Q4_K_M) for low VRAM: multilingual zero-shot speech synthesis with voice cloning and voice presets. Native omnivoice.cpp runtime (Vulkan/CPU), 24 kHz mono.",
       "languages": [
         "de",
         "en",
@@ -1570,7 +1598,9 @@
       "id": "omnivoice-f32",
       "engine": "omnivoice",
       "name": "OmniVoice (F32, 646 Sprachen, Voice Cloning)",
+      "name_en": "OmniVoice (F32, 646 languages, Voice Cloning)",
       "description": "Referenz-/Debug-Variante von OmniVoice in voller F32-Präzision. Kein Qualitätsgewinn gegenüber BF16, aber deutlich größer. Native omnivoice.cpp-Laufzeit (Vulkan/CPU), 24 kHz mono.",
+      "description_en": "Reference/debug variant of OmniVoice in full F32 precision. No quality gain over BF16, but significantly larger. Native omnivoice.cpp runtime (Vulkan/CPU), 24 kHz mono.",
       "languages": [
         "de",
         "en",

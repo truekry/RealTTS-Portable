@@ -222,6 +222,36 @@ class WebApiTests(unittest.TestCase):
             self.assertIn("voices", payload["active_model_info"])
             self.assertIn("languages", payload["active_model_info"])
 
+    @unittest.skipUnless(os.name == "nt", "Windows-only port exclusivity")
+    def test_second_server_cannot_bind_same_port_on_windows(self) -> None:
+        second = None
+        try:
+            with self.assertRaises(OSError):
+                second = create_server(self.service, host="127.0.0.1", port=self.port)
+        finally:
+            if second is not None:
+                second.server_close()
+        status, _payload, _ = self.json_request("GET", "/api/state", content_type="")
+        self.assertEqual(status, 200)
+
+    def test_state_version_increases_and_catalog_has_english_fields(self) -> None:
+        v1 = self.service.snapshot()["state_version"]
+        v2 = self.service.snapshot()["state_version"]
+        self.assertIsInstance(v1, int)
+        self.assertGreater(v2, v1)
+        status, payload, _ = self.json_request("GET", "/api/state", content_type="")
+        self.assertEqual(status, 200)
+        self.assertGreater(payload["state_version"], v2)
+        self.assertIn("can_stop", payload)
+        self.assertIsInstance(payload["can_stop"], bool)
+        self.assertIn("language_labels_en", payload)
+        self.assertEqual(payload["language_labels_en"].get("de"), "German")
+        for model in payload["models"]:
+            self.assertTrue(model.get("name_en"), model["id"])
+            self.assertTrue(model.get("description_en"), model["id"])
+        if payload["active_model_info"]:
+            self.assertIn("name_en", payload["active_model_info"])
+
     # -- POST protection -------------------------------------------------------------
     def test_post_requires_token_origin_and_content_type(self) -> None:
         status, payload, _ = self.json_request("POST", "/api/speak", {"text": "Hallo"}, token=None)
@@ -662,6 +692,7 @@ class PlaybackApiTests(unittest.TestCase):
         utterance_id = self.speak()
         self.assertTrue(_FakeEngine.load_started.wait(2.0))
         self.assertEqual(self.service.snapshot()["state"], "loading")
+        self.assertTrue(self.service.snapshot()["can_stop"])
         status, payload, _headers = self.post("/api/stop", {})
         self.assertEqual(status, 200, payload)
         gate.set()
@@ -671,6 +702,22 @@ class PlaybackApiTests(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         self.assertTrue(payload.get("done"))
         self.assertTrue(payload.get("stale") or payload.get("cancelled"))
+
+    def test_stop_rejected_during_activation_preload(self) -> None:
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        _FakeEngine.load_gate = gate
+        status, payload, _headers = self.post("/api/models/activate", {"model_id": self.model_id})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(_FakeEngine.load_started.wait(2.0))
+        snap = self.service.snapshot()
+        self.assertEqual(snap["state"], "loading")
+        self.assertFalse(snap["can_stop"])
+        status, payload, _headers = self.post("/api/stop", {})
+        self.assertEqual(status, 409, payload)
+        gate.set()
+        self.wait_for(lambda: self.service.state == "idle")
+        self.assertTrue(self.service.snapshot()["can_stop"] is False)
 
     def test_stop_mid_stream_and_state_returns_idle(self) -> None:
         _FakeEngine.chunk_count = 200
@@ -781,6 +828,163 @@ class ActivationRollbackTests(unittest.TestCase):
         self.assertIn("Testfehler beim Laden", snap["error"])
         self.assertEqual(service.settings.get("active_model"), self.MODEL_A)
         self.assertEqual(settings_mod.Settings().get("active_model"), self.MODEL_A)
+
+
+class ModelRepairTests(unittest.TestCase):
+    MODEL_ID = "piper-de-kerstin-medium"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        self.service = AppService()
+        original_status = self.service.manager.status
+
+        def fake_status(model_id: str) -> dict:
+            result = dict(original_status(model_id))
+            if model_id == self.MODEL_ID:
+                result["installed"] = True
+            return result
+
+        self.service.manager.status = fake_status
+        self.service.active_model_id = self.MODEL_ID
+        self.service.settings.set("active_model", self.MODEL_ID, save=False)
+        self.service.tasks.start_download = mock.Mock(return_value=True)
+        self.service.playback.unload = mock.Mock()
+        self.server = create_server(self.service, host="127.0.0.1", port=0)
+        self.port = self.server.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.token = self.server.token
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self) -> None:
+        try:
+            self.service.shutdown()
+        finally:
+            self.server.shutdown()
+            self.server.server_close()
+            self.thread.join(timeout=5)
+
+    def post(self, path: str, body: dict | None = None):
+        return _http_json(self.base, "POST", path, body or {}, token=self.token, origin=self.base)
+
+    def test_installed_model_download_requires_repair_flag(self) -> None:
+        status, payload, _headers = self.post("/api/models/download", {"model_id": self.MODEL_ID})
+        self.assertEqual(status, 409, payload)
+        self.assertIn("installiert", payload["error"])
+        self.service.tasks.start_download.assert_not_called()
+
+    def test_repair_unloads_resets_verify_and_starts_download(self) -> None:
+        self.service.playback._loaded_model_id = self.MODEL_ID
+        self.service.verify_result = {
+            "model_id": self.MODEL_ID, "ok": False, "messages": ["SHA-256 stimmt nicht"],
+        }
+        self.service.error_message = "Integritätsprüfung fehlgeschlagen"
+        status, payload, _headers = self.post(
+            "/api/models/download", {"model_id": self.MODEL_ID, "repair": True},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.service.playback.unload.assert_called_once()
+        self.service.tasks.start_download.assert_called_once_with(self.MODEL_ID)
+        snap = self.service.snapshot()
+        self.assertIsNone(snap["verify_result"])
+        self.assertEqual(snap["error"], "")
+        self.assertEqual(snap["task"]["kind"], "download")
+        self.assertEqual(snap["task"]["model_id"], self.MODEL_ID)
+        self.service._on_download_finished(self.MODEL_ID)
+        self.assertIn("SHA-256 geprüft", self.service.snapshot()["status_message"])
+
+
+class RegistryErrorTests(unittest.TestCase):
+    MODEL_ID = "omnivoice-q8"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        self._patches.append(
+            mock.patch("web.service.create_engine", side_effect=lambda model: _FakeEngine(model)),
+        )
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        self.service = AppService()
+        self.addCleanup(self.service.shutdown)
+        self.service.active_model_id = self.MODEL_ID
+
+    def test_unreadable_registries_do_not_break_snapshot(self) -> None:
+        with mock.patch.object(clones, "list_clones", side_effect=clones.CloneError("kaputt")), \
+                mock.patch.object(designs, "list_designs", side_effect=designs.DesignError("kaputt")):
+            self.service._invalidate_clones()
+            self.service._invalidate_designs()
+            snap = self.service.snapshot()
+        info = snap["active_model_info"]
+        self.assertIsNotNone(info)
+        self.assertEqual(info["clones"], [])
+        self.assertEqual(info["designs"], [])
+
+
+class _MultiLangEngine(_FakeEngine):
+    def list_voices(self) -> list[Voice]:
+        return [
+            Voice(id="vivian:de", label="Vivian (DE)", language="de", language_name="german"),
+            Voice(id="vivian:en", label="Vivian (EN)", language="en", language_name="english"),
+        ]
+
+
+class SelectionLanguageTests(unittest.TestCase):
+    MODEL_ID = "qwen3-tts-0.6b-customvoice-q8"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        self._patches += [
+            mock.patch("web.service.create_engine", side_effect=lambda model: _MultiLangEngine(model)),
+            mock.patch("core.playback.create_engine", side_effect=lambda model: _MultiLangEngine(model)),
+        ]
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        self.service = AppService()
+        self.addCleanup(self.service.shutdown)
+        self.service.active_model_id = self.MODEL_ID
+        self.service.settings.set("active_model", self.MODEL_ID, save=False)
+
+    def test_language_only_selection_changes_voice_and_persists(self) -> None:
+        self.service.set_selection(voice_id="vivian:de", language="de")
+        self.service.set_selection(language="en")
+        selection = self.service.snapshot()["selection"]
+        self.assertEqual(selection["language"], "en")
+        self.assertEqual(selection["voice_id"], "vivian:en")
+        persisted = settings_mod.Settings()
+        self.assertEqual(persisted.get("language_by_model").get(self.MODEL_ID), "en")
+        self.assertEqual(persisted.selected_voice(self.MODEL_ID), "vivian:en")
+
+    def test_language_only_rejected_when_no_voice_in_language(self) -> None:
+        self.service.set_selection(voice_id="vivian:de", language="de")
+        self.service.set_selection(language="en")
+        with self.assertRaises(ApiError) as ctx:
+            self.service.set_selection(language="fr")
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertIn("Sprache", ctx.exception.message)
+        selection = self.service.snapshot()["selection"]
+        self.assertEqual(selection["language"], "en")
+        self.assertEqual(selection["voice_id"], "vivian:en")
+
+    def test_language_saved_even_when_remember_selection_returns_early(self) -> None:
+        self.service.settings.set("voice_by_model", {self.MODEL_ID: "vivian:de"})
+        self.service.settings.set("language_by_model", {})
+        self.service.set_selection(language="de")
+        persisted = settings_mod.Settings()
+        self.assertEqual(persisted.get("language_by_model").get(self.MODEL_ID), "de")
+        self.assertEqual(persisted.selected_voice(self.MODEL_ID), "vivian:de")
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ from core import clones, designs
 from core.clones import CloneError
 from core.designs import DesignError
 from core.hardware import detect_gpu
-from core.labels import LANGUAGE_LABELS, language_label
+from core.labels import LANGUAGE_LABELS, LANGUAGE_LABELS_EN, language_label
 from core.paths import ensure_dirs
 from core.playback import PlaybackCallbacks, PlaybackController, encode_chunk_response
 from core.settings import Settings
@@ -82,6 +82,8 @@ class AppService:
         self._designs_cache: list[dict] | None = None
         self._status_cache: dict[str, dict] | None = None
         self._activation_previous: str | None = None
+        self._loading_for_speak = False
+        self._state_version = 0
         self.stop_event = threading.Event()
 
         self.active_model_id = self._initial_active_model()
@@ -128,6 +130,8 @@ class AppService:
             self.state = state
             if state != "playing":
                 self.paused = False
+            if state in ("playing", "idle"):
+                self._loading_for_speak = False
 
     def _on_status(self, message: str) -> None:
         with self._lock:
@@ -183,12 +187,20 @@ class AppService:
 
     def _clones_public_locked(self) -> list[dict]:
         if self._clones_cache is None:
-            self._clones_cache = [clones.public_clone(c) for c in clones.list_clones()]
+            try:
+                self._clones_cache = [clones.public_clone(c) for c in clones.list_clones()]
+            except CloneError as exc:
+                logging.warning("Stimmenklone konnten nicht gelesen werden: %s", exc)
+                return []
         return self._clones_cache
 
     def _designs_public_locked(self) -> list[dict]:
         if self._designs_cache is None:
-            self._designs_cache = [designs.public_design(d) for d in designs.list_designs()]
+            try:
+                self._designs_cache = [designs.public_design(d) for d in designs.list_designs()]
+            except DesignError as exc:
+                logging.warning("Gespeicherte Stimmen konnten nicht gelesen werden: %s", exc)
+                return []
         return self._designs_cache
 
     def _on_task_progress(self, model_id: str, done: int, total: int, label: str) -> None:
@@ -307,6 +319,9 @@ class AppService:
         return {
             "id": model_id,
             "name": model["name"],
+            "name_en": model.get("name_en") or model["name"],
+            "description": model.get("description", ""),
+            "description_en": model.get("description_en") or model.get("description", ""),
             "engine": model["engine"],
             "mode": mode,
             "voices": [
@@ -327,6 +342,7 @@ class AppService:
     # -- snapshot --------------------------------------------------------------------
     def snapshot(self) -> dict:
         with self._lock:
+            self._state_version += 1
             active_info = self._active_info_locked()
             selection = self._selection_locked(self.active_model_id)
             models = []
@@ -337,7 +353,9 @@ class AppService:
                 models.append({
                     "id": model["id"],
                     "name": model["name"],
+                    "name_en": model.get("name_en") or model["name"],
                     "description": model.get("description", ""),
+                    "description_en": model.get("description_en") or model.get("description", ""),
                     "engine": model["engine"],
                     "mode": _model_mode(model),
                     "languages": list(model.get("languages", [])),
@@ -356,8 +374,10 @@ class AppService:
                     "loaded": model["id"] == self.playback.loaded_model_id(),
                 })
             task = dict(self.task) if self.task else None
+            can_stop = self.state == "playing" or (self.state == "loading" and self._loading_for_speak)
             return {
                 "version": VERSION,
+                "state_version": self._state_version,
                 "hardware": {
                     "gpu": {
                         "available": self.gpu.available,
@@ -369,6 +389,7 @@ class AppService:
                     }
                 },
                 "state": self.state,
+                "can_stop": can_stop,
                 "paused": self.paused,
                 "audio_ready": self.audio_ready,
                 "audio_available": self.audio_available,
@@ -389,6 +410,7 @@ class AppService:
                 "verify_result": dict(self.verify_result) if self.verify_result else None,
                 "models": models,
                 "language_labels": LANGUAGE_LABELS,
+                "language_labels_en": LANGUAGE_LABELS_EN,
             }
 
     # -- reading actions ---------------------------------------------------------------
@@ -444,6 +466,7 @@ class AppService:
             self.error_message = ""
             self.paused = False
             self.state = "loading"
+            self._loading_for_speak = True
             self.status_message = "Synthese wird vorbereitet …"
             utterance_id = uuid.uuid4().hex[:12]
             self.playback.speak(
@@ -474,7 +497,7 @@ class AppService:
 
     def stop_playback(self) -> dict:
         with self._lock:
-            if self.state not in ("playing", "loading"):
+            if self.state != "playing" and not (self.state == "loading" and self._loading_for_speak):
                 raise ApiError("Es läuft keine Wiedergabe, die gestoppt werden kann.", 409)
             self.paused = False
             self.status_message = "Wiedergabe wird gestoppt …"
@@ -537,35 +560,51 @@ class AppService:
             caps = model.get("capabilities", {})
             if new_instruct and not caps.get("instruction_control"):
                 raise ApiError("Stimmstil-Anweisungen unterstützt nur Qwen3-TTS 1.7B CustomVoice.")
-            wanted_voice = current["voice_id"] if voice_id is None else str(voice_id or "")
-            chosen = next((v for v in voices if v.id == wanted_voice), None) if wanted_voice else None
-            if wanted_voice and chosen is None:
-                raise ApiError("Die gewählte Stimme ist für das aktive Modell nicht verfügbar.")
+            if voice_id is None:
+                if language != current["language"]:
+                    chosen = next((v for v in voices if v.language == language), None)
+                    if chosen is None:
+                        raise ApiError("Für die gewählte Sprache ist keine Stimme verfügbar.")
+                else:
+                    chosen = next((v for v in voices if v.id == current["voice_id"]), None) if current["voice_id"] else None
+            else:
+                wanted_voice = str(voice_id or "")
+                chosen = next((v for v in voices if v.id == wanted_voice), None) if wanted_voice else None
+                if wanted_voice and chosen is None:
+                    raise ApiError("Die gewählte Stimme ist für das aktive Modell nicht verfügbar.")
             if chosen is None:
                 chosen = next((v for v in voices if v.language == language), None)
             if chosen is not None:
                 language = chosen.language
             self.settings.set("language_by_model", {**self.settings.get("language_by_model"), model_id: language}, save=False)
             self.settings.remember_selection(model_id, chosen.id if chosen is not None else None, new_instruct)
+            self.settings.save()
             return {"selection": self._selection_locked(model_id)}
 
     # -- model management ---------------------------------------------------------------
-    def start_download(self, model_id: str) -> dict:
+    def start_download(self, model_id: str, repair: bool = False) -> dict:
         if not self.manager.has(model_id):
             raise ApiError("Unbekanntes Modell.", 404)
         model = self.manager.get(model_id)
         with self._lock:
-            if self.manager.status(model_id)["installed"]:
+            installed = self.manager.status(model_id)["installed"]
+            if installed and not repair:
                 raise ApiError("Dieses Modell ist bereits installiert.", 409)
+            if repair and self.state != "idle":
+                raise ApiError("Modellreparatur ist während Wiedergabe oder Laden nicht möglich.", 409)
             if self.tasks.running_kind() is not None:
                 raise ApiError("Es läuft bereits ein Download oder eine Integritätsprüfung. Bitte abwarten oder abbrechen.", 409)
+            if repair and installed and self.playback.loaded_model_id() == model_id:
+                self.playback.unload()
             self.error_message = ""
             self.verify_result = None
             self.task = {
                 "kind": "download", "model_id": model_id, "done": 0,
                 "total": self.manager.total_bytes(model), "label": "Download wird vorbereitet …", "percent": 0.0,
             }
-            self.status_message = f"Download gestartet: {model['name']}"
+            self.status_message = (
+                f"Reparatur gestartet: {model['name']}" if repair else f"Download gestartet: {model['name']}"
+            )
             started = self.tasks.start_download(model_id)
             if not started:
                 self.task = None
@@ -604,6 +643,7 @@ class AppService:
         self.error_message = ""
         self.verify_result = None
         self.paused = False
+        self._loading_for_speak = False
         self.state = "loading"
         self.status_message = f"Lade Modell „{model['name']}“ … (einmalig, bitte warten)"
         self.playback.preload(model_id)

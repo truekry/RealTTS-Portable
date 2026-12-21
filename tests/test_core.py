@@ -374,6 +374,42 @@ class DownloadTests(_TempModelsTestCase):
         ok, messages = manager.verify("selftest")
         self.assertTrue(ok, messages)
 
+    def test_same_size_corrupt_existing_file_is_downloaded_again(self) -> None:
+        payload = os.urandom(300_000)
+        self.dest.parent.mkdir(parents=True, exist_ok=True)
+        self.dest.write_bytes(b"X" * len(payload))
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload)
+            manager.download("selftest")
+            self.assertEqual(len(server.handler.seen_ranges), 1)
+        self.assertEqual(self.dest.read_bytes(), payload)
+        self.assertFalse(self.part.exists())
+        ok, messages = manager.verify("selftest")
+        self.assertTrue(ok, messages)
+
+    def test_valid_existing_file_is_verified_and_skipped(self) -> None:
+        payload = os.urandom(300_000)
+        self.dest.parent.mkdir(parents=True, exist_ok=True)
+        self.dest.write_bytes(payload)
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload)
+            manager.download("selftest")
+            self.assertEqual(server.handler.state["requests"], 0)
+        self.assertEqual(self.dest.read_bytes(), payload)
+        self.assertTrue(manager.verify("selftest")[0])
+
+    def test_same_size_corrupt_counts_toward_free_space(self) -> None:
+        payload = b"x" * 1000
+        self.dest.parent.mkdir(parents=True, exist_ok=True)
+        self.dest.write_bytes(b"y" * 1000)
+        manager = self._manager("http://127.0.0.1:9/blob.bin", payload)
+        fake = shutil.disk_usage(paths.ROOT)._replace(free=manager_module._MIN_FREE_MARGIN + 500)
+        with mock.patch("model_manager.manager.shutil.disk_usage", return_value=fake):
+            with self.assertRaises(DownloadError) as ctx:
+                manager.download("selftest")
+        self.assertIn("Speicherplatz", str(ctx.exception))
+        self.assertEqual(self.dest.read_bytes(), b"y" * 1000)
+
     def test_resume_from_part_with_range(self) -> None:
         payload = os.urandom(300_000)
         self.dest.parent.mkdir(parents=True, exist_ok=True)
@@ -583,6 +619,21 @@ class CloneRegistryTests(unittest.TestCase):
         self.assertFalse(Path(entry["abs_path"]).exists())
         self.assertNotIn(entry["id"], [c["id"] for c in clones.list_clones()])
 
+    def test_unreadable_registry_is_not_overwritten(self) -> None:
+        clones.CLONES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        for broken in ('{"clones": [kaputt', '{"clones": "keine Liste"}', '[]'):
+            with self.subTest(broken=broken):
+                clones.CLONES_FILE.write_text(broken, encoding="utf-8")
+                with self.assertRaises(CloneError):
+                    clones.list_clones()
+                with self.assertRaises(CloneError):
+                    clones.add_clone("Teststimme", "", "referenz.wav", _wav_bytes(1.0))
+                with self.assertRaises(CloneError):
+                    clones.update_clone("clone-12345678", speed=1.2)
+                with self.assertRaises(CloneError):
+                    clones.delete_clone("clone-12345678")
+                self.assertEqual(clones.CLONES_FILE.read_text(encoding="utf-8"), broken)
+
     def test_validation_rules(self) -> None:
         wav = _wav_bytes(1.0)
         for name, transcript, filename, data, fragment in [
@@ -653,6 +704,21 @@ class DesignRegistryTests(unittest.TestCase):
         self.assertFalse(any(d["id"] == entry["id"] for d in designs.list_designs()))
         with self.assertRaises(DesignError):
             designs.delete_design(entry["id"])
+
+    def test_unreadable_registry_is_not_overwritten(self) -> None:
+        designs.DESIGNS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        for broken in ('{kaputt', '{"designs": "keine Liste"}', '[]'):
+            with self.subTest(broken=broken):
+                designs.DESIGNS_FILE.write_text(broken, encoding="utf-8")
+                with self.assertRaises(DesignError):
+                    designs.list_designs()
+                with self.assertRaises(DesignError):
+                    designs.add_design("Teststimme", "Eine warme Stimme.")
+                with self.assertRaises(DesignError):
+                    designs.update_design("design-12345678", speed=1.2)
+                with self.assertRaises(DesignError):
+                    designs.delete_design("design-12345678")
+                self.assertEqual(designs.DESIGNS_FILE.read_text(encoding="utf-8"), broken)
 
     def test_validation_rules(self) -> None:
         for name, instruction, fragment in [
@@ -996,6 +1062,43 @@ class AudioFeedTests(unittest.TestCase):
         self.assertTrue(result["done"])
         self.assertTrue(result["cancelled"])
 
+    def test_paused_feed_expires_after_paused_grace(self) -> None:
+        feed = AudioFeed("u-paused-grace", max_buffer_seconds=0.05, consumer_timeout=10.0,
+                         is_paused=lambda: True, paused_grace=0.1)
+        chunk = self._pcm(0.05)
+        self.assertTrue(feed.push(chunk, 24000))
+        started = time.monotonic()
+        self.assertFalse(feed.push(chunk, 24000))
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 0.08)
+        self.assertLess(elapsed, 2.0)
+        result = feed.next_chunk(0, 0.1)
+        self.assertTrue(result["done"])
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(feed.buffered_seconds(), 0.0)
+
+    def test_unpausing_restarts_consumer_timeout(self) -> None:
+        paused = {"value": True}
+        feed = AudioFeed("u-unpause", max_buffer_seconds=0.05, consumer_timeout=0.4,
+                         is_paused=lambda: paused["value"], paused_grace=5.0)
+        chunk = self._pcm(0.05)
+        self.assertTrue(feed.push(chunk, 24000))
+        outcome: dict = {}
+
+        def producer() -> None:
+            outcome["ok"] = feed.push(chunk, 24000)
+
+        thread = threading.Thread(target=producer, daemon=True)
+        thread.start()
+        time.sleep(0.6)  # longer than consumer_timeout, but within paused_grace
+        self.assertTrue(thread.is_alive())
+        paused["value"] = False
+        time.sleep(0.15)  # shorter than consumer_timeout after unpausing
+        self.assertTrue(thread.is_alive(), "Consumer-Timeout muss nach dem Fortsetzen neu starten")
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertIs(outcome.get("ok"), False)
+
     def test_encode_chunk_response(self) -> None:
         import base64
 
@@ -1157,6 +1260,76 @@ class PlaybackControllerTests(unittest.TestCase):
             result = controller.audio_next("u-loading", 0, 0.1)
             self.assertTrue(result.get("done"))
             self.assertTrue(result.get("stale") or result.get("cancelled"))
+        finally:
+            controller.shutdown()
+
+    def test_client_finish_while_paused_expires_after_paused_grace(self) -> None:
+        _FakeEngine.chunk_count = 2
+        events: dict = {}
+        controller = self._controller(events)
+        controller.CLIENT_FINISH_GRACE_SECONDS = 10.0
+        controller.PAUSED_GRACE_SECONDS = 0.2
+        try:
+            controller.speak("fake", "Hallo Welt.", "fake:de", 1.0, utterance_id="u-paused")
+            seq = 0
+            deadline = time.perf_counter() + 4.0
+            while time.perf_counter() < deadline:
+                result = controller.audio_next("u-paused", seq, 0.2)
+                if result.get("pending"):
+                    continue
+                if result.get("done"):
+                    break
+                seq = result["seq"]
+            controller.pause()
+            # audio_finished() wird absichtlich nie aufgerufen; die Pause-Grenze muss greifen.
+            self._wait_finished(events, timeout=5.0)
+            self.assertEqual(events["finished"], [True])
+            self.assertEqual(events.get("errors", []), [])
+            self.assertEqual(controller.state(), "idle")
+            self.assertTrue(events["metrics"][-1]["cancelled"])
+        finally:
+            controller.shutdown()
+
+    def test_stop_before_load_prevents_engine_load(self) -> None:
+        events: dict = {}
+        controller = self._controller(events)
+        try:
+            controller._cancel.set()
+            controller._do_speak({
+                "model_id": "fake", "text": "Hallo Welt.", "voice_id": "fake:de",
+                "speed": 1.0, "instruct": "", "utterance_id": "u-cancel-before-load",
+            })
+            self.assertFalse(_FakeEngine.load_started.is_set(), "engine.load() darf nicht laufen")
+            self.assertIsNone(controller.loaded_model_id())
+            self.assertEqual(controller.state(), "idle")
+            self.assertEqual(events.get("finished"), [True])
+            self.assertEqual(events.get("errors", []), [])
+            result = controller.audio_next("u-cancel-before-load", 0, 0.1)
+            self.assertTrue(result.get("done"))
+            self.assertTrue(result.get("stale"))
+        finally:
+            controller.shutdown()
+
+    def test_cancel_before_preload_prevents_engine_load(self) -> None:
+        events: dict = {}
+        controller = self._controller(events)
+        try:
+            controller._cancel.set()
+            controller._do_preload("fake")
+            self.assertFalse(_FakeEngine.load_started.is_set(), "engine.load() darf nicht laufen")
+            self.assertIsNone(controller.loaded_model_id())
+            self.assertEqual(controller.state(), "idle")
+        finally:
+            controller.shutdown()
+
+    def test_preload_clears_stale_cancel(self) -> None:
+        events: dict = {}
+        controller = self._controller(events)
+        try:
+            controller._cancel.set()
+            controller.preload("fake")
+            self.assertTrue(_FakeEngine.load_started.wait(2.0))
+            self.assertEqual(controller.loaded_model_id(), "fake")
         finally:
             controller.shutdown()
 

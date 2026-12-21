@@ -12,6 +12,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.parse
 import webbrowser
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -42,6 +43,11 @@ def _setup_logging() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         handlers=handlers,
     )
+
+
+def _token_url(base_url: str, token: str) -> str:
+    """Login-Adresse mit URL-kodiertem Token (Sonderzeichen wie &, #, ?, Leerzeichen, Umlaute)."""
+    return f"{base_url}?token={urllib.parse.quote(str(token or ''), safe='')}"
 
 
 def _local_host(bind_host: str) -> str:
@@ -166,9 +172,9 @@ def main() -> int:
     if ":" in local_host and not local_host.startswith("["):
         local_host = f"[{local_host}]"
     local_url = f"http://{local_host}:{port}/"
-    token_url = f"{local_url}?token={config.access_token}"
+    token_url = _token_url(local_url, config.access_token)
     browser_url = token_url if server_mode else local_url
-    lan_urls = [f"http://{ip}:{port}/?token={config.access_token}" for ip in _lan_addresses(bind_host)] if server_mode else []
+    lan_urls = [_token_url(f"http://{ip}:{port}/", config.access_token) for ip in _lan_addresses(bind_host)] if server_mode else []
     threading.Thread(target=server.serve_forever, name="web-server", daemon=True).start()
     logging.info(
         "Web-Oberfläche bereit nach %.2f s: %s (Modus: %s, Bindung: %s:%s)",

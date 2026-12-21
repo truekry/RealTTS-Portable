@@ -6,13 +6,12 @@ field, which is persisted per model in settings and sent to QwenEngine as ``inst
 
 from __future__ import annotations
 
-import json
 import logging
-import os
 import secrets
 import threading
 import time
 
+from . import registry
 from .paths import VOICES_DIR
 
 DESIGNS_FILE = VOICES_DIR / "qwen" / "designs.json"
@@ -27,24 +26,15 @@ class DesignError(ValueError):
 
 
 def _load_registry() -> list[dict]:
-    try:
-        raw = json.loads(DESIGNS_FILE.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError) as exc:
-        logging.warning("Gespeicherte Stimmen konnten nicht gelesen werden: %s", exc)
-        return []
-    entries = raw.get("designs") if isinstance(raw, dict) else None
-    if not isinstance(entries, list):
-        return []
-    return [e for e in entries if isinstance(e, dict) and e.get("id") and e.get("instruction")]
+    return registry.load_entries(
+        DESIGNS_FILE, "designs", error_cls=DesignError,
+        accept=lambda e: bool(e.get("id") and e.get("instruction")),
+        label="Die Liste gespeicherter Stimmen",
+    )
 
 
 def _save_registry(entries: list[dict]) -> None:
-    DESIGNS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    temp = DESIGNS_FILE.with_name(DESIGNS_FILE.name + ".tmp")
-    temp.write_text(json.dumps({"designs": entries}, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temp, DESIGNS_FILE)
+    registry.save_entries(DESIGNS_FILE, "designs", entries)
 
 
 def list_designs() -> list[dict]:
@@ -91,7 +81,7 @@ def add_design(name: str, instruction: str, speed=1.0, engine: str = "qwen") -> 
         return dict(entry)
 
 
-def update_design(design_id: str, speed=None, name=None, instruction=None) -> dict:
+def update_design(design_id: str, speed=None, name=None) -> dict:
     with _LOCK:
         entries = _load_registry()
         target = next((e for e in entries if e.get("id") == design_id), None)
@@ -109,13 +99,6 @@ def update_design(design_id: str, speed=None, name=None, instruction=None) -> di
                    and e.get("id") != design_id for e in entries):
                 raise DesignError("Eine gespeicherte Stimme mit diesem Namen existiert bereits.")
             target["name"] = display_name
-        if instruction is not None:
-            text = str(instruction).strip()
-            if not text:
-                raise DesignError("Bitte zuerst eine Stimmbeschreibung eingeben, bevor du sie speicherst.")
-            if len(text) > MAX_INSTRUCTION_CHARS:
-                raise DesignError(f"Die Stimmbeschreibung darf höchstens {MAX_INSTRUCTION_CHARS} Zeichen lang sein.")
-            target["instruction"] = text
         if speed is not None:
             try:
                 target["speed"] = round(max(0.5, min(2.0, float(speed))), 2)

@@ -2,7 +2,7 @@
 (() => {
   "use strict";
 
-  const { decodePcmBase64, isTextFile, formatBytes, formatSeconds, highlightRange } = globalThis.RealTTSHelpers;
+  const { decodePcmBase64, isTextFile, formatBytes, formatSeconds, highlightRange, nextVoiceForLanguage } = globalThis.RealTTSHelpers;
 
   let TOKEN = "";
   const TOKEN_KEY = "realtts-token";
@@ -47,6 +47,7 @@
       "model.download": "Download",
       "model.activate": "Load as active",
       "model.verify": "Verify",
+      "model.repair": "Repair (download again)",
       "model.delete": "Delete",
       "model.activeBtn": "Active model",
       "model.loadBtn": "Load model",
@@ -287,6 +288,7 @@
       "model.download": "Herunterladen",
       "model.activate": "Als aktiv laden",
       "model.verify": "Prüfen",
+      "model.repair": "Reparieren (neu herunterladen)",
       "model.delete": "Löschen",
       "model.activeBtn": "Aktives Modell",
       "model.loadBtn": "Modell laden",
@@ -614,10 +616,9 @@
     cloneSig: "",
     designSig: "",
     dismissedError: "",
+    stateVersion: 0,
     polling: false,
     pollTimer: null,
-    instructTimer: null,
-    settingsTimer: null,
     uploading: false,
     uploadText: "",
     shutdown: false,
@@ -659,19 +660,25 @@
     return voices.length > 1;
   }
   function busy(snap = ui.snapshot) { return !snap || snap.state !== "idle"; }
+  // Server flag can_stop is false during pure activation preload; fall back for older servers.
+  function canStop(snap = ui.snapshot) {
+    if (!snap) return false;
+    if (typeof snap.can_stop === "boolean") return snap.can_stop;
+    return snap.state === "playing" || snap.state === "loading";
+  }
 
   // ---------- error banner / toast ----------
   function showError(message) {
     if (!message) return;
     ui.dismissedError = "";
-    $("errorText").textContent = String(message);
+    $("errorText").textContent = translateMessage(String(message));
     $("errorBanner").hidden = false;
   }
   function hideError() {
     $("errorBanner").hidden = true;
   }
   $("dismissError").addEventListener("click", () => {
-    ui.dismissedError = $("errorText").textContent;
+    ui.dismissedError = (ui.snapshot && ui.snapshot.error) || $("errorText").textContent;
     hideError();
   });
   let toastTimer = null;
@@ -696,12 +703,12 @@
       response = await fetch(path, options);
     } catch (err) {
       if (err && err.name === "AbortError") throw err;
-      throw new Error("Der lokale Server ist nicht erreichbar. Läuft RealTTS Portable noch?");
+      throw new Error(translateMessage("Der lokale Server ist nicht erreichbar. Läuft RealTTS Portable noch?"));
     }
     let data = null;
     try { data = await response.json(); } catch (err) { data = null; }
     if (!response.ok || !data || data.ok === false) {
-      const error = new Error((data && data.error) || `Anfrage fehlgeschlagen (HTTP ${response.status}).`);
+      const error = new Error(translateMessage((data && data.error) || `Anfrage fehlgeschlagen (HTTP ${response.status}).`));
       error.status = response.status;
       throw error;
     }
@@ -776,7 +783,7 @@
       if (err.status === 403) { handleAuthExpired(); return; }
       ui.loadRetries += 1;
       if (ui.loadRetries >= 3) {
-        $("statusText").textContent = "Verbindung zum Server verloren – läuft die Anwendung noch?";
+        $("statusText").textContent = translateStatus("Verbindung zum Server verloren – läuft die Anwendung noch?");
       }
     } finally {
       ui.polling = false;
@@ -795,6 +802,13 @@
 
   // ---------- snapshot application ----------
   function applySnapshot(snap) {
+    if (!snap) return;
+    // Ignore out-of-order snapshots (a stale poll that read idle before a newer speak/pause action).
+    const version = Number(snap.state_version);
+    if (Number.isFinite(version) && version > 0) {
+      if (ui.stateVersion && version < ui.stateVersion) return;
+      ui.stateVersion = Math.max(ui.stateVersion || 0, version);
+    }
     ui.snapshot = snap;
     ui.shutdown = snap.state === "shutdown";
     if ((snap.state === "idle" || snap.state === "shutdown") && player.current) {
@@ -802,10 +816,14 @@
       // During "loading" the utterance is still on its way, so keep the player state.
       stopLocalPlayback(false);
     }
+    if (player.current && snap.state === "playing") {
+      // Follow the server's shared paused state (also when another client paused/resumed).
+      syncPlayerPaused(!!snap.paused);
+    }
     // error banner
     if (snap.error) {
       if (snap.error !== ui.dismissedError) {
-        $("errorText").textContent = snap.error;
+        $("errorText").textContent = translateMessage(snap.error);
         $("errorBanner").hidden = false;
       }
     } else {
@@ -825,12 +843,124 @@
     $("statusText").textContent = translateStatus(snap.status_message || "");
   }
 
+  // German strings from the server (status + errors) mapped to English for the default UI.
+  const DE_EN_VERBS = { gespeichert: "saved", aktualisiert: "updated", gelöscht: "deleted", importiert: "imported" };
+  const DE_EN_EXACT = {
+    "Bereit.": "Ready.",
+    "Wiedergabe pausiert.": "Playback paused.",
+    "Wiedergabe fortgesetzt.": "Playback resumed.",
+    "Wiedergabe gestoppt.": "Playback stopped.",
+    "Fertig vorgelesen.": "Finished reading.",
+    "Modell entladen (Arbeitsspeicher/VRAM freigegeben).": "Model unloaded (memory/VRAM freed).",
+    "Download wird vorbereitet …": "Preparing download …",
+    "Download wird abgebrochen …": "Cancelling download …",
+    "Download abgebrochen. Bereits geladene Daten bleiben erhalten und werden beim nächsten Start fortgesetzt.":
+      "Download cancelled. Already loaded data is kept and continues on the next start.",
+    "Integritätsprüfung läuft …": "Integrity check running …",
+    "Integritätsprüfung läuft (SHA-256) …": "Integrity check running (SHA-256) …",
+    "Referenzstimme gelöscht.": "Reference voice deleted.",
+    "Gespeicherte Stimme gelöscht.": "Saved voice deleted.",
+    "Kein Client hat Audiodaten abgerufen – Wiedergabe wurde beendet.":
+      "No client fetched audio data – playback was stopped.",
+    "Verbindung zum Server verloren – läuft die Anwendung noch?":
+      "Connection to the server lost – is the application still running?",
+    "Der Server hat keine Wiedergabe-Kennung geliefert.": "The server did not return a playback ID.",
+    "Bitte zuerst einen Text zum Vorlesen eingeben.": "Please enter some text to read aloud first.",
+    "Bitte eine Stimmbeschreibung eingeben, z. B. „Eine warme, freundliche weibliche Stimme, ruhig und klar.“":
+      "Please enter a voice description, e.g. “A warm, friendly female voice, calm and clear.”",
+    "Keine Referenzstimme vorhanden. Bitte zuerst im Bereich Stimmklonung eine Audiodatei hochladen.":
+      "No reference voice available. Please upload an audio file in the Voice cloning section first.",
+    "Der lokale Server ist nicht erreichbar. Läuft RealTTS Portable noch?":
+      "The local server is not reachable. Is RealTTS Portable still running?",
+    "Es läuft bereits eine Wiedergabe oder ein Modell wird geladen.":
+      "Playback is already running or a model is loading.",
+    "Das aktive Modell ist nicht installiert. Bitte zuerst ein Modell herunterladen und aktivieren.":
+      "The active model is not installed. Please download and activate a model first.",
+    "Für das aktive Modell sind keine Stimmen verfügbar.": "No voices are available for the active model.",
+    "Die gewählte Stimme ist für das aktive Modell nicht verfügbar. Bitte erneut auswählen.":
+      "The selected voice is not available for the active model. Please select again.",
+    "Die gewählte Stimme ist für das aktive Modell nicht verfügbar.":
+      "The selected voice is not available for the active model.",
+    "Es läuft keine Wiedergabe, die pausiert werden kann.": "No playback is running that can be paused.",
+    "Es läuft keine pausierte Wiedergabe.": "No paused playback is running.",
+    "Es läuft keine Wiedergabe, die gestoppt werden kann.": "No playback is running that can be stopped.",
+    "Stimme und Sprache können nicht während der Wiedergabe oder des Ladens gewechselt werden.":
+      "Voice and language cannot be changed during playback or loading.",
+    "Kein aktives Modell.": "No active model.",
+    "Diese Sprache wird vom aktiven Modell nicht unterstützt.":
+      "This language is not supported by the active model.",
+    "Für die gewählte Sprache ist keine Stimme verfügbar.": "No voice is available for the selected language.",
+    "Modellreparatur ist während Wiedergabe oder Laden nicht möglich.":
+      "Model repair is not possible during playback or loading.",
+    "Unbekanntes Modell.": "Unknown model.",
+    "Dieses Modell ist bereits installiert.": "This model is already installed.",
+    "Es läuft bereits ein Download oder eine Integritätsprüfung. Bitte abwarten oder abbrechen.":
+      "A download or integrity check is already running. Please wait or cancel it.",
+    "Es läuft bereits ein Download oder eine Integritätsprüfung.":
+      "A download or integrity check is already running.",
+    "Es ist kein Download aktiv.": "No download is active.",
+    "Modellwechsel ist während Wiedergabe oder Laden nicht möglich.":
+      "Switching models is not possible during playback or loading.",
+    "Bitte warten, bis Download oder Integritätsprüfung beendet sind.":
+      "Please wait until the download or integrity check has finished.",
+    "Das Modell ist noch nicht vollständig installiert. Bitte zuerst herunterladen.":
+      "The model is not fully installed yet. Please download it first.",
+    "Das Modell ist nicht installiert und kann nicht geprüft werden.":
+      "The model is not installed and cannot be verified.",
+    "Das Modell ist nicht installiert.": "The model is not installed.",
+    "Das aktive Modell kann nicht gelöscht werden. Bitte zuerst ein anderes Modell aktivieren.":
+      "The active model cannot be deleted. Please activate another model first.",
+    "Löschen ist während Wiedergabe oder Laden nicht möglich.":
+      "Deleting is not possible during playback or loading.",
+    "Bitte warten, bis Wiedergabe oder Laden beendet sind.":
+      "Please wait until playback or loading has finished.",
+    "Die Stimm-Anweisung ist zu lang (höchstens 600 Zeichen).":
+      "The voice instruction is too long (max. 600 characters).",
+    "Stimmstil-Anweisungen unterstützt nur Qwen3-TTS 1.7B CustomVoice.":
+      "Voice style instructions are only supported by Qwen3-TTS 1.7B CustomVoice.",
+    "Stimmstil-Anweisungen unterstützt nur Qwen3-TTS 1.7B CustomVoice. Bitte das Feld leeren.":
+      "Voice style instructions are only supported by Qwen3-TTS 1.7B CustomVoice. Please clear the field.",
+    "Die Audiodatei konnte nicht dekodiert werden.": "The audio file could not be decoded.",
+    "Für OmniVoice ist das Transkript der Referenzaufnahme erforderlich (der genaue gesprochene Text der Audiodatei).":
+      "For OmniVoice the transcript of the reference recording is required (the exact spoken text of the audio file).",
+  };
+  const DE_EN_PATTERNS = [
+    [/^Synthese wird vorbereitet\s*(?:…|\.\.\.|\.)?$/, "Preparing synthesis …"],
+    [/^Wiedergabe wird gestoppt\s*(?:…|\.\.\.|\.)?$/, "Stopping playback …"],
+    [/^Lade Modell „(.+?)“\s*(?:…|\.\.\.|\.)?\s*\(einmalig, bitte warten\)$/, "Loading model “$1” … (one-time, please wait)"],
+    [/^Modell „(.+?)“ geladen in (.+) \(bleibt warm, bis das Modell wechselt\)\.$/,
+      "Model “$1” loaded in $2 (stays warm until the model changes)."],
+    [/^Modell „(.+?)“ geladen\.$/, "Model “$1” loaded."],
+    [/^Modell „(.+?)“ installiert und per SHA-256 geprüft\.$/, "Model “$1” installed and verified (SHA-256)."],
+    [/^Modell „(.+?)“ gelöscht\.$/, "Model “$1” deleted."],
+    [/^Modell konnte nicht gelöscht werden: (.+)$/, "Model could not be deleted: $1"],
+    [/^Download gestartet: (.+)$/, "Download started: $1"],
+    [/^Reparatur gestartet: (.+)$/, "Repair started: $1"],
+    [/^Download fehlgeschlagen: (.+)$/, "Download failed: $1"],
+    [/^Integritätsprüfung „(.+?)“: alle Dateien in Ordnung \(SHA-256 stimmt\)\.$/,
+      "Integrity check “$1”: all files OK (SHA-256 matches)."],
+    [/^Integritätsprüfung „(.+?)“ läuft\s*(?:…|\.\.\.|\.)?$/, "Integrity check for “$1” running …"],
+    [/^Integritätsprüfung „(.+?)“ fehlgeschlagen: (.+)$/, "Integrity check “$1” failed: $2"],
+    [/^Vorlesen mit (.+?) …$/, "Reading with $1 …"],
+    [/^Referenzstimme „(.+?)“ gespeichert \((.+)\)\.$/, "Reference voice “$1” saved ($2)."],
+    [/^Referenzstimme „(.+?)“ (gespeichert|aktualisiert|gelöscht|importiert)\.$/,
+      (m, name, verb) => `Reference voice “${name}” ${DE_EN_VERBS[verb]}.`],
+    [/^Stimme „(.+?)“ (gespeichert|aktualisiert)\.$/,
+      (m, name, verb) => `Voice “${name}” ${DE_EN_VERBS[verb]}.`],
+    [/^Anfrage fehlgeschlagen \(HTTP (\d+)\)\.$/, "Request failed (HTTP $1)."],
+    [/^Unerwarteter Fehler: (.*)$/, "Unexpected error: $1"],
+  ];
+  function translateMessage(message) {
+    const text = message === null || message === undefined ? "" : String(message);
+    if (!text || UI_LANG === "de") return text;
+    if (Object.prototype.hasOwnProperty.call(DE_EN_EXACT, text)) return DE_EN_EXACT[text];
+    for (const [pattern, replacement] of DE_EN_PATTERNS) {
+      if (pattern.test(text)) return text.replace(pattern, replacement);
+    }
+    return text;
+  }
   function translateStatus(message) {
-    if (!message) return "";
-    if (UI_LANG === "de") return message;
-    if (message === "Fertig vorgelesen.") return t("status.finished");
-    if (message === "Wiedergabe gestoppt.") return t("status.stopped");
-    return message;
+    return translateMessage(message || "");
   }
 
   function renderHeader() {
@@ -849,6 +979,14 @@
   }
 
   // ---------- model library ----------
+  function modelName(model) {
+    if (!model) return "";
+    return (UI_LANG === "en" && model.name_en) || model.name || "";
+  }
+  function modelDescription(model) {
+    if (!model) return "";
+    return (UI_LANG === "en" && model.description_en) || model.description || "";
+  }
   function modelMatches(model, filter, query) {
     const caps = model.capabilities || {};
     if (filter === "installed" && !model.installed) return false;
@@ -856,8 +994,12 @@
     if (filter === "piper" && model.engine !== "piper") return false;
     if (filter === "cloning" && !caps.voice_cloning) return false;
     if (query) {
-      const haystack = [model.name, model.description, model.id, model.engine, ...(model.language_labels || []), ...(model.languages || [])]
-        .join(" ").toLowerCase();
+      const langNames = (model.languages || []).flatMap((code) => LANGUAGE_NAMES[String(code || "")] || []);
+      const haystack = [
+        model.name, model.name_en, model.description, model.description_en,
+        model.id, model.engine, ...(model.language_labels || []), ...(model.language_labels_en || []),
+        ...(model.languages || []), ...langNames,
+      ].join(" ").toLowerCase();
       if (!haystack.includes(query)) return false;
     }
     return true;
@@ -923,13 +1065,13 @@
           role: "option",
           "aria-selected": selected ? "true" : "false",
           dataset: { id: model.id, engine: model.engine },
-          title: `${model.name} – ${model.description}`,
+          title: `${modelName(model)} – ${modelDescription(model)}`,
           onclick: () => selectModel(model.id),
         }, [
           el("span", { class: "model-icon" }, [svgIcon(gpu ? ICONS.gpu : ICONS.cpu)]),
           el("span", { class: "model-item-main" }, [
             el("span", { class: "model-name-row" }, [
-              el("span", { class: "model-name", text: model.name }),
+              el("span", { class: "model-name", text: modelName(model) }),
               el("span", { class: "model-state" }, stateBadges),
             ]),
             el("span", { class: "model-sub", text: meta.join(" · ") }),
@@ -974,13 +1116,14 @@
     const activateBtn = $("activateBtn");
     const verifyBtn = $("verifyBtn");
     const deleteBtn = $("deleteBtn");
+    const repairBtn = $("repairBtn");
     const taskBox = $("taskBox");
     const verifyNote = $("verifyNote");
     if (!model) {
       detail.replaceChildren(el("p", { text: t("model.detailNone") }));
       $("detailToggle").hidden = true;
       detail.hidden = true;
-      for (const b of [downloadBtn, activateBtn, verifyBtn, deleteBtn]) b.hidden = true;
+      for (const b of [downloadBtn, activateBtn, verifyBtn, deleteBtn, repairBtn]) b.hidden = true;
       taskBox.hidden = !snap.task;
       verifyNote.hidden = true;
       return;
@@ -1010,8 +1153,8 @@
       dl.append(el("dt", { text: k }), el("dd", { text: v || "–" }));
     }
     detail.replaceChildren(
-      el("h3", { text: model.name }),
-      el("p", { class: "detail-desc", text: model.description }),
+      el("h3", { text: modelName(model) }),
+      el("p", { class: "detail-desc", text: modelDescription(model) }),
       dl,
     );
 
@@ -1034,7 +1177,7 @@
       taskBox.hidden = false;
       const taskModel = snap.models.find((m) => m.id === task.model_id);
       $("taskLabel").textContent = task.kind === "verify"
-        ? t("task.verify", { name: taskModel ? taskModel.name : task.model_id })
+        ? t("task.verify", { name: taskModel ? modelName(taskModel) : task.model_id })
         : task.label || t("task.download");
       const cancelBtn = $("cancelBtn");
       cancelBtn.hidden = task.kind !== "download";
@@ -1061,8 +1204,14 @@
         ? t("verify.ok")
         : t("verify.failed", { details: (vr.messages || []).join("; ") });
       verifyNote.style.color = vr.ok ? "var(--success)" : "var(--danger)";
+      // Failed verification offers a repair (redownload) action; hidden while a task runs.
+      const repairAvailable = !vr.ok && !!vr.model_id;
+      repairBtn.hidden = !repairAvailable;
+      repairBtn.disabled = !repairAvailable || taskActive || !!snap.task;
     } else {
       verifyNote.hidden = true;
+      repairBtn.hidden = true;
+      repairBtn.disabled = true;
     }
   }
 
@@ -1082,7 +1231,8 @@
     const snap = ui.snapshot;
     const model = activeModel();
     const info = activeInfo();
-    $("activeModelName").textContent = model ? model.name : t("reader.noModel");
+    const infoName = (UI_LANG === "en" && info && info.name_en) || "";
+    $("activeModelName").textContent = model ? (infoName || modelName(model)) : (infoName || t("reader.noModel"));
     const badge = $("engineBadge");
     if (model) {
       badge.hidden = false;
@@ -1600,6 +1750,8 @@
       ui.modelListSig = "";
       ui.cloneSig = "";
       ui.designSig = "";
+      ui.voicesSig = "";
+      ui.activeModelRendered = null;
       renderHeader();
       renderModels();
       renderSelectedModel();
@@ -1715,6 +1867,17 @@
   }
 
   function setAudioState(state) { document.documentElement.dataset.audio = state; }
+
+  // Applies the server-confirmed paused state to the local player so pause/resume stays shared.
+  function syncPlayerPaused(paused) {
+    player.pausedFlag = !!paused;
+    const ctx = player.ctx;
+    if (!ctx) return;
+    try {
+      if (paused && ctx.state === "running") ctx.suspend().catch(() => {});
+      else if (!paused && ctx.state === "suspended") ctx.resume().catch(() => {});
+    } catch (err) { /* audio context may be closed */ }
+  }
 
   // ---------- current-sentence highlight (mirror backdrop behind the textarea) ----------
   function clearSentenceHighlight() {
@@ -1981,7 +2144,7 @@
     const needsClone = !!(info && info.cloning) && (info.voices || []).length === 0;
     $("speakBtn").disabled = !idle || !model || !model.installed || !snap.audio_available || !text || needsClone;
     $("pauseBtn").disabled = snap.state !== "playing";
-    $("stopBtn").disabled = snap.state !== "playing" && snap.state !== "loading";
+    $("stopBtn").disabled = !canStop(snap);
     $("pauseLabel").textContent = snap.paused ? t("transport.resume") : t("transport.pause");
     const pauseSvg = $("pauseBtn").querySelector("svg");
     if (pauseSvg) {
@@ -2050,23 +2213,12 @@
   async function onPauseToggle() {
     const snap = ui.snapshot;
     if (!snap || snap.state !== "playing") return;
-    const pausing = !snap.paused;
-    if (pausing) {
-      player.pausedFlag = true;
-      if (player.ctx && player.ctx.state === "running") {
-        try { await player.ctx.suspend(); } catch (err) { /* ignore */ }
-      }
-    } else {
-      player.pausedFlag = false;
-      if (player.ctx && player.ctx.state === "suspended") {
-        try { await player.ctx.resume(); } catch (err) { /* ignore */ }
-      }
-    }
-    await action(pausing ? "/api/pause" : "/api/resume", {});
+    // Send first; the confirmed snapshot applies pausedFlag/AudioContext (shared across clients).
+    await action(snap.paused ? "/api/resume" : "/api/pause", {});
   }
   async function onStop() {
     const snap = ui.snapshot;
-    if (!snap || (snap.state !== "playing" && snap.state !== "loading")) return;
+    if (!canStop(snap)) return;
     stopLocalPlayback();
     await action("/api/stop", {});
   }
@@ -2121,20 +2273,27 @@
     const model = selectedModel();
     if (!model) return;
     const result = await action("/api/models/activate", { model_id: model.id });
-    if (result) showToast(t("model.loadingToast", { name: model.name }));
+    if (result) showToast(t("model.loadingToast", { name: modelName(model) }));
   });
   $("verifyBtn").addEventListener("click", async () => {
     const model = selectedModel();
     if (!model) return;
     await action("/api/models/verify", { model_id: model.id });
   });
+  $("repairBtn").addEventListener("click", async () => {
+    const snap = ui.snapshot;
+    const vr = snap && snap.verify_result;
+    if (!vr || vr.ok || !vr.model_id) return;
+    if (snap.task_active || snap.task) return;
+    await action("/api/models/download", { model_id: vr.model_id, repair: true });
+  });
   $("deleteBtn").addEventListener("click", async () => {
     const model = selectedModel();
     if (!model) return;
-    const ok = window.confirm(t("model.deleteConfirm", { name: model.name }));
+    const ok = window.confirm(t("model.deleteConfirm", { name: modelName(model) }));
     if (!ok) return;
     const result = await action("/api/models/delete", { model_id: model.id });
-    if (result) showToast(t("model.deletedToast", { name: model.name }));
+    if (result) showToast(t("model.deletedToast", { name: modelName(model) }));
   });
 
   // ---------- clone form ----------
@@ -2187,13 +2346,8 @@
     const lang = $("languageSelect").value;
     ui.language = lang;
     const info = activeInfo();
-    const voices = voicesForLanguage(info, lang);
-    // keep the same speaker across languages when available (Qwen CustomVoice)
-    const prev = info ? (info.voices || []).find((v) => v.id === ui.voiceId) : null;
-    let nextVoice = voices[0] || null;
-    if (prev && prev.speaker) {
-      nextVoice = voices.find((v) => v.speaker === prev.speaker) || nextVoice;
-    }
+    // Keep clone/design identity first, then speaker (Qwen CustomVoice), then first voice.
+    const nextVoice = info ? nextVoiceForLanguage(info.voices || [], ui.voiceId, lang) : null;
     ui.voiceId = nextVoice ? nextVoice.id : "";
     rebuildVoiceOptions();
     $("voiceField").hidden = !showVoiceField(info, lang);
@@ -2377,8 +2531,7 @@
   });
   // Best effort: stop server-side playback when the tab is closed while playing.
   window.addEventListener("pagehide", () => {
-    const state = ui.snapshot && ui.snapshot.state;
-    if (TOKEN && (state === "loading" || state === "playing")) {
+    if (TOKEN && canStop(ui.snapshot)) {
       stopLocalPlayback(false);
       try {
         fetch("/api/stop", {

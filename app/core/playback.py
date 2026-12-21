@@ -48,12 +48,17 @@ class PlaybackCallbacks:
 class AudioFeed:
     """Bounded queue of 24 kHz PCM chunks for one utterance, consumed by the browser."""
 
+    PAUSED_GRACE_SECONDS = 300.0
+
     def __init__(self, utterance_id: str, max_buffer_seconds: float = 2.5,
-                 consumer_timeout: float = 30.0, is_paused=None) -> None:
+                 consumer_timeout: float = 30.0, is_paused=None,
+                 paused_grace: float | None = 300.0) -> None:
         self.utterance_id = utterance_id
         self.max_buffer_seconds = float(max_buffer_seconds)
         self._consumer_timeout = float(consumer_timeout) if consumer_timeout is not None else None
+        self._paused_grace = float(paused_grace) if paused_grace is not None else None
         self._is_paused = is_paused or (lambda: False)
+        self._paused_since: float | None = None
         self._cond = threading.Condition()
         self._chunks: deque[tuple[int, bytes, int, dict | None]] = deque()
         self._next_seq = 1
@@ -86,15 +91,25 @@ class AudioFeed:
             return self._buffered_seconds
 
     def _expire_if_abandoned(self) -> bool:
-        """Cancel the feed when no client has fetched for the consumer timeout."""
+        """Cancel the feed when no client has fetched for too long (also while paused)."""
         if self._consumer_timeout is None:
             return False
         now = time.monotonic()
         if self._is_paused():
-            self._last_consumer = now
+            if self._paused_since is None:
+                self._paused_since = now
+            if self._paused_grace is not None and now - self._paused_since > self._paused_grace:
+                return self._cancel_abandoned()
             return False
+        if self._paused_since is not None:
+            # Unpausing restarts the regular consumer timeout from now.
+            self._paused_since = None
+            self._last_consumer = now
         if now - self._last_consumer <= self._consumer_timeout:
             return False
+        return self._cancel_abandoned()
+
+    def _cancel_abandoned(self) -> bool:
         self._cancelled = True
         if not self._error:
             self._error = "Kein Client hat Audiodaten abgerufen – Wiedergabe wurde beendet."
@@ -115,9 +130,15 @@ class AudioFeed:
             while (not self._closed and not self._cancelled
                    and self._chunks and self._buffered_seconds >= self.max_buffer_seconds):
                 wait = 0.25
-                if self._consumer_timeout is not None and not self._is_paused():
-                    remaining = self._consumer_timeout - (time.monotonic() - self._last_consumer)
-                    wait = max(0.01, min(wait, remaining))
+                if self._consumer_timeout is not None:
+                    now = time.monotonic()
+                    if self._is_paused():
+                        if self._paused_grace is not None:
+                            since = self._paused_since if self._paused_since is not None else now
+                            wait = max(0.01, min(wait, self._paused_grace - (now - since)))
+                    else:
+                        remaining = self._consumer_timeout - (now - self._last_consumer)
+                        wait = max(0.01, min(wait, remaining))
                 self._cond.wait(wait)
                 if self._expire_if_abandoned():
                     return False
@@ -156,6 +177,8 @@ class AudioFeed:
         deadline = time.monotonic() + max(0.0, float(timeout))
         with self._cond:
             self._last_consumer = time.monotonic()
+            if self._paused_since is not None:
+                self._paused_since = self._last_consumer
             while True:
                 while self._chunks and self._chunks[0][0] <= after_seq:
                     _, pcm, sr, _meta = self._chunks.popleft()
@@ -177,6 +200,8 @@ class AudioFeed:
                     return {"done": False, "pending": True, "stale": False}
                 self._cond.wait(min(remaining, 0.5))
                 self._last_consumer = time.monotonic()
+                if self._paused_since is not None:
+                    self._paused_since = self._last_consumer
 
 
 class PlaybackController:
@@ -185,6 +210,8 @@ class PlaybackController:
     # Extra time (beyond the audio duration) the worker waits for the client's "finished"
     # message before assuming the browser tab is gone and ending the utterance.
     CLIENT_FINISH_GRACE_SECONDS = 45.0
+    # Maximum time a paused utterance may wait without the client fetching/reporting finished.
+    PAUSED_GRACE_SECONDS = 300.0
     METRICS_MAX_BYTES = 2 * 1024 * 1024
 
     def __init__(self, models: list[dict], callbacks: PlaybackCallbacks | None = None) -> None:
@@ -220,6 +247,8 @@ class PlaybackController:
         return utterance_id
 
     def preload(self, model_id: str) -> None:
+        # A stale Stop flag from an earlier utterance must not block a fresh activation.
+        self._cancel.clear()
         self._commands.put(("preload", model_id))
 
     def unload(self) -> None:
@@ -360,6 +389,9 @@ class PlaybackController:
         return elapsed
 
     def _do_preload(self, model_id: str) -> None:
+        if self._cancel.is_set():
+            self._emit_state("idle")
+            return
         self._emit_state("loading")
         try:
             self._ensure_loaded(model_id)
@@ -385,6 +417,7 @@ class PlaybackController:
         """Wait until the browser reports that playback ended. Returns True if cancelled."""
         previous = time.monotonic()
         waited_running = 0.0
+        waited_paused = 0.0
         limit = audio_seconds + self.CLIENT_FINISH_GRACE_SECONDS
         while True:
             if feed.finished_event.wait(0.1):
@@ -396,15 +429,34 @@ class PlaybackController:
             previous = now
             with self._cond:
                 paused = self._pause_flag
-            if not paused:
+            if paused:
+                waited_paused += delta
+                if waited_paused > self.PAUSED_GRACE_SECONDS:
+                    logging.warning(
+                        "Wiedergabe war zu lange pausiert (%.0f s) – Wiedergabe wird beendet.",
+                        waited_paused,
+                    )
+                    return True
+            else:
+                waited_paused = 0.0
                 waited_running += delta
-            if waited_running > limit:
-                logging.warning(
-                    "Browser hat das Wiedergabeende nicht gemeldet (%.0f s ohne Fortschritt) – "
-                    "Wiedergabe wird beendet.", waited_running,
-                )
-                return True
+                if waited_running > limit:
+                    logging.warning(
+                        "Browser hat das Wiedergabeende nicht gemeldet (%.0f s ohne Fortschritt) – "
+                        "Wiedergabe wird beendet.", waited_running,
+                    )
+                    return True
         return self._cancel.is_set()
+
+    def _finish_cancelled(self, feed: AudioFeed) -> None:
+        feed.close(cancelled=True)
+        with self._feed_lock:
+            if self._feed is feed:
+                self._feed = None
+            self._pending_utterance = None
+        self.callbacks.on_status("Wiedergabe gestoppt.")
+        self._emit_state("idle")
+        self.callbacks.on_utterance_finished(True)
 
     def _do_speak(self, job: dict) -> None:
         started = time.perf_counter()
@@ -425,10 +477,15 @@ class PlaybackController:
                 self._feed.cancel()
             feed = AudioFeed(utterance_id, buffer_seconds,
                              consumer_timeout=self.CONSUMER_TIMEOUT_SECONDS,
-                             is_paused=lambda: self._pause_flag)
+                             is_paused=lambda: self._pause_flag,
+                             paused_grace=self.PAUSED_GRACE_SECONDS)
             self._feed = feed
             if self._pending_utterance == utterance_id:
                 self._pending_utterance = None
+        if self._cancel.is_set():
+            # Stop was pressed before loading started: do not load the model.
+            self._finish_cancelled(feed)
+            return
 
         self._emit_state("loading")
         try:
@@ -437,14 +494,7 @@ class PlaybackController:
             self._fail(_friendly(exc), feed)
             return
         if self._cancel.is_set():
-            feed.close(cancelled=True)
-            with self._feed_lock:
-                if self._feed is feed:
-                    self._feed = None
-                self._pending_utterance = None
-            self.callbacks.on_status("Wiedergabe gestoppt.")
-            self._emit_state("idle")
-            self.callbacks.on_utterance_finished(True)
+            self._finish_cancelled(feed)
             return
 
         adapter = self._adapter

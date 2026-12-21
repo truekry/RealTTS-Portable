@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-import json
 import logging
 import os
 import secrets
@@ -13,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import registry
 from .paths import ROOT, VOICES_DIR, rel, resolve_relative
 
 CLONES_DIR = VOICES_DIR / "qwen" / "clones"
@@ -30,24 +30,15 @@ class CloneError(ValueError):
 
 
 def _load_registry() -> list[dict]:
-    try:
-        raw = json.loads(CLONES_FILE.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError) as exc:
-        logging.warning("Stimmen-Registry konnte nicht gelesen werden: %s", exc)
-        return []
-    entries = raw.get("clones") if isinstance(raw, dict) else None
-    if not isinstance(entries, list):
-        return []
-    return [e for e in entries if isinstance(e, dict) and e.get("id") and e.get("file")]
+    return registry.load_entries(
+        CLONES_FILE, "clones", error_cls=CloneError,
+        accept=lambda e: bool(e.get("id") and e.get("file")),
+        label="Die Referenzstimmen-Liste",
+    )
 
 
 def _save_registry(entries: list[dict]) -> None:
-    CLONES_FILE.parent.mkdir(parents=True, exist_ok=True)
-    temp = CLONES_FILE.with_name(CLONES_FILE.name + ".tmp")
-    temp.write_text(json.dumps({"clones": entries}, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temp, CLONES_FILE)
+    registry.save_entries(CLONES_FILE, "clones", entries)
 
 
 def list_clones() -> list[dict]:

@@ -19,5 +19,10 @@ set "PYTHONIOENCODING=utf-8"
 "%~dp0python_embeded\python.exe" "%~dp0app\update.py" %*
 set "RC=%ERRORLEVEL%"
 echo.
-pause
+set "NOPAUSE="
+for %%A in (%*) do (
+  if /i "%%~A"=="--yes" set "NOPAUSE=1"
+  if /i "%%~A"=="--check" set "NOPAUSE=1"
+)
+if not defined NOPAUSE pause
 endlocal & exit /b %RC%

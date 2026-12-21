@@ -218,7 +218,9 @@ def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None)
 
     Liefert (heruntergeladene Dateien, gelöschte Dateien, geladene Bytes).
     Unveränderte Dateien werden weder geladen noch angefasst; erst nach
-    erfolgreichem Download aller Dateien wird etwas ersetzt.
+    erfolgreichem Download aller Dateien wird etwas ersetzt. Vor jedem Eingriff
+    in den Zielbaum werden alle betroffenen Dateien gesichert und bei einem
+    Fehler wiederhergestellt.
     """
     root = Path(root)
     sha = str(sha).strip()
@@ -230,33 +232,68 @@ def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None)
         _write_marker(root, sha)
         return 0, 0, 0
     staging = root / "cache" / f"update-{os.getpid()}"
-    total_bytes = 0
+    backup_dir = staging / "backup"
     try:
         if staging.exists():
             shutil.rmtree(staging)
         staging.mkdir(parents=True, exist_ok=True)
+        total_bytes = 0
         for rel in downloads:
             dest = staging.joinpath(*rel.split("/"))
             dest.parent.mkdir(parents=True, exist_ok=True)
             fetch(rel, sha, dest)
             total_bytes += dest.stat().st_size if dest.is_file() else 0
-        removed = 0
+
+        # Alle betroffenen Dateien sichern, bevor der Zielbaum verändert wird.
+        marker = root / MARKER_NAME
+        marker_existed = marker.is_file()
+        backed_up: list[str] = []
+        created: list[str] = []
         for rel in removals:
             if rel == "config/config.yaml":
                 continue
             target = root.joinpath(*rel.split("/"))
             if target.is_file() or target.is_symlink():
-                target.unlink()
-                removed += 1
-        installed = 0
+                _backup_file(target, backup_dir.joinpath(*rel.split("/")))
+                backed_up.append(rel)
         for rel in downloads:
             target = root.joinpath(*rel.split("/"))
             if rel == "config/config.yaml" and target.exists():
                 continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _replace_file(staging.joinpath(*rel.split("/")), target)
-            installed += 1
-        _write_marker(root, sha)
+            if target.is_file() or target.is_symlink():
+                _backup_file(target, backup_dir.joinpath(*rel.split("/")))
+                backed_up.append(rel)
+            else:
+                created.append(rel)
+        if marker_existed:
+            _backup_file(marker, backup_dir / MARKER_NAME)
+
+        try:
+            removed = 0
+            for rel in removals:
+                if rel == "config/config.yaml":
+                    continue
+                target = root.joinpath(*rel.split("/"))
+                if target.is_file() or target.is_symlink():
+                    target.unlink()
+                    removed += 1
+            installed = 0
+            for rel in downloads:
+                target = root.joinpath(*rel.split("/"))
+                if rel == "config/config.yaml" and target.exists():
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _replace_file(staging.joinpath(*rel.split("/")), target)
+                installed += 1
+            _write_marker(root, sha)
+        except BaseException as exc:
+            try:
+                _restore_backups(root, backup_dir, backed_up, created, marker_existed)
+            except OSError as rollback_exc:
+                raise UpdateError(
+                    f"Update fehlgeschlagen und Wiederherstellung unvollständig: {exc}; {rollback_exc}"
+                ) from exc
+            raise
         return installed, removed, total_bytes
     except UpdateError:
         raise
@@ -264,6 +301,28 @@ def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None)
         raise UpdateError(f"Update fehlgeschlagen: {exc}") from exc
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+def _backup_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+
+
+def _restore_backups(root: Path, backup_dir: Path, backed_up: list[str], created: list[str], marker_existed: bool) -> None:
+    """Gesicherte Dateien zurückkopieren und neu angelegte Dateien wieder entfernen."""
+    for rel in backed_up:
+        target = root.joinpath(*rel.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _replace_file(backup_dir.joinpath(*rel.split("/")), target)
+    for rel in created:
+        target = root.joinpath(*rel.split("/"))
+        if target.is_file() or target.is_symlink():
+            target.unlink()
+    marker = root / MARKER_NAME
+    if marker_existed:
+        _replace_file(backup_dir / MARKER_NAME, marker)
+    else:
+        marker.unlink(missing_ok=True)
 
 
 def _is_managed(rel: str) -> bool:

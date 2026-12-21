@@ -9,6 +9,7 @@ const {
   formatBytes,
   formatSeconds,
   highlightRange,
+  nextVoiceForLanguage,
 } = require("../app/web/static/helpers.js");
 
 function pcmBase64(int16Values) {
@@ -105,4 +106,83 @@ test("highlightRange returns null when the sentence cannot be located", () => {
   assert.equal(highlightRange("Changed text", { start: 0, end: 4, text: "Missing" }, "Original", 0), null);
   assert.equal(highlightRange("Changed text", { start: 0, end: 4 }, "Original", 0), null);
   assert.equal(highlightRange("Changed text", { start: 0, end: 4, text: "" }, "Original", 0), null);
+});
+
+test("highlightRange converts code-point offsets to UTF-16 when emoji precede the sentence", () => {
+  const full = "😀 Hallo Welt. Zweiter Satz.";
+  // Python code points: "😀 Hallo Welt." = 0..13, "Zweiter Satz." = 14..27
+  const first = highlightRange(full, { start: 0, end: 13 }, full, 0);
+  assert.deepEqual(first, { start: 0, end: 14 });
+  assert.equal(full.slice(first.start, first.end), "😀 Hallo Welt.");
+  const second = highlightRange(full, { start: 14, end: 27 }, full, 0);
+  assert.deepEqual(second, { start: 15, end: 28 });
+  assert.equal(full.slice(second.start, second.end), "Zweiter Satz.");
+});
+
+test("highlightRange converts code-point offsets when emoji are inside the sentence", () => {
+  const full = "Hi 😀 there. Next.";
+  // Python code points: "Hi 😀 there." = 0..11 (11 code points, 12 UTF-16 units)
+  const first = highlightRange(full, { start: 0, end: 11 }, full, 0);
+  assert.deepEqual(first, { start: 0, end: 12 });
+  assert.equal(full.slice(first.start, first.end), "Hi 😀 there.");
+  const second = highlightRange(full, { start: 12, end: 17 }, full, 0);
+  assert.deepEqual(second, { start: 13, end: 18 });
+  assert.equal(full.slice(second.start, second.end), "Next.");
+});
+
+test("highlightRange applies the base offset with emoji before and inside the selection", () => {
+  const full = "😀 Intro. Hi 😀 there.";
+  const base = full.indexOf("Hi");
+  assert.equal(base, 10);
+  const range = highlightRange(full, { start: 0, end: 11 }, full, base);
+  assert.deepEqual(range, { start: 10, end: 22 });
+  assert.equal(full.slice(range.start, range.end), "Hi 😀 there.");
+});
+
+test("highlightRange falls back to meta.text with emoji when the text changed", () => {
+  const range = highlightRange("Neu 😀 Hallo Welt.", { start: 0, end: 6, text: "Hallo Welt." }, "Alt", 0);
+  assert.deepEqual(range, { start: 7, end: 18 });
+});
+
+test("nextVoiceForLanguage keeps a cloned voice identity across languages", () => {
+  const voices = [
+    { id: "qwen:vivian:en", language: "en", speaker: "Vivian" },
+    { id: "clone:b:en", language: "en", speaker: "" },
+    { id: "clone:a:en", language: "en", speaker: "" },
+    { id: "clone:a:de", language: "de", speaker: "" },
+    { id: "clone:b:de", language: "de", speaker: "" },
+  ];
+  const next = nextVoiceForLanguage(voices, "clone:b:de", "en");
+  assert.equal(next.id, "clone:b:en");
+});
+
+test("nextVoiceForLanguage keeps a design voice identity across languages", () => {
+  const voices = [
+    { id: "preset:en:1", language: "en", speaker: "" },
+    { id: "design:d1:en", language: "en", speaker: "" },
+    { id: "design:d2:en", language: "en", speaker: "" },
+    { id: "design:d2:de", language: "de", speaker: "" },
+  ];
+  const next = nextVoiceForLanguage(voices, "design:d2:de", "en");
+  assert.equal(next.id, "design:d2:en");
+});
+
+test("nextVoiceForLanguage matches the speaker for presets, then falls back to the first voice", () => {
+  const voices = [
+    { id: "qwen:serena:en", language: "en", speaker: "Serena" },
+    { id: "qwen:vivian:en", language: "en", speaker: "Vivian" },
+    { id: "qwen:vivian:de", language: "de", speaker: "Vivian" },
+    { id: "qwen:serena:de", language: "de", speaker: "Serena" },
+  ];
+  assert.equal(nextVoiceForLanguage(voices, "qwen:vivian:de", "en").id, "qwen:vivian:en");
+  assert.equal(nextVoiceForLanguage(voices, "qwen:unknown:de", "en").id, "qwen:serena:en");
+  assert.equal(nextVoiceForLanguage(voices, "", "en").id, "qwen:serena:en");
+  const noSpeaker = voices.map((v) => ({ ...v, speaker: "" }));
+  assert.equal(nextVoiceForLanguage(noSpeaker, "qwen:vivian:de", "en").id, "qwen:serena:en");
+});
+
+test("nextVoiceForLanguage returns null when the language has no voices", () => {
+  const voices = [{ id: "qwen:vivian:de", language: "de", speaker: "Vivian" }];
+  assert.equal(nextVoiceForLanguage(voices, "qwen:vivian:de", "fr"), null);
+  assert.equal(nextVoiceForLanguage(null, "x", "en"), null);
 });

@@ -69,10 +69,6 @@ class ModelManager:
     def _part_path(dest: Path) -> Path:
         return dest.with_name(dest.name + ".part")
 
-    @staticmethod
-    def resolve_file(relative_path: str) -> Path:
-        return resolve_relative(relative_path)
-
     @classmethod
     def part_file(cls, relative_path: str) -> Path:
         return cls._part_path(resolve_relative(relative_path))
@@ -170,11 +166,16 @@ class ModelManager:
         report = progress or (lambda done, total, label: None)
         total = self.total_bytes(model)
 
+        # Hash existing same-size files up front so corrupt ones are downloaded again and
+        # counted in the free-space check instead of being skipped as installed.
+        already_valid: set[int] = set()
         needed = 0
-        for entry in model["files"]:
+        for index, entry in enumerate(model["files"]):
             dest = resolve_relative(entry["path"])
             size = int(entry["size"])
-            if dest.is_file() and dest.stat().st_size == size:
+            if (dest.is_file() and dest.stat().st_size == size
+                    and self._sha256(dest, cancel) == str(entry["sha256"]).lower()):
+                already_valid.add(index)
                 continue
             part = self._part_path(dest)
             have = min(part.stat().st_size, size) if part.is_file() else 0
@@ -188,15 +189,15 @@ class ModelManager:
             )
 
         base = 0
-        for entry in model["files"]:
+        for index, entry in enumerate(model["files"]):
             self._check_cancel(cancel)
             size = int(entry["size"])
             dest = resolve_relative(entry["path"])
             part = self._part_path(dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.is_file() and dest.stat().st_size == size:
+            if index in already_valid:
                 base += size
-                report(base, total, f"{dest.name} ist bereits vorhanden")
+                report(base, total, f"{dest.name} ist bereits vorhanden und geprüft")
                 continue
             if dest.is_file():
                 dest.unlink()

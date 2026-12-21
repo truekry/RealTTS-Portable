@@ -289,6 +289,40 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual((self.root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
         self.assertEqual(list((self.root / "cache").glob("update-*")), [])
 
+    def test_apply_file_changes_replace_failure_restores_tree(self) -> None:
+        local = "a" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+
+        def fake_download(rel: str, sha: str, dest: Path) -> None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text("NEU: " + rel, encoding="utf-8")
+
+        real_replace = update._replace_file
+        calls: list[Path] = []
+
+        def failing_replace(src: Path, dst: Path) -> None:
+            calls.append(dst)
+            if len(calls) == 2:
+                raise OSError("Datei ist gesperrt")
+            real_replace(src, dst)
+
+        files = [
+            {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
+            {"filename": "app/new_file.py", "status": "added", "previous_filename": ""},
+            {"filename": "app/old_stale.py", "status": "removed", "previous_filename": ""},
+            {"filename": "README.md", "status": "modified", "previous_filename": ""},
+        ]
+        with mock.patch.object(update, "_replace_file", side_effect=failing_replace):
+            with self.assertRaises(update.UpdateError):
+                update.apply_file_changes(self.root, files, SHA, downloader=fake_download)
+        # Fehler beim zweiten Ersetzen: erste Ersetzung und Löschung müssen zurückgerollt sein.
+        self.assertEqual((self.root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+        self.assertEqual((self.root / "app/old_stale.py").read_text(encoding="utf-8"), "stale\n")
+        self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), "# Alt\n")
+        self.assertFalse((self.root / "app/new_file.py").exists())
+        self.assertEqual((self.root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
+        self.assertEqual(list((self.root / "cache").glob("update-*")), [])
+
     def test_main_network_error_has_no_traceback(self) -> None:
         err = update.UpdateError("GitHub-Abfrage fehlgeschlagen. Bitte Internetverbindung prüfen.")
         with mock.patch.object(update, "check_remote", side_effect=err):

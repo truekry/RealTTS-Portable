@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import os
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,7 +32,9 @@ _POST_ROUTES = {
     "/api/settings": lambda s, d: s.set_settings(d.get("volume"), d.get("speed")),
     "/api/selection": lambda s, d: s.set_selection(d.get("voice_id"), d.get("language"), d.get("instruct")),
     "/api/audio/finished": lambda s, d: s.audio_finished(str(d.get("utterance_id") or "")),
-    "/api/models/download": lambda s, d: s.start_download(str(d.get("model_id") or "")),
+    "/api/models/download": lambda s, d: s.start_download(
+        str(d.get("model_id") or ""), repair=bool(d.get("repair"))
+    ),
     "/api/models/cancel": lambda s, d: s.cancel_download(),
     "/api/models/activate": lambda s, d: s.activate_model(str(d.get("model_id") or "")),
     "/api/models/verify": lambda s, d: s.verify_model(str(d.get("model_id") or "")),
@@ -49,7 +52,9 @@ _POST_ROUTES = {
 
 class AppHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR lets a second process bind a port that is already listening;
+    # keep it off there so the free-port fallback in main.py works.
+    allow_reuse_address = os.name != "nt"
     request_queue_size = 64
 
     def __init__(self, address, service: AppService, token: str, server_mode: bool = False) -> None:

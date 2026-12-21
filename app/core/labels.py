@@ -24,5 +24,29 @@ LANGUAGE_LABELS = {
 }
 
 
+LANGUAGE_LABELS_EN = {
+    "de": "German",
+    "en": "English",
+    "zh": "Chinese",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "fr": "French",
+    "es": "Spanish",
+    "it": "Italian",
+    "ru": "Russian",
+    "pt": "Portuguese",
+    "nl": "Dutch",
+    "pl": "Polish",
+    "cs": "Czech",
+    "da": "Danish",
+    "sv": "Swedish",
+    "no": "Norwegian",
+    "fi": "Finnish",
+    "hu": "Hungarian",
+    "el": "Greek",
+    "ar": "Arabic",
+}
+
+
 def language_label(code: str) -> str:
     return LANGUAGE_LABELS.get(code, code)
