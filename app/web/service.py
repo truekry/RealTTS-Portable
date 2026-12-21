@@ -9,9 +9,10 @@ import threading
 import time
 import uuid
 
-from core import clones, designs
+from core import clones, designs, pronunciation
 from core.clones import CloneError
 from core.designs import DesignError
+from core.pronunciation import PronunciationError
 from core.hardware import detect_gpu
 from core.labels import LANGUAGE_LABELS, LANGUAGE_LABELS_EN, language_label, language_label_en
 from core.paths import ensure_dirs
@@ -85,6 +86,8 @@ class AppService:
         self._designs_cache: list[dict] | None = None
         self._clones_error: str | None = None
         self._designs_error: str | None = None
+        self._pronunciation_cache: list[dict] | None = None
+        self._pronunciation_error: str | None = None
         self._warn_times: dict[tuple, float] = {}
         self._status_cache: dict[str, dict] | None = None
         self._activation_previous: str | None = None
@@ -191,6 +194,9 @@ class AppService:
         self._voices_cache.clear()
         self._designs_cache = None
 
+    def _invalidate_pronunciation(self) -> None:
+        self._pronunciation_cache = None
+
     def _remove_voice_selections(self, prefix: str) -> None:
         voices_map = dict(self.settings.get("voice_by_model"))
         changed = False
@@ -234,13 +240,30 @@ class AppService:
                 return []
         return self._designs_cache
 
+    def _pronunciation_public_locked(self) -> list[dict]:
+        if self._pronunciation_cache is None:
+            try:
+                self._pronunciation_cache = pronunciation.list_entries()
+                self._pronunciation_error = None
+            except PronunciationError as exc:
+                self._pronunciation_error = str(exc)
+                self._warn_rate_limited_locked(
+                    ("pronunciation", self._pronunciation_error),
+                    "Aussprache-Wörterbuch konnte nicht gelesen werden: %s", exc,
+                )
+                return []
+        return self._pronunciation_cache
+
     def _voice_library_error_locked(self) -> str | None:
         self._clones_public_locked()
         self._designs_public_locked()
+        self._pronunciation_public_locked()
         if self._clones_error:
             return self._clones_error
         if self._designs_error:
             return self._designs_error
+        if self._pronunciation_error:
+            return self._pronunciation_error
         return next((msg for msg in self._voices_errors.values() if msg), None)
 
     def _on_task_progress(self, model_id: str, done: int, total: int, label: str) -> None:
@@ -457,6 +480,7 @@ class AppService:
                 "task_active": self._task_active or self.tasks.running_kind() is not None,
                 "verify_result": dict(self.verify_result) if self.verify_result else None,
                 "models": models,
+                "pronunciation": [dict(e) for e in self._pronunciation_public_locked()],
                 "voice_library_error": self._voice_library_error_locked(),
                 "language_labels": LANGUAGE_LABELS,
                 "language_labels_en": LANGUAGE_LABELS_EN,
@@ -905,3 +929,52 @@ class AppService:
             self.error_message = ""
             self.status_message = "Gespeicherte Stimme gelöscht."
             return {"ok": True, "designs": [designs.public_design(d) for d in designs.list_designs()]}
+
+    # -- pronunciation dictionary ---------------------------------------------------------
+    def add_pronunciation(self, word, replacement, case_sensitive=False) -> dict:
+        with self._lock:
+            try:
+                entry = pronunciation.add_entry(word, replacement, bool(case_sensitive))
+            except PronunciationError as exc:
+                raise ApiError(str(exc)) from exc
+            self._invalidate_pronunciation()
+            self.error_message = ""
+            self.status_message = f"Aussprache-Eintrag „{entry['word']}“ gespeichert."
+            return {
+                "ok": True,
+                "entry": entry,
+                "pronunciation": [dict(e) for e in self._pronunciation_public_locked()],
+            }
+
+    def delete_pronunciation(self, entry_id: str) -> dict:
+        with self._lock:
+            try:
+                pronunciation.delete_entry(str(entry_id or ""))
+            except PronunciationError as exc:
+                raise ApiError(str(exc), 404) from exc
+            self._invalidate_pronunciation()
+            self.error_message = ""
+            self.status_message = "Aussprache-Eintrag gelöscht."
+            return {
+                "ok": True,
+                "pronunciation": [dict(e) for e in self._pronunciation_public_locked()],
+            }
+
+    def export_pronunciation(self) -> dict:
+        with self._lock:
+            try:
+                export = pronunciation.export_data()
+            except PronunciationError as exc:
+                raise ApiError(str(exc)) from exc
+            return {"ok": True, "export": export}
+
+    def import_pronunciation(self, payload) -> dict:
+        with self._lock:
+            try:
+                entries = pronunciation.import_data(payload)
+            except PronunciationError as exc:
+                raise ApiError(str(exc)) from exc
+            self._invalidate_pronunciation()
+            self.error_message = ""
+            self.status_message = f"{len(entries)} Aussprache-Einträge importiert."
+            return {"ok": True, "pronunciation": [dict(e) for e in entries]}

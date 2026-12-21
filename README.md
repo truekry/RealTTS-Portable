@@ -1,9 +1,13 @@
 # RealTTS Portable
 
-**Version 1.2** · Portable Windows text-to-speech application with a browser interface and client-side audio playback.<br>
+**Version 1.3** · Portable Windows text-to-speech application with a browser interface and client-side audio playback.<br>
 License: MIT (see [`LICENSE`](LICENSE)) for the original RealTTS Portable source code; third-party components and models keep their own licenses.
 
 RealTTS Portable bundles a Python runtime, native TTS engines, and a local web UI in one folder. It runs offline after the models are downloaded, needs no account, and sends no telemetry. Audio is always played in the browser of the client PC that has the web interface open (Web Audio API), so the server itself does not need an audio output device.
+
+## What's new in 1.3
+
+- **Pronunciation Dictionary:** new tab between Clone & Design and Settings to define how words or phrases are read aloud, with optional case sensitivity, per-entry Play button, deletion, and JSON export/import; entries are stored on the server.
 
 ## What's new in 1.1
 
@@ -15,9 +19,10 @@ RealTTS Portable bundles a Python runtime, native TTS engines, and a local web U
 
 ## Features
 
-- **Three-tab browser UI** with a left navigation menu:
-  - **Read aloud** – pick a model, language, voice, enter text, and start/pause/stop playback. Includes speaking speed, volume, and optional voice-style/design instructions for Qwen models.
-  - **Clone & Design** – manage reference voices and voice profiles, upload recordings for voice cloning, build OmniVoice voice profiles from attributes (gender, age, pitch, style, accent, Chinese dialect), and set a default speaking speed per created voice that is applied automatically when the voice is selected.
+- **Four-tab browser UI** with a left navigation menu:
+  - **Read aloud** - pick a model, language, voice, enter text, and start/pause/stop playback. Includes speaking speed, volume, and optional voice-style/design instructions for Qwen models.
+  - **Clone & Design** - manage reference voices and voice profiles, upload recordings for voice cloning, build OmniVoice voice profiles from attributes (gender, age, pitch, style, accent, Chinese dialect), and set a default speaking speed per created voice that is applied automatically when the voice is selected.
+  - **Pronunciation Dictionary** - define server-side word/phrase replacements for pronunciation, with optional case sensitivity, per-entry audio test, deletion, and JSON export/import.
   - **Settings** - interface language (English default, German selectable) and the playback pre-buffer switch. UI preferences are stored in the browser.
 - **Bilingual interface** (English / German) with light and dark themes.
 - **Client-side playback** - the server produces 24 kHz mono PCM chunks; the browser pulls them via long-poll and plays them with the Web Audio API. Pause, resume, stop, volume, and pitch-preserving WSOLA speed changes work during playback.
@@ -81,8 +86,8 @@ Do not copy or zip the working/release folder directly; a clean release must be 
 Build a clean release folder from the Git-tracked files plus `python_embeded` (runtime data, secrets, settings, logs, cache, model and voice files are excluded; tracked `.gitkeep` files and `config/models.json` / `config/config.yaml` are kept; a fresh `.realtts-commit` from the current Git `HEAD` is written for the updater):
 
 ```powershell
-python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.2
-python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.2 --zip
+python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.3
+python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.3 --zip
 ```
 
 - The packager refuses to build when tracked files have uncommitted changes (`git status --porcelain --untracked-files=no` is non-empty), so the release always matches its `.realtts-commit` marker. Commit or discard local edits first.

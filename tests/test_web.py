@@ -26,6 +26,7 @@ if str(APP_DIR) not in sys.path:
 
 from core import clones, designs  # noqa: E402
 from core import playback as playback_mod  # noqa: E402
+from core import pronunciation  # noqa: E402
 from core import settings as settings_mod  # noqa: E402
 from engines.base import AudioChunk, Voice  # noqa: E402
 from version import VERSION  # noqa: E402
@@ -52,6 +53,7 @@ def _isolated_voice_patches(root: Path) -> list:
         mock.patch.object(clones, "rel", rel_tmp),
         mock.patch.object(clones, "resolve_relative", resolve_tmp),
         mock.patch.object(designs, "DESIGNS_FILE", root / "voices" / "qwen" / "designs.json"),
+        mock.patch.object(pronunciation, "PRONUNCIATION_FILE", root / "voices" / "pronunciation.json"),
         mock.patch.object(settings_mod, "SETTINGS_FILE", root / "config" / "settings.json"),
         mock.patch.object(playback_mod, "LOGS_DIR", root / "logs"),
         mock.patch.object(playback_mod, "METRICS_FILE", root / "logs" / "metrics.jsonl"),
@@ -457,6 +459,45 @@ class WebApiTests(unittest.TestCase):
         self.assertFalse(payload["accepted"])
         status, payload, _ = self.json_request("POST", "/api/audio/finished", {"utterance_id": ""})
         self.assertEqual(status, 400)
+
+    def test_pronunciation_dictionary_api_and_persistence(self) -> None:
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/add", {
+            "word": "SQL", "replacement": "Sequel", "case_sensitive": True,
+        })
+        self.assertEqual(status, 200, payload)
+        entry = payload["entry"]
+        self.assertEqual(entry["word"], "SQL")
+        self.assertEqual(entry["replacement"], "Sequel")
+        self.assertTrue(entry["case_sensitive"])
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/add", {
+            "word": "sql", "replacement": "es-qu-el", "case_sensitive": False,
+        })
+        self.assertEqual(status, 400, payload)
+        status, snap, _headers = self.json_request("GET", "/api/state", content_type="")
+        self.assertEqual(status, 200)
+        self.assertTrue(any(e["id"] == entry["id"] for e in snap["pronunciation"]))
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/add", {
+            "word": "Dr.", "replacement": "Doktor", "case_sensitive": False,
+        })
+        self.assertEqual(status, 200, payload)
+        second = payload["entry"]
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/export", {})
+        self.assertEqual(status, 200, payload)
+        export = payload["export"]
+        self.assertEqual(export["format"], "realtts-pronunciation")
+        self.assertEqual(len(export["entries"]), 2)
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/delete", {"entry_id": second["id"]})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(len(payload["pronunciation"]), 1)
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/delete", {"entry_id": second["id"]})
+        self.assertEqual(status, 404, payload)
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/import", {"export": export})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(len(payload["pronunciation"]), 2)
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/import", {"format": "falsch", "entries": []})
+        self.assertEqual(status, 400, payload)
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/delete", {"entry_id": entry["id"]})
+        self.assertIn(status, (200, 404))
 
     # -- local mode host protection ---------------------------------------------------
     def test_local_mode_rejects_foreign_host_header(self) -> None:

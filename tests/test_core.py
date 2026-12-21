@@ -23,7 +23,7 @@ APP_DIR = Path(__file__).resolve().parents[1] / "app"
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from core import audio, clones, designs, hardware, paths, segmentation  # noqa: E402
+from core import audio, clones, designs, hardware, paths, pronunciation, segmentation  # noqa: E402
 from core.clones import CloneError  # noqa: E402
 from core.config import load_config  # noqa: E402
 from core.playback import AudioFeed, PlaybackCallbacks, PlaybackController, encode_chunk_response  # noqa: E402
@@ -181,7 +181,7 @@ class CatalogTests(unittest.TestCase):
         engines = {model["engine"] for model in models}
         self.assertTrue({"piper", "qwen", "omnivoice"} <= engines)
         by_id = {model["id"]: model for model in models}
-        # Version 1.2.0 catalogue: larger Qwen3 models incl. VoiceDesign and Voice Cloning.
+        # Version 1.3.0 catalogue: larger Qwen3 models incl. VoiceDesign and Voice Cloning.
         for expected, mode in [
             ("qwen3-tts-0.6b-customvoice-q8", "custom_voice"),
             ("qwen3-tts-1.7b-customvoice-q4", "custom_voice"),
@@ -1266,6 +1266,64 @@ class _FakeEngine:
         if gate is not None:
             gate.wait(5.0)
         type(self).unloaded.set()
+
+
+class PronunciationDictionaryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._patch = mock.patch.object(
+            pronunciation, "PRONUNCIATION_FILE", Path(self._tmp.name) / "pronunciation.json"
+        )
+        self._patch.start()
+
+    def tearDown(self) -> None:
+        self._patch.stop()
+        self._tmp.cleanup()
+
+    def test_add_list_delete_export_import(self) -> None:
+        entry = pronunciation.add_entry("SQL", "Sequel", case_sensitive=True)
+        self.assertEqual(entry["word"], "SQL")
+        self.assertTrue(entry["case_sensitive"])
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.add_entry("sql", "anders")
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.add_entry("", "x")
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.add_entry("x", " ")
+        exported = pronunciation.export_data()
+        self.assertEqual(exported["format"], "realtts-pronunciation")
+        self.assertEqual(exported["entries"][0]["word"], "SQL")
+        pronunciation.delete_entry(entry["id"])
+        self.assertEqual(pronunciation.list_entries(), [])
+        imported = pronunciation.import_data(exported)
+        self.assertEqual(len(imported), 1)
+        self.assertEqual(imported[0]["word"], "SQL")
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.import_data({"format": "wrong", "entries": []})
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.import_data({"entries": [{"word": "a", "replacement": "b"}, {"word": "A", "replacement": "c"}]})
+
+    def test_apply_case_boundaries_longest_and_no_cascade(self) -> None:
+        entries = [
+            {"word": "SQL", "replacement": "Sequel", "case_sensitive": False},
+            {"word": "Dr.", "replacement": "Doktor", "case_sensitive": True},
+            {"word": "New York", "replacement": "NYC", "case_sensitive": True},
+            {"word": "York", "replacement": "Y", "case_sensitive": True},
+            {"word": "A", "replacement": "B", "case_sensitive": True},
+            {"word": "B", "replacement": "C", "case_sensitive": True},
+        ]
+        self.assertEqual(
+            pronunciation.apply_dictionary("SQL and sql, Drama, Dr. Dr.ino, New York, York, A", entries),
+            "Sequel and Sequel, Drama, Doktor Dr.ino, NYC, Y, B",
+        )
+        self.assertEqual(
+            pronunciation.apply_dictionary("SQL", [{"word": "sql", "replacement": "X", "case_sensitive": True}]),
+            "SQL",
+        )
+        self.assertEqual(
+            pronunciation.apply_dictionary("sql", [{"word": "sql", "replacement": "X", "case_sensitive": True}]),
+            "X",
+        )
 
 
 class TaskControllerTests(unittest.TestCase):

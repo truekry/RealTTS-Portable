@@ -1,7 +1,7 @@
 """Baut ein sauberes Release-Verzeichnis aus Git-Dateien plus python_embeded.
 
 Aufruf (im Projektordner):
-    python_embeded\\python.exe package_release.py --dest ..\\RealTTS-Portable-1.2 [--zip]
+    python_embeded\\python.exe package_release.py --dest ..\\RealTTS-Portable-1.3 [--zip]
 
 Kopiert nur von Git verfolgte Dateien (ohne Laufzeitdaten wie Zugriffstoken,
 Einstellungen, Logs, Cache, Stimmen oder Modelle) sowie python_embeded in einen

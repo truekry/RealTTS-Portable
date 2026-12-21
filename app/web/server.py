@@ -56,6 +56,14 @@ _POST_ROUTES = {
     "/api/voices/designs/add": lambda s, d: s.save_design(d.get("name"), d.get("instruction"), d.get("speed")),
     "/api/voices/designs/update": lambda s, d: s.update_design(d.get("design_id"), d.get("speed"), d.get("name")),
     "/api/voices/designs/delete": lambda s, d: s.delete_design(str(d.get("design_id") or "")),
+    "/api/pronunciation/add": lambda s, d: s.add_pronunciation(
+        d.get("word"), d.get("replacement"), d.get("case_sensitive") is True
+    ),
+    "/api/pronunciation/delete": lambda s, d: s.delete_pronunciation(str(d.get("entry_id") or "")),
+    "/api/pronunciation/export": lambda s, d: s.export_pronunciation(),
+    "/api/pronunciation/import": lambda s, d: s.import_pronunciation(
+        d.get("export") if isinstance(d.get("export"), dict) else d
+    ),
 }
 
 

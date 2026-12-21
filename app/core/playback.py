@@ -18,6 +18,7 @@ import time
 from collections import deque
 
 from engines.registry import create_engine
+from . import pronunciation
 from .audio import OUTPUT_RATE, ChunkProcessor
 from .paths import LOGS_DIR, METRICS_FILE, ROOT
 from .segmentation import split_text_spans
@@ -546,6 +547,11 @@ class PlaybackController:
         if not segments:
             self._fail("Bitte zuerst einen Text zum Vorlesen eingeben.", feed)
             return
+        try:
+            dictionary = pronunciation.compile_dictionary(pronunciation.list_entries())
+        except pronunciation.PronunciationError as exc:
+            logging.warning("Aussprache-Wörterbuch nicht lesbar: %s", exc)
+            dictionary = pronunciation.compile_dictionary([])
 
         self._emit_state("playing")
         self.callbacks.on_status(f"Vorlesen mit {self._models[model_id]['name']} …")
@@ -580,7 +586,8 @@ class PlaybackController:
                     aborted = True
                     break
                 last_meta = {"index": seg_index, "start": seg_start, "end": seg_end, "text": segment}
-                iterator = adapter.synthesize_stream(segment, voice, self._cancel, instruct)
+                spoken_segment = dictionary.apply(segment)
+                iterator = adapter.synthesize_stream(spoken_segment, voice, self._cancel, instruct)
                 try:
                     while True:
                         if self._cancel.is_set():

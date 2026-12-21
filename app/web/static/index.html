@@ -68,6 +68,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M12 18v3M4.2 7.5l2.6 1.5M17.2 15l2.6 1.5M4.2 16.5l2.6-1.5M17.2 9l2.6-1.5"/><circle cx="12" cy="12" r="3.2"/></svg>
           <span data-i18n="nav.voices">Clone &amp; Design</span>
         </button>
+        <button class="tab-btn" type="button" role="tab" id="tabBtnPronunciation" data-tab="pronunciation" aria-selected="false" aria-controls="tab-pronunciation">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5z"/><path d="M8 8h8M8 12h6"/></svg>
+          <span data-i18n="nav.pronunciation">Pronunciation Dictionary</span>
+        </button>
         <button class="tab-btn" type="button" role="tab" id="tabBtnSettings" data-tab="settings" aria-selected="false" aria-controls="tab-settings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.7 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.7h.05A1.7 1.7 0 0 0 10.08 3.14V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.3 9v.05a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.02z"/></svg>
           <span data-i18n="nav.settings">Settings</span>
@@ -329,6 +333,45 @@
                 </div>
                 <div id="designList" class="design-list"></div>
               </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- ===================== PRONUNCIATION DICTIONARY TAB ===================== -->
+        <div class="tab-panel" id="tab-pronunciation" role="tabpanel" aria-labelledby="tabBtnPronunciation" hidden>
+          <div class="studio-wrap">
+            <section class="card studio-card" id="pronunciationCard">
+              <div class="studio-head">
+                <div>
+                  <h2 data-i18n="pron.title">Pronunciation Dictionary</h2>
+                  <p class="small muted" data-i18n="pron.desc">Define how words or phrases should be read aloud. Replacements are applied on the server before synthesis.</p>
+                </div>
+                <div class="studio-actions">
+                  <button id="pronImportBtn" class="btn small" type="button" data-i18n="pron.import">Import dictionary</button>
+                  <input id="pronImportFile" type="file" accept=".json,application/json" hidden>
+                  <button id="pronExportBtn" class="btn small" type="button" data-i18n="pron.export">Export dictionary</button>
+                </div>
+              </div>
+              <form id="pronForm" class="pron-form">
+                <div class="field">
+                  <label for="pronWord" data-i18n="pron.word">Word / phrase</label>
+                  <input id="pronWord" type="text" maxlength="200" autocomplete="off" placeholder="e.g. SQL" data-i18n-placeholder="pron.wordPlaceholder">
+                </div>
+                <div class="field">
+                  <label for="pronReplacement" data-i18n="pron.say">Read as</label>
+                  <input id="pronReplacement" type="text" maxlength="500" autocomplete="off" placeholder="e.g. Sequel" data-i18n-placeholder="pron.sayPlaceholder">
+                </div>
+                <label class="toggle-label pron-case" for="pronCase">
+                  <input id="pronCase" type="checkbox">
+                  <span data-i18n="pron.caseSensitive">Match case</span>
+                </label>
+                <button id="pronAddBtn" class="btn small primary" type="submit" data-i18n="pron.add">Add entry</button>
+              </form>
+              <div class="studio-subhead">
+                <h3 data-i18n="pron.saved">Saved entries</h3>
+                <span id="pronHint" class="small muted"></span>
+              </div>
+              <div id="pronList" class="pron-list"></div>
             </section>
           </div>
         </div>

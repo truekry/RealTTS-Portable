@@ -1,4 +1,4 @@
-/* RealTTS Portable 1.2.0 – modern light/dark theme (no external assets, fully offline) */
+/* RealTTS Portable 1.3.0 – modern light/dark theme (no external assets, fully offline) */
 
 :root {
   --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Inter", "Helvetica Neue", Arial, sans-serif;
@@ -562,6 +562,17 @@ input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: var(--focu
 .design-form { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
 .design-form input { flex: 1 1 190px; min-height: 36px; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface-solid); }
 .design-form .btn { min-height: 36px; flex: none; }
+.pron-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto auto; gap: 10px; align-items: end; }
+.pron-form .field { min-width: 0; }
+.pron-form input[type="text"] { min-height: 38px; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface-solid); width: 100%; }
+.pron-form .btn { min-height: 38px; white-space: nowrap; }
+.pron-case { white-space: nowrap; padding-bottom: 9px; }
+.pron-list { display: flex; flex-direction: column; gap: 8px; }
+.pron-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 9px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); }
+.pron-pair { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.pron-word { font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
+.pron-arrow { color: var(--muted); }
+.pron-replacement { color: var(--text); overflow-wrap: anywhere; }
 .example-chip {
   border: 1px dashed var(--border-strong); background: transparent; color: var(--muted);
   font-size: 12px; padding: 4px 9px; border-radius: 999px; text-align: left;
@@ -792,6 +803,7 @@ input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: var(--focu
 @media (max-width: 640px) {
   .app { padding: 12px 12px 8px; }
   .options-grid, .clone-form { grid-template-columns: 1fr; grid-template-areas: "lang" "voice" "volume" "speed"; }
+  .pron-form { grid-template-columns: 1fr; }
   .brand-text p { display: none; }
   .pill { max-width: 100%; }
   .key-hint { display: none; }

@@ -1,4 +1,4 @@
-/* RealTTS Portable 1.2 - browser frontend: client-side Web Audio playback, light/dark themes */
+/* RealTTS Portable 1.3 - browser frontend: client-side Web Audio playback, light/dark themes */
 (() => {
   "use strict";
 
@@ -25,6 +25,7 @@
       "header.shutdown": "Quit",
       "nav.read": "Read aloud",
       "nav.voices": "Clone & Design",
+      "nav.pronunciation": "Pronunciation Dictionary",
       "nav.settings": "Settings",
       "github.title": "RealTTS Portable on GitHub",
       "library.title": "Model library",
@@ -232,6 +233,31 @@
       "starter.sichuan": "Sichuan",
       "settings.title": "Settings",
       "settings.language": "Interface language",
+      "pron.title": "Pronunciation Dictionary",
+      "pron.desc": "Define how words or phrases should be read aloud. Replacements are applied on the server before synthesis.",
+      "pron.import": "Import dictionary",
+      "pron.export": "Export dictionary",
+      "pron.word": "Word / phrase",
+      "pron.wordPlaceholder": "e.g. SQL",
+      "pron.say": "Read as",
+      "pron.sayPlaceholder": "e.g. Sequel",
+      "pron.caseSensitive": "Match case",
+      "pron.add": "Add entry",
+      "pron.saved": "Saved entries",
+      "pron.empty": "No pronunciation entries yet.",
+      "pron.savedCount": "{count} entries",
+      "pron.caseOn": "Case-sensitive",
+      "pron.caseOff": "Case-insensitive",
+      "pron.deleteTitle": "Delete entry",
+      "pron.playAria": "Play pronunciation of {name}",
+      "pron.deleteConfirm": "Delete pronunciation entry “{name}”?",
+      "pron.deletedToast": "Pronunciation entry deleted.",
+      "pron.addedToast": "Pronunciation entry “{name}” saved.",
+      "pron.needWord": "Please enter a word or phrase.",
+      "pron.needReplacement": "Please enter how the entry should be read.",
+      "pron.importConfirm": "Replace the current pronunciation dictionary with the imported entries?",
+      "pron.importInvalid": "Invalid pronunciation dictionary file (JSON expected).",
+      "pron.importedToast": "{count} pronunciation entries imported.",
       "settings.prebuffer": "Playback buffer (OmniVoice / Qwen3-TTS)",
       "settings.prebufferHint": "Prebuffers audio before playback starts so upcoming sentences are ready without pauses; choose the buffer size below.",
       "settings.bufferSize": "Buffer size",
@@ -258,6 +284,7 @@
       "header.shutdown": "Beenden",
       "nav.read": "Vorlesen",
       "nav.voices": "Klonen & Design",
+      "nav.pronunciation": "Phonetisches Wörterbuch",
       "nav.settings": "Einstellungen",
       "github.title": "RealTTS Portable auf GitHub",
       "library.title": "Modellbibliothek",
@@ -465,6 +492,31 @@
       "starter.sichuan": "Sichuan",
       "settings.title": "Einstellungen",
       "settings.language": "Sprache der Oberfläche",
+      "pron.title": "Phonetisches Wörterbuch",
+      "pron.desc": "Lege fest, wie Wörter oder Phrasen vorgelesen werden. Die Ersetzungen werden auf dem Server vor der Synthese angewendet.",
+      "pron.import": "Wörterbuch importieren",
+      "pron.export": "Wörterbuch exportieren",
+      "pron.word": "Wort / Phrase",
+      "pron.wordPlaceholder": "z. B. SQL",
+      "pron.say": "Aussprache / Lesweise",
+      "pron.sayPlaceholder": "z. B. Sequel",
+      "pron.caseSensitive": "Groß-/Kleinschreibung beachten",
+      "pron.add": "Eintrag hinzufügen",
+      "pron.saved": "Gespeicherte Einträge",
+      "pron.empty": "Noch keine Aussprache-Einträge vorhanden.",
+      "pron.savedCount": "{count} Einträge",
+      "pron.caseOn": "Groß-/Kleinschreibung beachten",
+      "pron.caseOff": "Ohne Beachtung der Groß-/Kleinschreibung",
+      "pron.deleteTitle": "Eintrag löschen",
+      "pron.playAria": "{name} anhören",
+      "pron.deleteConfirm": "Aussprache-Eintrag „{name}“ löschen?",
+      "pron.deletedToast": "Aussprache-Eintrag gelöscht.",
+      "pron.addedToast": "Aussprache-Eintrag „{name}“ gespeichert.",
+      "pron.needWord": "Bitte ein Wort oder eine Phrase eingeben.",
+      "pron.needReplacement": "Bitte angeben, wie der Eintrag ausgesprochen oder gelesen werden soll.",
+      "pron.importConfirm": "Das aktuelle Aussprache-Wörterbuch durch die importierten Einträge ersetzen?",
+      "pron.importInvalid": "Ungültige Wörterbuch-Datei (JSON erwartet).",
+      "pron.importedToast": "{count} Aussprache-Einträge importiert.",
       "settings.prebuffer": "Vorlese-Puffer (OmniVoice / Qwen3-TTS)",
       "settings.prebufferHint": "Puffert Audio vor dem Wiedergabestart, damit die nächsten Sätze ohne Pausen bereitstehen; Puffergröße unten wählen.",
       "settings.bufferSize": "Puffergröße",
@@ -562,6 +614,7 @@
     cpu: '<rect x="6" y="6" width="12" height="12" rx="2.5"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
     waveform: '<path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/>',
     trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
+    play: '<path d="M7 4.8v14.4a1 1 0 0 0 1.5.86l11.6-7.2a1 1 0 0 0 0-1.72L8.5 3.94A1 1 0 0 0 7 4.8z"/>',
   };
 
   // ---------- formatting ----------
@@ -626,6 +679,7 @@
     detailsOpen: false,
     prebuffer: true,
     bufferSeconds: 4,
+    pronSig: "",
     tab: "read",
     designInit: false,
     design: { gender: "", age: "", pitch: "", style: "", accent: "", dialect: "" },
@@ -640,7 +694,7 @@
   } catch (err) { ui.bufferSeconds = 4; }
   try {
     const storedTab = localStorage.getItem("realtts-tab");
-    if (storedTab === "read" || storedTab === "voices" || storedTab === "settings") ui.tab = storedTab;
+    if (storedTab === "read" || storedTab === "voices" || storedTab === "pronunciation" || storedTab === "settings") ui.tab = storedTab;
   } catch (err) { /* ignore */ }
 
   function activeModel(snap = ui.snapshot) {
@@ -846,6 +900,7 @@
     renderControls(snap);
     renderTransport(snap);
     renderStudio(snap);
+    renderPronunciation(snap);
     setStatus(snap.status_message || "");
   }
 
@@ -1422,6 +1477,50 @@
     renderDesignList(info, mode, idle);
   }
 
+  function renderPronunciation(snap) {
+    const list = $("pronList");
+    if (!list) return;
+    const entries = snap.pronunciation || [];
+    const canPlay = snap.state === "idle" && !!snap.active_model;
+    const sig = JSON.stringify([UI_LANG, canPlay, entries.map((e) => [e.id, e.word, e.replacement, !!e.case_sensitive])]);
+    if (sig === ui.pronSig) return;
+    ui.pronSig = sig;
+    const hint = $("pronHint");
+    if (hint) hint.textContent = entries.length ? t("pron.savedCount", { count: entries.length }) : "";
+    list.replaceChildren();
+    if (!entries.length) {
+      list.append(el("p", { class: "small muted", text: t("pron.empty") }));
+      return;
+    }
+    for (const entry of entries) {
+      list.append(el("div", { class: "pron-item" }, [
+        el("div", { class: "pron-pair" }, [
+          el("span", { class: "pron-word", text: entry.word }),
+          el("span", { class: "pron-arrow", text: "→" }),
+          el("span", { class: "pron-replacement", text: entry.replacement }),
+        ]),
+        el("div", { class: "voice-row-controls" }, [
+          el("button", {
+            class: "icon-btn small", type: "button",
+            title: t("pron.playAria", { name: entry.word }),
+            "aria-label": t("pron.playAria", { name: entry.word }),
+            disabled: !canPlay,
+            onclick: () => playPronunciation(entry),
+          }, [svgIcon(ICONS.play, { width: "16", height: "16" })]),
+          el("span", {
+            class: `badge ${entry.case_sensitive ? "warn" : ""}`.trim(),
+            text: entry.case_sensitive ? t("pron.caseOn") : t("pron.caseOff"),
+          }),
+          el("button", {
+            class: "icon-btn small", type: "button", title: t("pron.deleteTitle"),
+            "aria-label": t("pron.deleteConfirm", { name: entry.word }),
+            onclick: () => deletePronunciation(entry),
+          }, [svgIcon(ICONS.trash, { width: "16", height: "16" })]),
+        ]),
+      ]));
+    }
+  }
+
   function renderCloneList(info, idle, cloning) {
     const list = $("cloneList");
     const clones = (info && info.clones) || [];
@@ -1680,6 +1779,7 @@
       renderControls(ui.snapshot);
       renderTransport(ui.snapshot);
       renderStudio(ui.snapshot);
+      renderPronunciation(ui.snapshot);
       setStatus(ui.snapshot.status_message || "");
       updateInstructExampleState(ui.snapshot.state === "idle");
       applyDetailVisibility();
@@ -1998,7 +2098,7 @@
     await refreshState();
   }
 
-  function startClientPlayback(utteranceId) {
+  function startClientPlayback(utteranceId, highlight = true) {
     stopLocalPlayback(false);
     const ctx = ensureAudio();
     if (ctx.state === "suspended") ctx.resume().catch(() => {});
@@ -2035,7 +2135,11 @@
     player.current = st;
     player.pausedFlag = false;
     setAudioState("playing");
-    st.highlightTimer = setInterval(() => updateSentenceHighlight(st), 80);
+    if (highlight) {
+      st.highlightTimer = setInterval(() => updateSentenceHighlight(st), 80);
+    } else {
+      clearSentenceHighlight();
+    }
     pumpAudio(st);
   }
 
@@ -2167,11 +2271,9 @@
     }
   }
 
-  async function onSpeak() {
+  async function speakText(text, sourceFull = null) {
     const snap = ui.snapshot;
     if (!snap || snap.state !== "idle") return;
-    const text = $("textInput").value.trim();
-    if (!text) { showError("Bitte zuerst einen Text zum Vorlesen eingeben."); return; }
     const info = activeInfo();
     if (!info) return;
     const instr = info.instruction?.supported ? ($("instructInput").value || "").trim() : "";
@@ -2199,13 +2301,31 @@
     };
     const result = await action("/api/speak", payload);
     if (result && result.utterance_id) {
-      const rawValue = $("textInput").value;
-      ui.spokenFullText = rawValue;
-      ui.spokenBase = Math.max(0, rawValue.indexOf(text));
-      startClientPlayback(result.utterance_id);
+      if (sourceFull !== null) {
+        ui.spokenFullText = sourceFull;
+        ui.spokenBase = Math.max(0, sourceFull.indexOf(text));
+      } else {
+        ui.spokenFullText = text;
+        ui.spokenBase = 0;
+      }
+      startClientPlayback(result.utterance_id, sourceFull !== null);
     } else if (result) {
       showError("Der Server hat keine Wiedergabe-Kennung geliefert.");
     }
+  }
+
+  async function onSpeak() {
+    const snap = ui.snapshot;
+    if (!snap || snap.state !== "idle") return;
+    const text = $("textInput").value.trim();
+    if (!text) { showError("Bitte zuerst einen Text zum Vorlesen eingeben."); return; }
+    await speakText(text, $("textInput").value);
+  }
+
+  async function playPronunciation(entry) {
+    if (!entry || !entry.word) return;
+    if (!ui.snapshot || ui.snapshot.state !== "idle") return;
+    await speakText(entry.word, null);
   }
   async function onPauseToggle() {
     const snap = ui.snapshot;
@@ -2361,6 +2481,69 @@
     const file = input.files && input.files[0];
     input.value = "";
     await importCloneFile(file);
+  });
+
+  // ---------- pronunciation dictionary ----------
+  async function deletePronunciation(entry) {
+    if (!entry) return;
+    if (!window.confirm(t("pron.deleteConfirm", { name: entry.word }))) return;
+    const result = await action("/api/pronunciation/delete", { entry_id: entry.id });
+    if (!result) return;
+    showToast(t("pron.deletedToast"));
+  }
+
+  $("pronForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const word = $("pronWord").value.trim();
+    const replacement = $("pronReplacement").value.trim();
+    if (!word) { showError(t("pron.needWord")); $("pronWord").focus(); return; }
+    if (!replacement) { showError(t("pron.needReplacement")); $("pronReplacement").focus(); return; }
+    const result = await action("/api/pronunciation/add", {
+      word,
+      replacement,
+      case_sensitive: $("pronCase").checked,
+    });
+    if (!result) return;
+    $("pronForm").reset();
+    showToast(t("pron.addedToast", { name: word }));
+  });
+
+  $("pronExportBtn").addEventListener("click", async () => {
+    try {
+      const result = await api("/api/pronunciation/export", {});
+      if (!result || !result.export) throw new Error(t("pron.importInvalid"));
+      const blob = new Blob([JSON.stringify(result.export, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "realtts-pronunciation.json";
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      if (err.status === 403) handleAuthExpired(); else showError(err.message);
+    }
+  });
+
+  $("pronImportBtn").addEventListener("click", () => { if (!$("pronImportBtn").disabled) $("pronImportFile").click(); });
+  $("pronImportFile").addEventListener("change", async () => {
+    const input = $("pronImportFile");
+    const file = input.files && input.files[0];
+    input.value = "";
+    if (!file) return;
+    let payload;
+    try {
+      payload = JSON.parse(await file.text());
+    } catch (err) {
+      showError(t("pron.importInvalid"));
+      return;
+    }
+    const current = ((ui.snapshot && ui.snapshot.pronunciation) || []).length;
+    if (current > 0 && !window.confirm(t("pron.importConfirm"))) return;
+    const result = await action("/api/pronunciation/import", { export: payload });
+    if (!result) return;
+    showToast(t("pron.importedToast", { count: (result.pronunciation || []).length }));
   });
 
   // ---------- language / voice / instruct inputs ----------
