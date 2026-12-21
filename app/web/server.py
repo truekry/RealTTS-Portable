@@ -19,6 +19,7 @@ MAX_BODY_BYTES = 36 * 1024 * 1024  # base64 upload of up to 25 MB reference audi
 _STATIC_FILES = {
     "/static/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/static/helpers.js": ("helpers.js", "text/javascript; charset=utf-8"),
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
 
@@ -87,16 +88,46 @@ class RequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
-    def _send_json(self, status: int, payload: dict) -> None:
+    def _send_json(self, status: int, payload: dict, *, extra: dict | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._send(status, body, "application/json; charset=utf-8")
+        self._send(status, body, "application/json; charset=utf-8", extra=extra)
 
     def _error(self, status: int, message: str) -> None:
-        self._send_json(status, {"ok": False, "error": message})
+        self.close_connection = True
+        self._send_json(status, {"ok": False, "error": message}, extra={"Connection": "close"})
+        self._discard_unread_body()
+
+    def _discard_unread_body(self) -> None:
+        """Drain an unread POST body before closing (avoids a TCP reset on Windows)."""
+        if self.command != "POST" or getattr(self, "_body_read", False):
+            return
+        self._body_read = True
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return
+        if length <= 0:
+            return
+        try:
+            self.connection.settimeout(1.0)
+        except OSError:
+            return
+        remaining = min(length, MAX_BODY_BYTES + 1)
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
 
     def _token_ok(self) -> bool:
         provided = self.headers.get("X-App-Token", "")
-        return bool(provided) and hmac.compare_digest(provided, self.app.token)
+        token = self.app.token or ""
+        return bool(provided) and hmac.compare_digest(
+            provided.encode("utf-8", "replace"), token.encode("utf-8", "replace")
+        )
 
     def _host_allowed(self) -> bool:
         """Local mode only accepts loopback Host headers (DNS-rebinding protection)."""
@@ -134,6 +165,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise ApiError("Ungültige Content-Length.", 400) from None
         if length < 0 or length > MAX_BODY_BYTES:
             raise ApiError("Anfrage ist zu groß (maximal 36 MB).", 413)
+        self._body_read = True
         raw = self.rfile.read(length) if length else b"{}"
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -214,6 +246,7 @@ class RequestHandler(BaseHTTPRequestHandler):
     # -- POST ----------------------------------------------------------------------
     def do_POST(self) -> None:  # noqa: N802 - stdlib API
         path = urlparse(self.path).path
+        self._body_read = False
         if not self._host_allowed():
             self._error(403, "Dieser Host ist im lokalen Modus nicht erlaubt.")
             return

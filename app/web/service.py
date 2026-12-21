@@ -18,6 +18,7 @@ from core.paths import ensure_dirs
 from core.playback import PlaybackCallbacks, PlaybackController, encode_chunk_response
 from core.settings import Settings
 from core.tasks import TaskCallbacks, TaskController
+from core.util import clamp
 from engines.base import Voice
 from engines.registry import create_engine
 from model_manager.manager import ModelManager
@@ -31,10 +32,6 @@ class ApiError(Exception):
         super().__init__(message)
         self.message = message
         self.status = int(status)
-
-
-def _clamp(value: float, low: float, high: float) -> float:
-    return max(low, min(high, float(value)))
 
 
 def _as_float(value, name: str) -> float:
@@ -81,6 +78,10 @@ class AppService:
         self.task: dict | None = None
         self._task_active = False
         self._voices_cache: dict[str, list[Voice]] = {}
+        self._clones_cache: list[dict] | None = None
+        self._designs_cache: list[dict] | None = None
+        self._status_cache: dict[str, dict] | None = None
+        self._activation_previous: str | None = None
         self.stop_event = threading.Event()
 
         self.active_model_id = self._initial_active_model()
@@ -89,7 +90,7 @@ class AppService:
             on_status=self._on_status,
             on_error=self._on_error,
             on_model_loaded=self._on_model_loaded,
-            on_model_unloaded=self._on_model_unloaded,
+            on_model_load_failed=self._on_model_load_failed,
             on_metrics=self._on_metrics,
         )
         task_callbacks = TaskCallbacks(
@@ -139,10 +140,24 @@ class AppService:
         logging.error("Fehler: %s", message)
 
     def _on_model_loaded(self, model_id: str, seconds: float) -> None:
+        with self._lock:
+            if self.active_model_id == model_id:
+                self._activation_previous = None
         logging.info("Modell bereit: %s (%.2f s)", model_id, seconds)
 
-    def _on_model_unloaded(self, model_id: str) -> None:
-        return
+    def _on_model_load_failed(self, model_id: str, message: str) -> None:
+        with self._lock:
+            if self.active_model_id != model_id:
+                return
+            previous = self._activation_previous
+            self._activation_previous = None
+            if (previous and previous != model_id and self.manager.has(previous)
+                    and self.manager.status(previous)["installed"]):
+                self.active_model_id = previous
+            else:
+                self.active_model_id = None
+            self.settings.set("active_model", self.active_model_id)
+        logging.warning("Modellaktivierung fehlgeschlagen (%s): %s", model_id, message)
 
     def _on_metrics(self, metrics: dict) -> None:
         with self._lock:
@@ -152,9 +167,33 @@ class AppService:
     def _on_task_state_changed(self, running: bool) -> None:
         with self._lock:
             self._task_active = bool(running)
+            if not running:
+                self._invalidate_status()
+
+    def _invalidate_status(self) -> None:
+        self._status_cache = None
+
+    def _invalidate_clones(self) -> None:
+        self._voices_cache.clear()
+        self._clones_cache = None
+
+    def _invalidate_designs(self) -> None:
+        self._voices_cache.clear()
+        self._designs_cache = None
+
+    def _clones_public_locked(self) -> list[dict]:
+        if self._clones_cache is None:
+            self._clones_cache = [clones.public_clone(c) for c in clones.list_clones()]
+        return self._clones_cache
+
+    def _designs_public_locked(self) -> list[dict]:
+        if self._designs_cache is None:
+            self._designs_cache = [designs.public_design(d) for d in designs.list_designs()]
+        return self._designs_cache
 
     def _on_task_progress(self, model_id: str, done: int, total: int, label: str) -> None:
         with self._lock:
+            self._invalidate_status()
             if self.task is not None and self.task.get("model_id") == model_id:
                 self.task.update({
                     "done": done, "total": total, "label": label,
@@ -163,6 +202,7 @@ class AppService:
 
     def _on_download_finished(self, model_id: str) -> None:
         with self._lock:
+            self._invalidate_status()
             self.task = None
             model = self.manager.get(model_id)
             self.status_message = f"Modell „{model['name']}“ installiert und per SHA-256 geprüft."
@@ -174,6 +214,7 @@ class AppService:
 
     def _on_download_failed(self, model_id: str, message: str) -> None:
         with self._lock:
+            self._invalidate_status()
             self.task = None
             text = "Download fehlgeschlagen: " + message
             self.error_message = text
@@ -182,6 +223,7 @@ class AppService:
 
     def _on_download_cancelled(self, model_id: str) -> None:
         with self._lock:
+            self._invalidate_status()
             self.task = None
             self.error_message = ""
             self.status_message = (
@@ -192,6 +234,7 @@ class AppService:
     def _on_verify_finished(self, model_id: str, ok: bool, messages: list) -> None:
         name = self.manager.get(model_id)["name"]
         with self._lock:
+            self._invalidate_status()
             self.task = None
             self.verify_result = {"model_id": model_id, "ok": bool(ok), "messages": [str(m) for m in messages]}
             if ok:
@@ -205,12 +248,6 @@ class AppService:
     # -- voices / selection (lock held) ---------------------------------------------
     def _voices_for(self, model_id: str) -> list[Voice]:
         model = self.manager.get(model_id)
-        if _is_cloning_model(model):
-            try:
-                return create_engine(model).list_voices()
-            except Exception as exc:  # noqa: BLE001
-                logging.warning("Referenzstimmen nicht lesbar: %s", exc)
-                return []
         if model_id not in self._voices_cache:
             try:
                 self._voices_cache[model_id] = create_engine(model).list_voices()
@@ -218,6 +255,11 @@ class AppService:
                 logging.warning("Stimmenliste für %s nicht lesbar: %s", model_id, exc)
                 self._voices_cache[model_id] = []
         return self._voices_cache[model_id]
+
+    def _statuses_locked(self) -> dict[str, dict]:
+        if self._status_cache is None:
+            self._status_cache = {m["id"]: self.manager.status(m["id"]) for m in self.manager.models()}
+        return self._status_cache
 
     def _selection_locked(self, model_id: str | None) -> dict:
         if not model_id or not self.manager.has(model_id):
@@ -257,10 +299,10 @@ class AppService:
         cloning = _is_cloning_model(model)
         saved_designs: list[dict] = []
         if model.get("engine") == "omnivoice":
-            saved_designs = [designs.public_design(d) for d in designs.list_designs()
+            saved_designs = [dict(d) for d in self._designs_public_locked()
                              if str(d.get("engine") or "qwen") == "omnivoice"]
         elif mode == "voice_design":
-            saved_designs = [designs.public_design(d) for d in designs.list_designs()
+            saved_designs = [dict(d) for d in self._designs_public_locked()
                              if str(d.get("engine") or "qwen") == "qwen"]
         return {
             "id": model_id,
@@ -278,7 +320,7 @@ class AppService:
             ],
             "instruction": instruction,
             "cloning": cloning,
-            "clones": [clones.public_clone(c) for c in clones.list_clones()] if cloning else [],
+            "clones": [dict(c) for c in self._clones_public_locked()] if cloning else [],
             "designs": saved_designs,
         }
 
@@ -288,9 +330,10 @@ class AppService:
             active_info = self._active_info_locked()
             selection = self._selection_locked(self.active_model_id)
             models = []
+            statuses = self._statuses_locked()
             active_setting = self.active_model_id
             for model in self.manager.models():
-                status = self.manager.status(model["id"])
+                status = statuses[model["id"]]
                 models.append({
                     "id": model["id"],
                     "name": model["name"],
@@ -385,11 +428,11 @@ class AppService:
                     "Bitte eine Stimmbeschreibung eingeben, z. B. „Eine warme, freundliche weibliche Stimme, ruhig und klar.“"
                 )
             if speed is not None:
-                value = _clamp(_as_float(speed, "Sprechtempo"), 0.5, 2.0)
+                value = clamp(_as_float(speed, "Sprechtempo"), 0.5, 2.0)
                 self.settings.set("speed", value, save=False)
                 self.playback.set_speed(value)
             if volume is not None:
-                value = _clamp(_as_float(volume, "Lautstärke"), 0.0, 1.0)
+                value = clamp(_as_float(volume, "Lautstärke"), 0.0, 1.0)
                 self.settings.set("volume", value, save=False)
             self.settings.set(
                 "language_by_model",
@@ -397,6 +440,7 @@ class AppService:
                 save=False,
             )
             self.settings.remember_selection(model_id, chosen.id, effective_instruct)
+            self.settings.save()
             self.error_message = ""
             self.paused = False
             self.state = "loading"
@@ -430,7 +474,7 @@ class AppService:
 
     def stop_playback(self) -> dict:
         with self._lock:
-            if self.state != "playing":
+            if self.state not in ("playing", "loading"):
                 raise ApiError("Es läuft keine Wiedergabe, die gestoppt werden kann.", 409)
             self.paused = False
             self.status_message = "Wiedergabe wird gestoppt …"
@@ -464,10 +508,10 @@ class AppService:
     def set_settings(self, volume=None, speed=None) -> dict:
         with self._lock:
             if volume is not None:
-                value = _clamp(_as_float(volume, "Lautstärke"), 0.0, 1.0)
+                value = clamp(_as_float(volume, "Lautstärke"), 0.0, 1.0)
                 self.settings.set("volume", value, save=False)
             if speed is not None:
-                value = _clamp(_as_float(speed, "Sprechtempo"), 0.5, 2.0)
+                value = clamp(_as_float(speed, "Sprechtempo"), 0.5, 2.0)
                 self.settings.set("speed", value, save=False)
                 self.playback.set_speed(value)
             self.settings.save()
@@ -554,6 +598,7 @@ class AppService:
 
     def _activate_locked(self, model_id: str) -> None:
         model = self.manager.get(model_id)
+        self._activation_previous = self.active_model_id if self.active_model_id != model_id else None
         self.active_model_id = model_id
         self.settings.set("active_model", model_id)
         self.error_message = ""
@@ -601,6 +646,7 @@ class AppService:
             except OSError as exc:
                 raise ApiError(f"Modell konnte nicht gelöscht werden: {exc}", 500) from exc
             self._voices_cache.pop(model_id, None)
+            self._invalidate_status()
             if self.verify_result and self.verify_result.get("model_id") == model_id:
                 self.verify_result = None
             self.error_message = ""
@@ -631,6 +677,7 @@ class AppService:
                 entry = clones.add_clone(str(name or ""), str(transcript or ""), str(filename or ""), data)
             except CloneError as exc:
                 raise ApiError(str(exc)) from exc
+            self._invalidate_clones()
             current = self._selection_locked(model_id)
             if not current["voice_id"]:
                 language = current["language"] or self.manager.get(model_id)["languages"][0]
@@ -656,6 +703,7 @@ class AppService:
                     changed = True
             if changed:
                 self.settings.set("voice_by_model", voices_map)
+            self._invalidate_clones()
             self.error_message = ""
             self.status_message = "Referenzstimme gelöscht."
             return {"ok": True, "clones": [clones.public_clone(c) for c in clones.list_clones()]}
@@ -683,6 +731,7 @@ class AppService:
                                            speed=1.0 if speed is None else speed, engine=engine)
             except DesignError as exc:
                 raise ApiError(str(exc)) from exc
+            self._invalidate_designs()
             self.error_message = ""
             self.status_message = f"Stimme „{entry['name']}“ gespeichert."
             return {"ok": True, "design": designs.public_design(entry)}
@@ -695,6 +744,7 @@ class AppService:
                 entry = designs.update_design(str(design_id or ""), speed=speed, name=name)
             except DesignError as exc:
                 raise ApiError(str(exc)) from exc
+            self._invalidate_designs()
             self.error_message = ""
             self.status_message = f"Stimme „{entry['name']}“ aktualisiert."
             return {"ok": True, "design": designs.public_design(entry)}
@@ -717,10 +767,18 @@ class AppService:
                     "Referenzstimmen können nur mit dem aktiven Voice-Cloning-Modell (OmniVoice oder "
                     "Qwen3-TTS 1.7B Base) importiert werden. Bitte dieses Modell zuerst aktivieren.", 409,
                 )
+            if (self.manager.get(model_id).get("engine") == "omnivoice"
+                    and isinstance(payload, dict)
+                    and not str(payload.get("ref_text") or "").strip()):
+                raise ApiError(
+                    "Für OmniVoice ist das Transkript der Referenzaufnahme erforderlich "
+                    "(der genaue gesprochene Text der Audiodatei)."
+                )
             try:
                 entry = clones.import_clone(payload)
             except CloneError as exc:
                 raise ApiError(str(exc)) from exc
+            self._invalidate_clones()
             self.error_message = ""
             self.status_message = f"Referenzstimme „{entry['name']}“ importiert."
             return {"ok": True, "clone": clones.public_clone(entry)}
@@ -733,6 +791,7 @@ class AppService:
                 entry = clones.update_clone(str(clone_id or ""), speed=speed, name=name)
             except CloneError as exc:
                 raise ApiError(str(exc)) from exc
+            self._invalidate_clones()
             self.error_message = ""
             self.status_message = f"Referenzstimme „{entry['name']}“ aktualisiert."
             return {"ok": True, "clone": clones.public_clone(entry)}
@@ -745,6 +804,16 @@ class AppService:
                 designs.delete_design(str(design_id or ""))
             except DesignError as exc:
                 raise ApiError(str(exc), 404) from exc
+            voices_map = dict(self.settings.get("voice_by_model"))
+            prefix = f"design:{design_id}:"
+            changed = False
+            for key in list(voices_map):
+                if str(voices_map[key]).startswith(prefix):
+                    del voices_map[key]
+                    changed = True
+            if changed:
+                self.settings.set("voice_by_model", voices_map)
+            self._invalidate_designs()
             self.error_message = ""
             self.status_message = "Gespeicherte Stimme gelöscht."
             return {"ok": True, "designs": [designs.public_design(d) for d in designs.list_designs()]}

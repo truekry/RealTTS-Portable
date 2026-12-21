@@ -7,21 +7,55 @@ The service uses the portable folder's config/models.json and settings; test set
 from __future__ import annotations
 
 import json
+import os
 import re
+import socket
 import sys
+import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
+from core import clones, designs  # noqa: E402
+from core import playback as playback_mod  # noqa: E402
+from core import settings as settings_mod  # noqa: E402
+from engines.base import AudioChunk, Voice  # noqa: E402
 from version import VERSION  # noqa: E402
 from web.server import create_server  # noqa: E402
-from web.service import AppService  # noqa: E402
+from web.service import ApiError, AppService  # noqa: E402
+
+
+def _isolated_voice_patches(root: Path) -> list:
+    """Redirect voice registries and settings to a temporary root."""
+    clone_dir = root / "voices" / "qwen" / "clones"
+
+    def rel_tmp(path) -> str:
+        return Path(os.path.relpath(Path(path).resolve(), root.resolve())).as_posix()
+
+    def resolve_tmp(relative: str) -> Path:
+        candidate = (root / relative).resolve()
+        if candidate != root and root not in candidate.parents:
+            raise ValueError(f"Pfad verlässt Testordner: {relative}")
+        return candidate
+
+    return [
+        mock.patch.object(clones, "CLONES_DIR", clone_dir),
+        mock.patch.object(clones, "CLONES_FILE", root / "voices" / "qwen" / "clones.json"),
+        mock.patch.object(clones, "rel", rel_tmp),
+        mock.patch.object(clones, "resolve_relative", resolve_tmp),
+        mock.patch.object(designs, "DESIGNS_FILE", root / "voices" / "qwen" / "designs.json"),
+        mock.patch.object(settings_mod, "SETTINGS_FILE", root / "config" / "settings.json"),
+        mock.patch.object(playback_mod, "LOGS_DIR", root / "logs"),
+        mock.patch.object(playback_mod, "METRICS_FILE", root / "logs" / "metrics.jsonl"),
+    ]
 
 
 def _http_request(base: str, method: str, path: str, body=None, *, token: str | None = None,
@@ -59,6 +93,10 @@ def _http_json(base: str, method: str, path: str, body=None, **kwargs):
 class WebApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls._patches = _isolated_voice_patches(Path(cls._tmp.name))
+        for patch in cls._patches:
+            patch.start()
         cls.service = AppService()
         cls.server = create_server(cls.service, host="127.0.0.1", port=0)
         cls.port = cls.server.server_address[1]
@@ -69,7 +107,6 @@ class WebApiTests(unittest.TestCase):
         snap = cls.service.snapshot()
         cls.original_settings = dict(snap["settings"])
         # wait until the audio worker has sent its first callback (state settled)
-        import time
         deadline = time.time() + 8
         while time.time() < deadline and cls.service.playback.state() != "idle":
             time.sleep(0.05)
@@ -81,6 +118,9 @@ class WebApiTests(unittest.TestCase):
         finally:
             cls.server.shutdown()
             cls.server.server_close()
+            for patch in reversed(cls._patches):
+                patch.stop()
+            cls._tmp.cleanup()
 
     # -- helpers ---------------------------------------------------------------
     def request(self, method: str, path: str, body=None, *, token: str | None = "default",
@@ -160,6 +200,11 @@ class WebApiTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         status, _, _ = self.request("GET", "/api/state", token="falsch", content_type="")
         self.assertEqual(status, 403)
+        # A non-ASCII token header must be rejected cleanly (403), not crash with 500.
+        status, _, _ = self.request("GET", "/api/state", token="§", content_type="")
+        self.assertEqual(status, 403)
+        status, payload, _ = self.json_request("POST", "/api/shutdown", {}, token="§")
+        self.assertEqual(status, 403)
         status, payload, headers = self.json_request("GET", "/api/state", content_type="")
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("Cache-Control"), "no-store")
@@ -197,6 +242,33 @@ class WebApiTests(unittest.TestCase):
         status, payload, _ = self.json_request("POST", "/api/speak", {"text": "   "}, origin=f"http://127.0.0.1:{self.port}")
         self.assertEqual(status, 400)
         self.assertIn("Text", payload["error"])
+
+    def test_error_response_closes_keepalive_connection(self) -> None:
+        body = b'{"text":"Hallo","speed":0.5}'
+        request = (
+            f"POST /api/speak HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            "X-App-Token: falsch\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "\r\n"
+        ).encode("ascii") + body
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(request)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        raw = b"".join(chunks)
+        head, _, payload_raw = raw.partition(b"\r\n\r\n")
+        lines = head.decode("iso-8859-1").split("\r\n")
+        self.assertIn(" 403 ", lines[0])
+        self.assertIn("connection: close", [line.lower() for line in lines[1:]])
+        payload = json.loads(payload_raw.decode("utf-8"))
+        self.assertFalse(payload["ok"])
+        self.assertIn("Token", payload["error"])
 
     def test_unknown_endpoints(self) -> None:
         status, payload, _ = self.json_request("GET", "/api/does-not-exist", content_type="")
@@ -271,17 +343,16 @@ class WebApiTests(unittest.TestCase):
             self.assertEqual(status, 409)
             self.assertIn("VoiceDesign", payload["error"])
         else:
-            self.assertIn(status, (200, 409))
-            if status == 200:
-                self.assertAlmostEqual(payload["design"]["speed"], 1.1)
-                design_id = payload["design"]["id"]
-                status_up, payload_up, _ = self.json_request("POST", "/api/voices/designs/update", {
-                    "design_id": design_id, "speed": 1.25,
-                })
-                self.assertEqual(status_up, 200)
-                self.assertAlmostEqual(payload_up["design"]["speed"], 1.25)
-                status2, _, _ = self.json_request("POST", "/api/voices/designs/delete", {"design_id": design_id})
-                self.assertEqual(status2, 200)
+            self.assertEqual(status, 200)
+            self.assertAlmostEqual(payload["design"]["speed"], 1.1)
+            design_id = payload["design"]["id"]
+            status_up, payload_up, _ = self.json_request("POST", "/api/voices/designs/update", {
+                "design_id": design_id, "speed": 1.25,
+            })
+            self.assertEqual(status_up, 200)
+            self.assertAlmostEqual(payload_up["design"]["speed"], 1.25)
+            status2, _, _ = self.json_request("POST", "/api/voices/designs/delete", {"design_id": design_id})
+            self.assertEqual(status2, 200)
 
     def test_selection_validation_when_model_active(self) -> None:
         status, snap, _ = self.json_request("GET", "/api/state", content_type="")
@@ -422,6 +493,294 @@ class WebApiTests(unittest.TestCase):
                 server2.shutdown()
                 server2.server_close()
                 thread.join(timeout=5)
+
+
+class _FakeEngine:
+    engine_id = "fake"
+    load_started = threading.Event()
+    load_gate: threading.Event | None = None
+    chunk_count = 4
+    delay = 0.0
+    synthesize_calls = 0
+
+    def __init__(self, model: dict) -> None:
+        self.model = model
+
+    def list_voices(self) -> list[Voice]:
+        return [Voice(id="fake:de", label="Fake", language="de", language_name="german")]
+
+    def load(self, root) -> None:
+        type(self).load_started.set()
+        gate = type(self).load_gate
+        if gate is not None:
+            gate.wait(5.0)
+
+    def synthesize_stream(self, text: str, voice: Voice, cancel: threading.Event, instruct: str = ""):
+        type(self).synthesize_calls += 1
+        for _ in range(type(self).chunk_count):
+            if cancel.is_set():
+                return
+            if type(self).delay:
+                time.sleep(type(self).delay)
+            yield AudioChunk(pcm=b"\x01\x00" * 2400, sample_rate=24000)
+
+    def stop(self) -> None:
+        pass
+
+    def unload(self) -> None:
+        pass
+
+
+class PlaybackApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls._patches = _isolated_voice_patches(Path(cls._tmp.name))
+        cls._patches += [
+            mock.patch("web.service.create_engine", side_effect=lambda model: _FakeEngine(model)),
+            mock.patch("core.playback.create_engine", side_effect=lambda model: _FakeEngine(model)),
+        ]
+        for patch in cls._patches:
+            patch.start()
+        cls.service = AppService()
+        model = next(m for m in cls.service.manager.models() if "de" in m.get("languages", []))
+        cls.model_id = model["id"]
+        cls._original_status = cls.service.manager.status
+
+        def fake_status(model_id: str) -> dict:
+            result = dict(cls._original_status(model_id))
+            if model_id == cls.model_id:
+                result["installed"] = True
+            return result
+
+        cls.service.manager.status = fake_status
+        cls.service.active_model_id = cls.model_id
+        cls.service.settings.set("active_model", cls.model_id, save=False)
+        cls.server = create_server(cls.service, host="127.0.0.1", port=0)
+        cls.port = cls.server.server_address[1]
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.token = cls.server.token
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            cls.service.shutdown()
+        finally:
+            cls.server.shutdown()
+            cls.server.server_close()
+            for patch in reversed(cls._patches):
+                patch.stop()
+            cls._tmp.cleanup()
+
+    def setUp(self) -> None:
+        _FakeEngine.load_started = threading.Event()
+        _FakeEngine.load_gate = None
+        _FakeEngine.chunk_count = 4
+        _FakeEngine.delay = 0.0
+        _FakeEngine.synthesize_calls = 0
+        self.wait_for(lambda: self.service.playback.state() == "idle" and self.service.state == "idle")
+        self.service.playback.unload()
+        self.wait_for(lambda: self.service.playback.loaded_model_id() is None)
+
+    def wait_for(self, predicate, timeout: float = 5.0) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return
+            time.sleep(0.02)
+        self.fail("Bedingung nicht innerhalb des Timeouts erfüllt")
+
+    def post(self, path: str, body: dict | None = None):
+        return _http_json(self.base, "POST", path, body or {}, token=self.token,
+                          origin=self.base)
+
+    def next_chunk(self, utterance_id: str, after: int = 0, timeout: float = 5.0):
+        path = f"/api/audio/next?utterance={utterance_id}&after={after}&timeout={timeout}"
+        return _http_json(self.base, "GET", path, token=self.token, content_type="")
+
+    def speak(self, text: str = "Hallo Welt.") -> str:
+        status, payload, _headers = self.post("/api/speak", {"text": text})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("utterance_id"))
+        return str(payload["utterance_id"])
+
+    def test_speak_persists_speed_and_volume(self) -> None:
+        original = dict(self.service.snapshot()["settings"])
+        self.addCleanup(self.service.set_settings,
+                        volume=original["volume"], speed=original["speed"])
+        status, payload, _headers = self.post("/api/speak", {
+            "text": "Hallo Welt.", "speed": 1.5, "volume": 0.35,
+        })
+        self.assertEqual(status, 200, payload)
+        persisted = settings_mod.Settings()
+        self.assertAlmostEqual(float(persisted.get("speed")), 1.5)
+        self.assertAlmostEqual(float(persisted.get("volume")), 0.35)
+        status, payload, _headers = self.post("/api/stop", {})
+        self.assertEqual(status, 200, payload)
+        self.wait_for(lambda: self.service.state == "idle")
+
+    def test_speak_stream_finish_and_idle(self) -> None:
+        utterance_id = self.speak()
+        self.wait_for(lambda: self.service.state == "playing")
+        status, payload, _headers = self.post("/api/pause", {})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("paused"))
+        status, payload, _headers = self.post("/api/resume", {})
+        self.assertEqual(status, 200, payload)
+        self.assertFalse(payload.get("paused"))
+        sequence: list[int] = []
+        after = 0
+        while True:
+            status, payload, _headers = self.next_chunk(utterance_id, after)
+            self.assertEqual(status, 200, payload)
+            if payload.get("pending"):
+                continue
+            if payload.get("done"):
+                self.assertFalse(payload.get("cancelled"), payload)
+                self.assertFalse(payload.get("error"), payload)
+                break
+            after = int(payload["seq"])
+            sequence.append(after)
+            self.assertTrue(payload.get("pcm"))
+        self.assertEqual(sequence, [1, 2, 3, 4])
+        status, payload, _headers = self.post("/api/audio/finished", {"utterance_id": utterance_id})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("accepted"))
+        self.wait_for(lambda: self.service.state == "idle")
+        snap = self.service.snapshot()
+        self.assertFalse(snap["error"])
+        metrics = snap["last_metrics"]
+        self.assertIsNotNone(metrics)
+        self.assertFalse(metrics["cancelled"])
+        self.assertAlmostEqual(metrics["audio_seconds"], 0.4, delta=0.05)
+
+    def test_stop_during_loading_aborts_synthesis(self) -> None:
+        gate = threading.Event()
+        _FakeEngine.load_gate = gate
+        utterance_id = self.speak()
+        self.assertTrue(_FakeEngine.load_started.wait(2.0))
+        self.assertEqual(self.service.snapshot()["state"], "loading")
+        status, payload, _headers = self.post("/api/stop", {})
+        self.assertEqual(status, 200, payload)
+        gate.set()
+        self.wait_for(lambda: self.service.state == "idle")
+        self.assertEqual(_FakeEngine.synthesize_calls, 0)
+        status, payload, _headers = self.next_chunk(utterance_id, 0, timeout=0.2)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("done"))
+        self.assertTrue(payload.get("stale") or payload.get("cancelled"))
+
+    def test_stop_mid_stream_and_state_returns_idle(self) -> None:
+        _FakeEngine.chunk_count = 200
+        _FakeEngine.delay = 0.01
+        utterance_id = self.speak()
+        self.wait_for(lambda: self.service.state == "playing")
+        status, payload, _headers = self.next_chunk(utterance_id, 0)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload.get("seq"), 1)
+        started = time.time()
+        status, payload, _headers = self.post("/api/stop", {})
+        self.assertEqual(status, 200, payload)
+        self.wait_for(lambda: self.service.state == "idle", timeout=3.0)
+        self.assertLess(time.time() - started, 3.0)
+        self.assertFalse(self.service.snapshot()["error"])
+        metrics = self.service.snapshot()["last_metrics"]
+        self.assertTrue(metrics["cancelled"])
+        status, payload, _headers = self.next_chunk(utterance_id, 1, timeout=0.2)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("done"))
+        self.assertTrue(payload.get("stale") or payload.get("cancelled"))
+
+
+class ImportCloneOmniVoiceTests(unittest.TestCase):
+    MODEL_ID = "omnivoice-bf16"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        self.service = AppService()
+        self.addCleanup(self.service.shutdown)
+        self.service.active_model_id = self.MODEL_ID
+        self.service.settings.set("active_model", self.MODEL_ID, save=False)
+
+    def test_import_rejects_missing_transcript_for_omnivoice(self) -> None:
+        for ref_text in ("", "   "):
+            payload = {
+                "format": "realtts-clone",
+                "version": 1,
+                "name": "Ohne Transkript",
+                "ref_text": ref_text,
+                "original_name": "ref.wav",
+                "audio_base64": "AAAA",
+            }
+            with self.assertRaises(ApiError) as ctx:
+                self.service.import_clone(payload)
+            self.assertIn("Transkript", ctx.exception.message)
+            self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(clones.list_clones(), [])
+        with self.assertRaises(ApiError) as ctx:
+            self.service.import_clone([])
+        self.assertIn("Stimmendatei", ctx.exception.message)
+
+
+class ActivationRollbackTests(unittest.TestCase):
+    MODEL_A = "piper-de-kerstin-medium"
+    MODEL_B = "piper-de-thorsten"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        fail_ids = {self.MODEL_B}
+
+        class _LoadFailEngine(_FakeEngine):
+            def load(self, root) -> None:
+                if self.model.get("id") in fail_ids:
+                    raise RuntimeError("Testfehler beim Laden")
+                super().load(root)
+
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        self._patches += [
+            mock.patch("web.service.create_engine", side_effect=lambda model: _LoadFailEngine(model)),
+            mock.patch("core.playback.create_engine", side_effect=lambda model: _LoadFailEngine(model)),
+        ]
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+
+    def test_failed_activation_rolls_back_and_saves_previous_model(self) -> None:
+        service = AppService()
+        self.addCleanup(service.shutdown)
+        original_status = service.manager.status
+
+        def fake_status(model_id: str) -> dict:
+            result = dict(original_status(model_id))
+            if model_id in (self.MODEL_A, self.MODEL_B):
+                result["installed"] = True
+            return result
+
+        service.manager.status = fake_status
+        service.active_model_id = self.MODEL_A
+        service.settings.set("active_model", self.MODEL_A)
+
+        service.activate_model(self.MODEL_B)
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not (service.state == "idle" and service.error_message):
+            time.sleep(0.02)
+
+        self.assertEqual(service.state, "idle")
+        self.assertEqual(service.active_model_id, self.MODEL_A)
+        snap = service.snapshot()
+        self.assertEqual(snap["state"], "idle")
+        self.assertEqual(snap["active_model"], self.MODEL_A)
+        self.assertIn("Testfehler beim Laden", snap["error"])
+        self.assertEqual(service.settings.get("active_model"), self.MODEL_A)
+        self.assertEqual(settings_mod.Settings().get("active_model"), self.MODEL_A)
 
 
 if __name__ == "__main__":

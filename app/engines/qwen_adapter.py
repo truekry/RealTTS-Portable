@@ -271,33 +271,6 @@ class QwenAdapter(TTSEngine):
             if producer.is_alive():
                 logging.warning("Qwen-Synthesethread hat nach Stop nicht innerhalb von 5 s geendet.")
 
-    def pause(self) -> None:
-        if self._engine is not None:
-            try:
-                self._engine.pause(timeout=0.05)
-            except Exception:
-                logging.debug("QwenEngine.pause fehlgeschlagen", exc_info=True)
-
-    def resume(self) -> None:
-        if self._engine is not None:
-            try:
-                self._engine.resume()
-            except Exception:
-                logging.debug("QwenEngine.resume fehlgeschlagen", exc_info=True)
-
-    def stop(self) -> None:
-        if self._engine is None:
-            return
-        # QwenEngine.stop() does not clear a pending pause request, so clear it first.
-        try:
-            self._engine.resume()
-        except Exception:
-            pass
-        try:
-            self._engine.stop()
-        except Exception:
-            logging.exception("QwenEngine.stop fehlgeschlagen")
-
     def unload(self) -> None:
         engine, self._engine = self._engine, None
         self._active_voice_key = None

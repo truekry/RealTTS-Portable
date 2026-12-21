@@ -65,7 +65,9 @@ def add_design(name: str, instruction: str, speed=1.0, engine: str = "qwen") -> 
         raise DesignError(f"Die Stimmbeschreibung darf höchstens {MAX_INSTRUCTION_CHARS} Zeichen lang sein.")
     with _LOCK:
         entries = _load_registry()
-        if any(str(e.get("name", "")).strip().lower() == display_name.lower() for e in entries):
+        engine_value = str(engine or "qwen")
+        if any(str(e.get("name", "")).strip().lower() == display_name.lower()
+               and str(e.get("engine") or "qwen") == engine_value for e in entries):
             raise DesignError("Eine gespeicherte Stimme mit diesem Namen existiert bereits.")
         used = {e["id"] for e in entries}
         design_id = "design-" + secrets.token_hex(4)
@@ -101,7 +103,10 @@ def update_design(design_id: str, speed=None, name=None, instruction=None) -> di
                 raise DesignError("Bitte einen Namen für die gespeicherte Stimme angeben.")
             if len(display_name) > MAX_NAME_CHARS:
                 raise DesignError(f"Der Name darf höchstens {MAX_NAME_CHARS} Zeichen lang sein.")
-            if any(str(e.get("name", "")).strip().lower() == display_name.lower() and e.get("id") != design_id for e in entries):
+            engine_value = str(target.get("engine") or "qwen")
+            if any(str(e.get("name", "")).strip().lower() == display_name.lower()
+                   and str(e.get("engine") or "qwen") == engine_value
+                   and e.get("id") != design_id for e in entries):
                 raise DesignError("Eine gespeicherte Stimme mit diesem Namen existiert bereits.")
             target["name"] = display_name
         if instruction is not None:

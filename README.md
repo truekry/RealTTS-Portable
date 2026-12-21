@@ -126,7 +126,10 @@ python_embeded\python.exe tests\test_core.py
 python_embeded\python.exe tests\test_web.py
 python_embeded\python.exe tests\test_omnivoice.py
 python_embeded\python.exe tests\test_update.py
+node --test tests\test_helpers.js
 ```
+
+The `test_helpers.js` test uses Node.js (v18 or newer) and checks the pure browser helpers in `app/web/static/helpers.js` (PCM decoding, formatting, text-file detection, sentence highlight range).
 
 Optional checks requiring downloaded models and/or internet access:
 
@@ -135,7 +138,7 @@ python_embeded\python.exe tests\network_download_check.py
 python_embeded\python.exe tests\integration_check.py
 ```
 
-The core, web, and OmniVoice tests skip model-dependent checks when the corresponding models or weights are not installed.
+The core, web, and OmniVoice tests skip model-dependent checks when the corresponding models or weights are not installed. Tests use temporary folders for settings, voice libraries, logs and downloads, so they do not modify real user voices, installed models or settings.
 
 ## Credits and sources
 

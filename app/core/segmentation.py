@@ -52,6 +52,8 @@ def _is_abbreviation(text: str, match: re.Match[str]) -> bool:
     if len(bare) == 1 and bare.isalpha():
         return True
     following = text[match.end():].lstrip()
+    if bare.isdigit() and following and following[0].isupper():
+        return True  # Datum/Ordinalzahl wie "3. Mai"
     return bool(following) and (following[0].islower() or following[0].isdigit())
 
 

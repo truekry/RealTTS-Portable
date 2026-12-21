@@ -26,11 +26,11 @@ if str(APP_DIR) not in sys.path:
 from core import audio, clones, designs, paths, segmentation  # noqa: E402
 from core.clones import CloneError  # noqa: E402
 from core.config import load_config  # noqa: E402
-from core.playback import AudioFeed, encode_chunk_response  # noqa: E402
+from core.playback import AudioFeed, PlaybackCallbacks, PlaybackController, encode_chunk_response  # noqa: E402
 from core.designs import DesignError  # noqa: E402
 from core.settings import Settings  # noqa: E402
-from engines.base import EngineError  # noqa: E402
-from engines.kokoro_adapter import KokoroAdapter  # noqa: E402
+from engines.base import AudioChunk, Voice  # noqa: E402
+from model_manager import manager as manager_module  # noqa: E402
 from model_manager.catalog import load_catalog  # noqa: E402
 from model_manager.manager import (  # noqa: E402
     DownloadCancelled,
@@ -57,6 +57,11 @@ class SegmentationTests(unittest.TestCase):
     def test_decimal_number_not_split(self) -> None:
         parts = segmentation.split_text("Der Wert ist 3.14 und bleibt so. Fertig.")
         self.assertEqual(parts, ["Der Wert ist 3.14 und bleibt so.", "Fertig."])
+
+    def test_dates_and_ordinals_not_split(self) -> None:
+        text = "Am 3. Mai beginnt der Kurs. Der Termin ist am 21. Juni. Ende."
+        parts = segmentation.split_text(text)
+        self.assertEqual(parts, ["Am 3. Mai beginnt der Kurs.", "Der Termin ist am 21. Juni.", "Ende."])
 
     def test_long_sentence_split_at_clause(self) -> None:
         sentence = "Dies ist ein sehr langer Satz, " + "der immer weiter läuft und weiter läuft " * 6 + "bis zum Ende."
@@ -153,6 +158,19 @@ class SettingsTests(unittest.TestCase):
             path.write_text("{ kaputt", encoding="utf-8")
             settings = Settings(path)
             self.assertEqual(settings.get("volume"), 0.8)
+
+    def test_invalid_scalar_values_fall_back_per_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text('{"volume": "loud", "speed": null, "active_model": "m1"}', encoding="utf-8")
+            settings = Settings(path)
+            self.assertEqual(settings.get("volume"), 0.8)
+            self.assertEqual(settings.get("speed"), 1.0)
+            self.assertEqual(settings.get("active_model"), "m1")
+            path.write_text('{"volume": 2.0, "speed": "fast"}', encoding="utf-8")
+            settings = Settings(path)
+            self.assertEqual(settings.get("volume"), 1.0)
+            self.assertEqual(settings.get("speed"), 1.0)
 
 
 # --------------------------------------------------------------------------- catalog
@@ -291,7 +309,32 @@ class _Server:
         return f"http://127.0.0.1:{self.httpd.server_address[1]}/blob.bin"
 
 
-class DownloadTests(unittest.TestCase):
+class _TempModelsTestCase(unittest.TestCase):
+    """Model tests write into a temporary root; the real models/ folder stays untouched."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._root_tmp = tempfile.TemporaryDirectory()
+        root = Path(cls._root_tmp.name)
+        (root / "models").mkdir(parents=True, exist_ok=True)
+        cls._root_patches = [
+            mock.patch.object(paths, "ROOT", root),
+            mock.patch.object(manager_module, "ROOT", root),
+            mock.patch.object(manager_module, "MODELS_DIR", root / "models"),
+        ]
+        for patch in cls._root_patches:
+            patch.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        for patch in reversed(cls._root_patches):
+            patch.stop()
+        cls._root_tmp.cleanup()
+        super().tearDownClass()
+
+
+class DownloadTests(_TempModelsTestCase):
     REL = "models/_selftest/blob.bin"
 
     def setUp(self) -> None:
@@ -419,7 +462,7 @@ def _wav_bytes(seconds: float, rate: int = 24000, freq: float = 330.0) -> bytes:
     return buffer.getvalue()
 
 
-class SharedFilesDeleteTests(unittest.TestCase):
+class SharedFilesDeleteTests(_TempModelsTestCase):
     def setUp(self) -> None:
         self.dir = paths.resolve_relative("models/_selftest_shared")
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -459,6 +502,29 @@ class SharedFilesDeleteTests(unittest.TestCase):
 class CloneRegistryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.created: list[str] = []
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        clone_dir = root / "voices" / "qwen" / "clones"
+        clone_file = root / "voices" / "qwen" / "clones.json"
+
+        def rel_tmp(path) -> str:
+            return Path(os.path.relpath(Path(path).resolve(), root.resolve())).as_posix()
+
+        def resolve_tmp(relative: str) -> Path:
+            candidate = (root / relative).resolve()
+            if candidate != root and root not in candidate.parents:
+                raise ValueError(f"Pfad verlässt Testordner: {relative}")
+            return candidate
+
+        self._patches = [
+            mock.patch.object(clones, "CLONES_DIR", clone_dir),
+            mock.patch.object(clones, "CLONES_FILE", clone_file),
+            mock.patch.object(clones, "rel", rel_tmp),
+            mock.patch.object(clones, "resolve_relative", resolve_tmp),
+        ]
+        for patch in self._patches:
+            patch.start()
+        self._patches = list(self._patches)
 
     def tearDown(self) -> None:
         for clone_id in self.created:
@@ -466,6 +532,9 @@ class CloneRegistryTests(unittest.TestCase):
                 clones.delete_clone(clone_id)
             except Exception:  # noqa: BLE001
                 pass
+        for patch in self._patches:
+            patch.stop()
+        self._tmp.cleanup()
 
     def test_add_list_delete_and_adapter_voices(self) -> None:
         from engines.qwen_adapter import QwenAdapter
@@ -536,9 +605,9 @@ class CloneRegistryTests(unittest.TestCase):
 class DesignRegistryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.created: list[str] = []
-        for existing in designs.list_designs():
-            if str(existing.get("name", "")).startswith("Teststimme "):
-                designs.delete_design(existing["id"])
+        self._tmp = tempfile.TemporaryDirectory()
+        self._patch = mock.patch.object(designs, "DESIGNS_FILE", Path(self._tmp.name) / "designs.json")
+        self._patch.start()
 
     def tearDown(self) -> None:
         for design_id in self.created:
@@ -546,6 +615,8 @@ class DesignRegistryTests(unittest.TestCase):
                 designs.delete_design(design_id)
             except Exception:  # noqa: BLE001
                 pass
+        self._patch.stop()
+        self._tmp.cleanup()
 
     def test_add_list_delete_and_persistence(self) -> None:
         instruction = "Eine warme, freundliche Erzählstimme mit ruhigem Tempo."
@@ -567,9 +638,16 @@ class DesignRegistryTests(unittest.TestCase):
         self.created.append(omni["id"])
         self.assertEqual(designs.public_design(omni)["engine"], "omnivoice")
         self.assertAlmostEqual(designs.public_design(omni)["speed"], 1.1)
+        # The same name is allowed for a different engine, but not twice in the same engine.
+        same_name_omni = designs.add_design("teststimme warm", "female, low pitch", engine="omnivoice")
+        self.created.append(same_name_omni["id"])
         with self.assertRaises(DesignError) as ctx:
             designs.add_design("teststimme warm", "Andere Beschreibung.")
         self.assertIn("existiert bereits", str(ctx.exception))
+        second = designs.add_design("Zweitname", "Beschreibung", engine="qwen")
+        self.created.append(second["id"])
+        with self.assertRaises(DesignError):
+            designs.update_design(second["id"], name="teststimme warm")
         designs.delete_design(entry["id"])
         self.created.remove(entry["id"])
         self.assertFalse(any(d["id"] == entry["id"] for d in designs.list_designs()))
@@ -587,14 +665,6 @@ class DesignRegistryTests(unittest.TestCase):
                 with self.assertRaises(DesignError) as ctx:
                     designs.add_design(name, instruction)
                 self.assertIn(fragment, str(ctx.exception))
-
-
-class AdapterStubTests(unittest.TestCase):
-    def test_kokoro_placeholder_is_clearly_unavailable(self) -> None:
-        adapter = KokoroAdapter({"id": "k", "engine": "kokoro", "languages": []})
-        with self.assertRaises(EngineError) as ctx:
-            adapter.load(paths.ROOT)
-        self.assertIn("Kokoro", str(ctx.exception))
 
 
 # --------------------------------------------------------------------------- config
@@ -659,6 +729,15 @@ class ConfigTests(unittest.TestCase):
                 cfg_path.write_text(f"port: {port_text}\n", encoding="utf-8")
                 cfg = load_config(cfg_path, token_path)
                 self.assertEqual(cfg.port, 8765)
+
+    def test_local_host_for_fixed_bind_address(self) -> None:
+        import main as app_main
+
+        self.assertEqual(app_main._local_host("0.0.0.0"), "127.0.0.1")
+        self.assertEqual(app_main._local_host("::"), "127.0.0.1")
+        self.assertEqual(app_main._local_host(""), "127.0.0.1")
+        self.assertEqual(app_main._local_host("192.168.1.20"), "192.168.1.20")
+        self.assertEqual(app_main._local_host("127.0.0.1"), "127.0.0.1")
 
     def test_corrupt_yaml_falls_back_to_defaults(self) -> None:
         for broken in ("server-mode: [kaputt\nport: {", "- nur\n- eine Liste\n", "access-token: [kaputt"):
@@ -881,6 +960,42 @@ class AudioFeedTests(unittest.TestCase):
         self.assertTrue(result["done"])
         self.assertTrue(result["cancelled"])
 
+    def test_no_consumer_timeout_cancels_blocked_push(self) -> None:
+        feed = AudioFeed("u9b", max_buffer_seconds=0.05, consumer_timeout=0.15)
+        chunk = self._pcm(0.05)
+        self.assertTrue(feed.push(chunk, 24000))
+        started = time.monotonic()
+        self.assertFalse(feed.push(chunk, 24000))
+        self.assertGreaterEqual(time.monotonic() - started, 0.1)
+        result = feed.next_chunk(0, 0.1)
+        self.assertTrue(result["done"])
+        self.assertTrue(result["cancelled"])
+        self.assertIn("abgerufen", result["error"])
+        self.assertEqual(feed.buffered_seconds(), 0.0)
+
+    def test_paused_feed_does_not_time_out(self) -> None:
+        paused = {"value": True}
+        feed = AudioFeed("u9c", max_buffer_seconds=0.05, consumer_timeout=0.1,
+                         is_paused=lambda: paused["value"])
+        chunk = self._pcm(0.05)
+        self.assertTrue(feed.push(chunk, 24000))
+        outcome: dict = {}
+
+        def producer() -> None:
+            outcome["ok"] = feed.push(chunk, 24000)
+
+        thread = threading.Thread(target=producer, daemon=True)
+        thread.start()
+        time.sleep(0.25)
+        self.assertTrue(thread.is_alive(), "pausierte Wiedergabe darf nicht als Client-Verlust gelten")
+        paused["value"] = False
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertIs(outcome.get("ok"), False)
+        result = feed.next_chunk(0, 0.1)
+        self.assertTrue(result["done"])
+        self.assertTrue(result["cancelled"])
+
     def test_encode_chunk_response(self) -> None:
         import base64
 
@@ -909,6 +1024,165 @@ class AudioFeedTests(unittest.TestCase):
             (done["ok"], done["done"], done["pending"], done["stale"], done["cancelled"], done["error"]),
             (True, True, False, False, True, "kaputt"),
         )
+
+
+class _FakeEngine:
+    engine_id = "fake"
+    load_started = threading.Event()
+    load_gate: threading.Event | None = None
+    chunk_count = 4
+    delay = 0.0
+
+    def __init__(self, model: dict) -> None:
+        self.model = model
+
+    def list_voices(self) -> list[Voice]:
+        return [Voice(id="fake:de", label="Fake", language="de", language_name="german")]
+
+    def load(self, root) -> None:
+        type(self).load_started.set()
+        gate = type(self).load_gate
+        if gate is not None:
+            gate.wait(5.0)
+
+    def synthesize_stream(self, text: str, voice: Voice, cancel: threading.Event, instruct: str = ""):
+        for _ in range(type(self).chunk_count):
+            if cancel.is_set():
+                return
+            if type(self).delay:
+                time.sleep(type(self).delay)
+            yield AudioChunk(pcm=b"\x01\x00" * 2400, sample_rate=24000)
+
+    def stop(self) -> None:
+        pass
+
+    def unload(self) -> None:
+        pass
+
+
+class TaskControllerTests(unittest.TestCase):
+    def test_completion_callback_runs_before_running_state_is_cleared(self) -> None:
+        from core.tasks import TaskCallbacks, TaskController
+
+        seen: dict = {}
+        done = threading.Event()
+        manager = mock.Mock()
+        manager.download.return_value = None
+        callbacks = TaskCallbacks(
+            on_download_finished=lambda model_id: (seen.setdefault("kind", controller.running_kind()), done.set()),
+        )
+        controller = TaskController(manager, callbacks)
+        self.assertTrue(controller.start_download("m1"))
+        self.assertTrue(done.wait(2.0))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and controller.running_kind() is not None:
+            time.sleep(0.01)
+        self.assertEqual(seen.get("kind"), "download")
+        self.assertIsNone(controller.running_kind())
+
+
+class PlaybackControllerTests(unittest.TestCase):
+    MODEL = {
+        "id": "fake", "name": "Fake", "engine": "fake", "languages": ["de"],
+        "playback_buffer_seconds": 0.05,
+        "segmentation": {"max_chars": 220, "first_max_chars": 140},
+    }
+
+    def setUp(self) -> None:
+        _FakeEngine.load_started = threading.Event()
+        _FakeEngine.load_gate = None
+        _FakeEngine.chunk_count = 4
+        _FakeEngine.delay = 0.0
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self._patches = [
+            mock.patch("core.playback.create_engine", side_effect=lambda model: _FakeEngine(model)),
+            mock.patch("core.playback.LOGS_DIR", root),
+            mock.patch("core.playback.METRICS_FILE", root / "metrics.jsonl"),
+        ]
+        for patch in self._patches:
+            patch.start()
+
+    def tearDown(self) -> None:
+        for patch in reversed(self._patches):
+            patch.stop()
+        self._tmp.cleanup()
+
+    def _controller(self, events: dict) -> PlaybackController:
+        callbacks = PlaybackCallbacks(
+            on_state=lambda state: events.setdefault("states", []).append(state),
+            on_error=lambda message: events.setdefault("errors", []).append(message),
+            on_status=lambda message: events.setdefault("status", []).append(message),
+            on_utterance_finished=lambda cancelled: events.setdefault("finished", []).append(cancelled),
+            on_metrics=lambda metrics: events.setdefault("metrics", []).append(metrics),
+        )
+        return PlaybackController([dict(self.MODEL)], callbacks)
+
+    def _wait_finished(self, events: dict, timeout: float = 4.0) -> None:
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
+            if events.get("finished"):
+                return
+            time.sleep(0.02)
+        self.fail(f"Wiedergabe wurde nicht beendet: {events}")
+
+    def test_no_consumer_timeout_ends_worker_with_error(self) -> None:
+        events: dict = {}
+        controller = self._controller(events)
+        controller.CONSUMER_TIMEOUT_SECONDS = 0.2
+        try:
+            controller.speak("fake", "Hallo Welt.", "fake:de", 1.0, utterance_id="u-timeout")
+            self._wait_finished(events)
+            self.assertEqual(events["finished"], [True])
+            self.assertTrue(any("abgerufen" in message for message in events.get("errors", [])))
+            self.assertEqual(controller.state(), "idle")
+        finally:
+            controller.shutdown()
+
+    def test_stop_during_loading_aborts_after_load(self) -> None:
+        gate = threading.Event()
+        _FakeEngine.load_gate = gate
+        events: dict = {}
+        controller = self._controller(events)
+        try:
+            controller.speak("fake", "Hallo Welt.", "fake:de", 1.0, utterance_id="u-loading")
+            self.assertTrue(_FakeEngine.load_started.wait(2.0))
+            self.assertEqual(controller.state(), "loading")
+            controller.stop()
+            gate.set()
+            self._wait_finished(events)
+            self.assertEqual(events["finished"], [True])
+            self.assertEqual(events.get("errors", []), [])
+            self.assertEqual(controller.state(), "idle")
+            result = controller.audio_next("u-loading", 0, 0.1)
+            self.assertTrue(result.get("done"))
+            self.assertTrue(result.get("stale") or result.get("cancelled"))
+        finally:
+            controller.shutdown()
+
+    def test_client_finish_timeout_cancels_utterance(self) -> None:
+        _FakeEngine.chunk_count = 2
+        events: dict = {}
+        controller = self._controller(events)
+        controller.CLIENT_FINISH_GRACE_SECONDS = 0.1
+        try:
+            controller.speak("fake", "Hallo Welt.", "fake:de", 1.0, utterance_id="u-finish")
+            seq = 0
+            deadline = time.perf_counter() + 4.0
+            while time.perf_counter() < deadline:
+                result = controller.audio_next("u-finish", seq, 0.2)
+                if result.get("pending"):
+                    continue
+                if result.get("done"):
+                    break
+                seq = result["seq"]
+            # audio_finished() wird absichtlich nie aufgerufen (Browser-Tab verschwunden).
+            self._wait_finished(events)
+            self.assertEqual(events["finished"], [True])
+            self.assertEqual(controller.state(), "idle")
+            self.assertTrue(events["metrics"][-1]["cancelled"])
+        finally:
+            controller.shutdown()
 
 
 if __name__ == "__main__":

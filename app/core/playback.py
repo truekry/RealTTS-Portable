@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import queue
 import threading
 import time
@@ -33,14 +34,13 @@ class PlaybackCallbacks:
     """Observer hooks; all are called from the playback worker thread."""
 
     def __init__(self, *, on_state=None, on_status=None, on_error=None, on_model_loaded=None,
-                 on_model_load_failed=None, on_model_unloaded=None, on_metrics=None,
+                 on_model_load_failed=None, on_metrics=None,
                  on_utterance_finished=None) -> None:
         self.on_state = on_state or (lambda state: None)
         self.on_status = on_status or (lambda message: None)
         self.on_error = on_error or (lambda message: None)
         self.on_model_loaded = on_model_loaded or (lambda model_id, seconds: None)
         self.on_model_load_failed = on_model_load_failed or (lambda model_id, message: None)
-        self.on_model_unloaded = on_model_unloaded or (lambda model_id: None)
         self.on_metrics = on_metrics or (lambda metrics: None)
         self.on_utterance_finished = on_utterance_finished or (lambda cancelled: None)
 
@@ -48,9 +48,12 @@ class PlaybackCallbacks:
 class AudioFeed:
     """Bounded queue of 24 kHz PCM chunks for one utterance, consumed by the browser."""
 
-    def __init__(self, utterance_id: str, max_buffer_seconds: float = 2.5) -> None:
+    def __init__(self, utterance_id: str, max_buffer_seconds: float = 2.5,
+                 consumer_timeout: float = 30.0, is_paused=None) -> None:
         self.utterance_id = utterance_id
         self.max_buffer_seconds = float(max_buffer_seconds)
+        self._consumer_timeout = float(consumer_timeout) if consumer_timeout is not None else None
+        self._is_paused = is_paused or (lambda: False)
         self._cond = threading.Condition()
         self._chunks: deque[tuple[int, bytes, int, dict | None]] = deque()
         self._next_seq = 1
@@ -59,6 +62,7 @@ class AudioFeed:
         self._cancelled = False
         self._error = ""
         self._first_fetch_time: float | None = None
+        self._last_consumer = time.monotonic()
         self.finished_event = threading.Event()
         self.created = time.perf_counter()
 
@@ -67,9 +71,38 @@ class AudioFeed:
         with self._cond:
             return self._first_fetch_time
 
+    @property
+    def cancelled(self) -> bool:
+        with self._cond:
+            return self._cancelled
+
+    @property
+    def error(self) -> str:
+        with self._cond:
+            return self._error
+
     def buffered_seconds(self) -> float:
         with self._cond:
             return self._buffered_seconds
+
+    def _expire_if_abandoned(self) -> bool:
+        """Cancel the feed when no client has fetched for the consumer timeout."""
+        if self._consumer_timeout is None:
+            return False
+        now = time.monotonic()
+        if self._is_paused():
+            self._last_consumer = now
+            return False
+        if now - self._last_consumer <= self._consumer_timeout:
+            return False
+        self._cancelled = True
+        if not self._error:
+            self._error = "Kein Client hat Audiodaten abgerufen – Wiedergabe wurde beendet."
+        self._closed = True
+        self._chunks.clear()
+        self._buffered_seconds = 0.0
+        self._cond.notify_all()
+        return True
 
     def push(self, pcm: bytes, sample_rate: int = OUTPUT_RATE, meta: dict | None = None) -> bool:
         """Queue a chunk; blocks while the client is behind (backpressure). False = cancelled."""
@@ -77,9 +110,17 @@ class AudioFeed:
             return True
         duration = len(pcm) / 2.0 / float(sample_rate)
         with self._cond:
+            if self._expire_if_abandoned():
+                return False
             while (not self._closed and not self._cancelled
                    and self._chunks and self._buffered_seconds >= self.max_buffer_seconds):
-                self._cond.wait(0.25)
+                wait = 0.25
+                if self._consumer_timeout is not None and not self._is_paused():
+                    remaining = self._consumer_timeout - (time.monotonic() - self._last_consumer)
+                    wait = max(0.01, min(wait, remaining))
+                self._cond.wait(wait)
+                if self._expire_if_abandoned():
+                    return False
             if self._closed or self._cancelled:
                 return False
             seq = self._next_seq
@@ -114,6 +155,7 @@ class AudioFeed:
         """Long-poll for the next chunk with seq > after_seq (or pending/done/stale)."""
         deadline = time.monotonic() + max(0.0, float(timeout))
         with self._cond:
+            self._last_consumer = time.monotonic()
             while True:
                 while self._chunks and self._chunks[0][0] <= after_seq:
                     _, pcm, sr, _meta = self._chunks.popleft()
@@ -134,13 +176,16 @@ class AudioFeed:
                 if remaining <= 0:
                     return {"done": False, "pending": True, "stale": False}
                 self._cond.wait(min(remaining, 0.5))
+                self._last_consumer = time.monotonic()
 
 
 class PlaybackController:
     MAX_BUFFER_SECONDS = 2.5
+    CONSUMER_TIMEOUT_SECONDS = 30.0
     # Extra time (beyond the audio duration) the worker waits for the client's "finished"
     # message before assuming the browser tab is gone and ending the utterance.
     CLIENT_FINISH_GRACE_SECONDS = 45.0
+    METRICS_MAX_BYTES = 2 * 1024 * 1024
 
     def __init__(self, models: list[dict], callbacks: PlaybackCallbacks | None = None) -> None:
         self._models = {model["id"]: model for model in models}
@@ -165,6 +210,7 @@ class PlaybackController:
     def speak(self, model_id: str, text: str, voice_id: str, speed: float, instruct: str = "",
               utterance_id: str | None = None) -> str:
         utterance_id = str(utterance_id or f"u{int(time.time() * 1000)}")
+        self._cancel.clear()
         with self._feed_lock:
             self._pending_utterance = utterance_id
         self._commands.put(("speak", {
@@ -275,7 +321,7 @@ class PlaybackController:
         self._do_unload()
 
     def _do_unload(self, announce: bool = False) -> None:
-        adapter, model_id = self._adapter, self._loaded_model_id
+        adapter = self._adapter
         self._adapter = None
         self._loaded_model_id = None
         if adapter is not None:
@@ -283,8 +329,6 @@ class PlaybackController:
                 adapter.unload()
             except Exception:
                 logging.exception("Engine konnte nicht entladen werden")
-            if model_id:
-                self.callbacks.on_model_unloaded(model_id)
             if announce:
                 self.callbacks.on_status("Modell entladen (Arbeitsspeicher/VRAM freigegeben).")
 
@@ -364,7 +408,6 @@ class PlaybackController:
 
     def _do_speak(self, job: dict) -> None:
         started = time.perf_counter()
-        self._cancel.clear()
         with self._cond:
             self._pause_flag = False
             self._cond.notify_all()
@@ -380,7 +423,9 @@ class PlaybackController:
         with self._feed_lock:
             if self._feed is not None:
                 self._feed.cancel()
-            feed = AudioFeed(utterance_id, buffer_seconds)
+            feed = AudioFeed(utterance_id, buffer_seconds,
+                             consumer_timeout=self.CONSUMER_TIMEOUT_SECONDS,
+                             is_paused=lambda: self._pause_flag)
             self._feed = feed
             if self._pending_utterance == utterance_id:
                 self._pending_utterance = None
@@ -390,6 +435,16 @@ class PlaybackController:
             load_seconds = self._ensure_loaded(model_id)
         except Exception as exc:  # noqa: BLE001
             self._fail(_friendly(exc), feed)
+            return
+        if self._cancel.is_set():
+            feed.close(cancelled=True)
+            with self._feed_lock:
+                if self._feed is feed:
+                    self._feed = None
+                self._pending_utterance = None
+            self.callbacks.on_status("Wiedergabe gestoppt.")
+            self._emit_state("idle")
+            self.callbacks.on_utterance_finished(True)
             return
 
         adapter = self._adapter
@@ -433,6 +488,7 @@ class PlaybackController:
         last_meta: dict | None = None
         synthesis_started = time.perf_counter()
         try:
+            aborted = False
             for seg_index, (segment, seg_start, seg_end) in enumerate(segments):
                 if self._cancel.is_set():
                     break
@@ -447,18 +503,23 @@ class PlaybackController:
                     if metrics["first_chunk_seconds"] is None:
                         metrics["first_chunk_seconds"] = round(time.perf_counter() - started, 3)
                     if not feed.push(processed, OUTPUT_RATE, last_meta):
+                        aborted = True
                         break
                     metrics["audio_seconds"] += len(processed) / 2.0 / OUTPUT_RATE
+                if aborted:
+                    break
             tail = processor.flush()
-            if tail and not self._cancel.is_set():
+            if tail and not self._cancel.is_set() and not aborted:
                 if feed.push(tail, OUTPUT_RATE, last_meta):
                     metrics["audio_seconds"] += len(tail) / 2.0 / OUTPUT_RATE
         except Exception as exc:  # noqa: BLE001
             logging.exception("Synthese fehlgeschlagen")
             error = _friendly(exc)
+        if error is None and feed.error:
+            error = feed.error
         metrics["synthesis_seconds"] = round(time.perf_counter() - synthesis_started, 3)
 
-        cancelled = self._cancel.is_set()
+        cancelled = self._cancel.is_set() or feed.cancelled
         if error is not None:
             feed.close(cancelled=True, error=error)
         elif cancelled:
@@ -498,10 +559,15 @@ class PlaybackController:
         self._emit_state("idle")
         self.callbacks.on_utterance_finished(bool(cancelled or error is not None))
 
-    @staticmethod
-    def _write_metric(metrics: dict) -> None:
+    @classmethod
+    def _write_metric(cls, metrics: dict) -> None:
         try:
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            try:
+                if METRICS_FILE.is_file() and METRICS_FILE.stat().st_size >= cls.METRICS_MAX_BYTES:
+                    os.replace(METRICS_FILE, METRICS_FILE.with_name(METRICS_FILE.name + ".1"))
+            except OSError:
+                pass
             with open(METRICS_FILE, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(metrics, ensure_ascii=False) + "\n")
         except OSError:

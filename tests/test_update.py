@@ -10,7 +10,6 @@ import sys
 import tempfile
 import unittest
 import urllib.error
-import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -20,18 +19,6 @@ if str(APP_DIR) not in sys.path:
 
 import update  # noqa: E402
 
-TOP = "truekry-RealTTS-Portable-test/"
-ARCHIVE_FILES = {
-    "app/main.py": "print('neu main')\n",
-    "app/new_file.py": "NEU = True\n",
-    "bin/runtime.txt": "runtime neu\n",
-    "tests/x.py": "# neu\n",
-    "config/models.json": '{"models": ["neu"]}\n',
-    "config/config.yaml": "port: 9999\n",
-    "README.md": "# Neu\n",
-    "Start.bat": "@echo off\r\necho neu\r\n",
-    "LICENSE": "MIT (neu)\n",
-}
 SHA = "b" * 40
 
 REMOTE = {
@@ -40,13 +27,6 @@ REMOTE = {
     "date": "2026-01-02T03:04:05Z",
     "url": "https://github.com/truekry/RealTTS-Portable/commit/" + SHA,
 }
-
-
-def build_zip(dest: Path, files: dict[str, str] = ARCHIVE_FILES) -> Path:
-    with zipfile.ZipFile(dest, "w") as archive:
-        for rel, text in files.items():
-            archive.writestr(TOP + rel, text)
-    return dest
 
 
 class _Resp:
@@ -73,13 +53,6 @@ class UpdaterTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name)
         self.root = self.base / "portable"
-        self.archive = build_zip(self.base / "update.zip", {
-            **ARCHIVE_FILES,
-            "app/__pycache__/main.cpython-312.pyc": "cache",
-            "app/ignored.pyo": "cache",
-            ".gitignore": "python_embeded/\n",
-            "extra/not_managed.txt": "nicht kopieren\n",
-        })
         # Vorhandene Portable-Installation mit Benutzerdaten
         _write(self.root / "app/main.py", "alt main\n")
         _write(self.root / "app/old_stale.py", "stale\n")
@@ -104,80 +77,6 @@ class UpdaterTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
-
-    def test_apply_archive_updates_managed_and_preserves_user_data(self) -> None:
-        count = update.apply_archive(self.root, self.archive, SHA)
-
-        self.assertGreater(count, 0)
-        self.assertEqual((self.root / "app/main.py").read_text(encoding="utf-8"), ARCHIVE_FILES["app/main.py"])
-        self.assertEqual((self.root / "app/new_file.py").read_text(encoding="utf-8"), ARCHIVE_FILES["app/new_file.py"])
-        self.assertEqual((self.root / "bin/runtime.txt").read_text(encoding="utf-8"), ARCHIVE_FILES["bin/runtime.txt"])
-        self.assertEqual((self.root / "tests/x.py").read_text(encoding="utf-8"), ARCHIVE_FILES["tests/x.py"])
-        self.assertEqual((self.root / "config/models.json").read_text(encoding="utf-8"), ARCHIVE_FILES["config/models.json"])
-        self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), ARCHIVE_FILES["README.md"])
-        self.assertEqual((self.root / "Start.bat").read_bytes(), ARCHIVE_FILES["Start.bat"].encode("utf-8"))
-        self.assertEqual((self.root / "LICENSE").read_text(encoding="utf-8"), ARCHIVE_FILES["LICENSE"])
-
-        # Veraltete Dateien in verwalteten Ordnern entfernt
-        self.assertFalse((self.root / "app/old_stale.py").exists())
-        self.assertFalse((self.root / "app/oldpkg").exists())
-        self.assertFalse((self.root / "bin/old_runtime.bin").exists())
-        self.assertFalse((self.root / "tests/old_stale.py").exists())
-
-        # Caches und nicht verwaltete Archivdateien nicht übernommen
-        self.assertFalse((self.root / "app/__pycache__").exists())
-        self.assertFalse((self.root / "app/ignored.pyo").exists())
-        self.assertFalse((self.root / "extra").exists())
-
-        # Benutzerdaten unverändert
-        self.assertEqual((self.root / "config/config.yaml").read_text(encoding="utf-8"), "port: 1234 # benutzerdefiniert\n")
-        self.assertEqual((self.root / "config/settings.json").read_text(encoding="utf-8"), '{"user": true}\n')
-        self.assertEqual((self.root / "config/access_token.txt").read_text(encoding="utf-8"), "geheim\n")
-        self.assertEqual((self.root / "voices/userfile").read_text(encoding="utf-8"), "voice\n")
-        self.assertEqual((self.root / "models/weight").read_text(encoding="utf-8"), "weight\n")
-        self.assertEqual((self.root / "logs/app.log").read_text(encoding="utf-8"), "log\n")
-        self.assertEqual((self.root / "python_embeded/fake.txt").read_text(encoding="utf-8"), "py\n")
-        self.assertEqual((self.root / ".git/HEAD").read_text(encoding="utf-8"), "ref: refs/heads/main\n")
-        self.assertEqual((self.root / ".gitignore").read_text(encoding="utf-8"), "python_embeded/\n")
-
-        # Marker und aufgeräumter Cache
-        self.assertEqual((self.root / ".realtts-commit").read_text(encoding="utf-8").strip(), SHA)
-        self.assertEqual(list((self.root / "cache").glob("update-*")), [])
-        # Zip außerhalb des Root-Ordners wurde nicht angefasst
-        self.assertTrue(self.archive.exists())
-
-    def test_apply_archive_copies_config_yaml_only_when_missing(self) -> None:
-        fresh = self.base / "fresh"
-        fresh.mkdir()
-        update.apply_archive(fresh, self.archive, SHA)
-        self.assertEqual((fresh / "config/config.yaml").read_text(encoding="utf-8"), ARCHIVE_FILES["config/config.yaml"])
-        self.assertEqual((fresh / "app/main.py").read_text(encoding="utf-8"), ARCHIVE_FILES["app/main.py"])
-
-    def test_apply_archive_rejects_unsafe_entries(self) -> None:
-        def run_case(name: str, add) -> None:
-            root = self.base / ("unsafe-" + name.replace("/", "_").replace(":", "_").replace(".", "_"))
-            _write(root / "app/main.py", "alt main\n")
-            archive = self.base / f"unsafe-{name.replace('/', '_').replace(':', '_')}.zip"
-            with zipfile.ZipFile(archive, "w") as zf:
-                zf.writestr(TOP + "app/main.py", "neu main\n")
-                add(zf)
-            with self.assertRaises(update.UpdateError):
-                update.apply_archive(root, archive, SHA)
-            self.assertEqual((root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
-            self.assertFalse((root / ".realtts-commit").exists())
-            self.assertEqual(list((root / "cache").glob("update-*")), [])
-
-        run_case("dotdot", lambda zf: zf.writestr(TOP + "../evil.txt", "x"))
-        run_case("nested-dotdot", lambda zf: zf.writestr(TOP + "app/../../evil.txt", "x"))
-        run_case("absolute", lambda zf: zf.writestr("/absolute.txt", "x"))
-        run_case("drive", lambda zf: zf.writestr("C:/drive.txt", "x"))
-
-        def add_symlink(zf: zipfile.ZipFile) -> None:
-            info = zipfile.ZipInfo(TOP + "app/link.py")
-            info.external_attr = 0o120777 << 16
-            zf.writestr(info, "main.py")
-
-        run_case("symlink", add_symlink)
 
     def test_check_remote_parses_and_sends_headers(self) -> None:
         payload = {
@@ -209,21 +108,6 @@ class UpdaterTests(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", return_value=_Resp(b'{"sha": "x"}')):
             with self.assertRaises(update.UpdateError):
                 update.check_remote()
-
-    def test_download_archive_verifies_zip(self) -> None:
-        good = self.base / "good.zip"
-        with zipfile.ZipFile(good, "w") as zf:
-            zf.writestr(TOP + "app/main.py", "x")
-        data = good.read_bytes()
-        dest = self.base / "cache" / "dl.zip"
-        with mock.patch("urllib.request.urlopen", return_value=_Resp(data)):
-            self.assertEqual(update.download_archive(dest), dest)
-        self.assertEqual(dest.read_bytes(), data)
-
-        bad_dest = self.base / "cache" / "bad.zip"
-        with mock.patch("urllib.request.urlopen", return_value=_Resp(b"kein zip")):
-            with self.assertRaises(update.UpdateError):
-                update.download_archive(bad_dest)
 
     def _run_main(self, argv: list[str]):
         out = io.StringIO()
@@ -358,6 +242,19 @@ class UpdaterTests(unittest.TestCase):
         request = urlopen.call_args.args[0]
         self.assertEqual(request.full_url, update.COMPARE_URL + local + "..." + SHA)
         self.assertEqual(request.get_header("User-agent"), "RealTTS-Portable-Updater")
+
+    def test_compare_commits_refuses_truncated_file_list(self) -> None:
+        local = "a" * 40
+        files = [{"filename": f"app/f{i}.py", "status": "modified", "previous_filename": ""} for i in range(300)]
+        payload = {"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": files}
+        with mock.patch("urllib.request.urlopen", return_value=_Resp(json.dumps(payload).encode())):
+            with self.assertRaises(update.UpdateError) as ctx:
+                update.compare_commits(local, SHA)
+        self.assertIn("Release-Archiv", str(ctx.exception))
+        payload["files"] = files[:299]
+        with mock.patch("urllib.request.urlopen", return_value=_Resp(json.dumps(payload).encode())):
+            comp = update.compare_commits(local, SHA)
+        self.assertEqual(len(comp["files"]), 299)
 
     def test_plan_file_changes_renames_and_safety(self) -> None:
         downloads, removals = update.plan_file_changes(self.root, [

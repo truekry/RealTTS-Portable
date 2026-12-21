@@ -119,9 +119,5 @@ class PiperAdapter(TTSEngine):
             if close is not None:
                 close()
 
-    def stop(self) -> None:
-        # Piper generates one sentence per ONNX pass; cancellation happens between chunks.
-        pass
-
     def unload(self) -> None:
         self._voice = None

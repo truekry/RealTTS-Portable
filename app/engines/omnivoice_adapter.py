@@ -9,6 +9,7 @@ presets (fixed taxonomy tags + deterministic seed). Output: 24 kHz mono s16le.
 
 from __future__ import annotations
 
+import atexit
 import base64
 import hashlib
 import io
@@ -39,6 +40,49 @@ _SERVER_READY_TIMEOUT = 30.0
 
 def _is_native_crash(returncode: int) -> bool:
     return (int(returncode) & 0xFFFFFFFF) in _GPU_CRASH_CODES
+
+
+# Native children (resident tts-server and per-segment CLI processes) tracked process-wide so
+# they are killed on interpreter exit even if a daemon worker is still blocked in load/synthesis.
+_CHILDREN_LOCK = threading.Lock()
+_CHILDREN: set[subprocess.Popen] = set()
+
+
+def _track_child(proc: subprocess.Popen) -> None:
+    with _CHILDREN_LOCK:
+        _CHILDREN.add(proc)
+
+
+def _untrack_child(proc: subprocess.Popen) -> None:
+    with _CHILDREN_LOCK:
+        _CHILDREN.discard(proc)
+
+
+def _terminate(proc: subprocess.Popen, grace: float = 1.5) -> None:
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+    except OSError:
+        pass
+
+
+def _cleanup_children() -> None:
+    with _CHILDREN_LOCK:
+        procs = list(_CHILDREN)
+        _CHILDREN.clear()
+    for proc in procs:
+        _terminate(proc, grace=0.5)
+
+
+atexit.register(_cleanup_children)
 
 
 def _pump(stream, sink: "queue.Queue[bytes | None]") -> None:
@@ -104,6 +148,8 @@ class OmniVoiceAdapter(TTSEngine):
                     speaker=str(preset.get("instruct", "")),
                 ))
         for clone in clones.list_clones():
+            if not str(clone.get("ref_text", "")).strip():
+                continue
             for language in self._languages:
                 voices.append(Voice(
                     id=f"clone:{clone['id']}:{language['code']}",
@@ -163,7 +209,13 @@ class OmniVoiceAdapter(TTSEngine):
                 port = int(sock.getsockname()[1])
             logs_dir = root / "logs"
             logs_dir.mkdir(parents=True, exist_ok=True)
-            log_handle = (logs_dir / "omnivoice-server.log").open("ab")
+            log_path = logs_dir / "omnivoice-server.log"
+            try:
+                if log_path.is_file() and log_path.stat().st_size >= 2 * 1024 * 1024:
+                    os.replace(log_path, log_path.with_name(log_path.name + ".1"))
+            except OSError:
+                pass
+            log_handle = log_path.open("ab")
             env = os.environ.copy()
             if self._force_cpu:
                 env["GGML_BACKEND"] = "CPU"
@@ -176,6 +228,7 @@ class OmniVoiceAdapter(TTSEngine):
                 cwd=str(self._server_binary.parent), env=env,
                 creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
+            _track_child(proc)
             self._server_proc = proc
             self._server_port = port
             self._server_log = log_handle
@@ -223,15 +276,8 @@ class OmniVoiceAdapter(TTSEngine):
         self._server_voices = {}
         self._server_voice_cache = {}
         if proc is not None:
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-            except OSError:
-                pass
+            _terminate(proc, grace=5.0)
+            _untrack_child(proc)
         if log_handle is not None:
             try:
                 log_handle.close()
@@ -456,6 +502,7 @@ class OmniVoiceAdapter(TTSEngine):
             env=env,
             creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
+        _track_child(proc)
         with self._procs_lock:
             self._procs.append(proc)
         out_q: "queue.Queue[bytes | None]" = queue.Queue()
@@ -492,7 +539,7 @@ class OmniVoiceAdapter(TTSEngine):
             yielded_any = False
             while True:
                 if cancel.is_set():
-                    self._terminate(proc)
+                    _terminate(proc)
                     return
                 try:
                     item = out_q.get(timeout=_CANCEL_POLL)
@@ -522,7 +569,7 @@ class OmniVoiceAdapter(TTSEngine):
             try:
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
-                self._terminate(proc)
+                _terminate(proc)
                 proc.wait(timeout=5)
             t_err.join(timeout=2)
             rc = proc.returncode
@@ -537,7 +584,8 @@ class OmniVoiceAdapter(TTSEngine):
                 logging.warning("OmniVoice endete mit Code %s nach Teil-Audio: %s", rc, message[-300:])
         finally:
             if proc.poll() is None:
-                self._terminate(proc)
+                _terminate(proc)
+            _untrack_child(proc)
             with self._procs_lock:
                 if proc in self._procs:
                     self._procs.remove(proc)
@@ -567,17 +615,6 @@ class OmniVoiceAdapter(TTSEngine):
             if pos > 1024 * 1024:
                 raise _RunError("OmniVoice-WAV-Kopf ist unerwartet groß.")
 
-    def _terminate(self, proc: subprocess.Popen) -> None:
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-        except OSError:
-            pass
-
     @staticmethod
     def _clean_error(text: str) -> str:
         lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -605,7 +642,7 @@ class OmniVoiceAdapter(TTSEngine):
         with self._procs_lock:
             procs = list(self._procs)
         for proc in procs:
-            self._terminate(proc)
+            _terminate(proc)
 
     def unload(self) -> None:
         self.stop()

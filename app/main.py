@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import webbrowser
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
@@ -31,7 +32,9 @@ def _setup_logging() -> None:
     from core.paths import LOG_FILE, LOGS_DIR, ensure_dirs
 
     ensure_dirs()
-    handlers: list[logging.Handler] = [logging.FileHandler(LOG_FILE, encoding="utf-8")]
+    handlers: list[logging.Handler] = [RotatingFileHandler(
+        LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8",
+    )]
     if sys.stderr is not None:
         handlers.append(logging.StreamHandler(sys.stderr))
     logging.basicConfig(
@@ -39,6 +42,13 @@ def _setup_logging() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         handlers=handlers,
     )
+
+
+def _local_host(bind_host: str) -> str:
+    host = (bind_host or "").strip()
+    if host in ("", "0.0.0.0", "::"):
+        return "127.0.0.1"
+    return host
 
 
 def _lan_addresses(bind_host: str) -> list[str]:
@@ -152,7 +162,10 @@ def main() -> int:
             return 1
 
     port = server.server_address[1]
-    local_url = f"http://127.0.0.1:{port}/"
+    local_host = _local_host(bind_host) if server_mode else "127.0.0.1"
+    if ":" in local_host and not local_host.startswith("["):
+        local_host = f"[{local_host}]"
+    local_url = f"http://{local_host}:{port}/"
     token_url = f"{local_url}?token={config.access_token}"
     browser_url = token_url if server_mode else local_url
     lan_urls = [f"http://{ip}:{port}/?token={config.access_token}" for ip in _lan_addresses(bind_host)] if server_mode else []

@@ -1,6 +1,6 @@
 """Quellcode-Updater für RealTTS Portable (nur Standardbibliothek).
 
-Prüft GitHub auf neue Commits im Branch ``main`` und spielt das Quellarchiv ein.
+Prüft GitHub auf neue Commits im Branch ``main`` und lädt nur geänderte verwaltete Dateien.
 Benutzerdaten (config/config.yaml, settings.json, access_token.txt, voices/,
 models/, logs/, cache/, python_embeded/, .git/) bleiben unangetastet.
 Aufruf über Update.bat oder: python app/update.py [--check] [--yes]
@@ -13,13 +13,11 @@ import json
 import os
 import re
 import shutil
-import stat
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 from pathlib import Path
 
 REPO = "truekry/RealTTS-Portable"
@@ -29,7 +27,6 @@ MARKER_NAME = ".realtts-commit"
 USER_AGENT = "RealTTS-Portable-Updater"
 COMMITS_URL = f"https://api.github.com/repos/{REPO}/commits/{BRANCH}"
 COMPARE_URL = f"https://api.github.com/repos/{REPO}/compare/"
-ARCHIVE_URL = f"https://codeload.github.com/{REPO}/zipball/{BRANCH}"
 RAW_URL = f"https://raw.githubusercontent.com/{REPO}/"
 API_TIMEOUT = 20
 DOWNLOAD_TIMEOUT = 120
@@ -147,6 +144,11 @@ def compare_commits(base: str, head: str) -> dict:
         raise UpdateError("Unerwartete Antwort von GitHub (Vergleichsdaten fehlen).") from exc
     if status not in ("ahead", "behind", "diverged", "identical"):
         raise UpdateError(f"Unerwarteter Vergleichsstatus von GitHub: {status!r}")
+    if len(raw_files) >= 300:
+        raise UpdateError(
+            "Der Vergleich umfasst 300 oder mehr geänderte Dateien; GitHub liefert höchstens 300 "
+            "Einträge, das Update wäre unvollständig. Bitte das aktuelle Release-Archiv verwenden."
+        )
     files: list[dict] = []
     for item in raw_files:
         if isinstance(item, dict) and isinstance(item.get("filename"), str):
@@ -264,98 +266,12 @@ def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None)
         shutil.rmtree(staging, ignore_errors=True)
 
 
-def download_archive(dest: Path) -> Path:
-    """Quellarchiv des Branches nach ``dest`` herunterladen und Integrität prüfen."""
-    dest = Path(dest)
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise UpdateError(f"Zielordner für den Download konnte nicht erstellt werden: {exc}") from exc
-
-    request = urllib.request.Request(ARCHIVE_URL, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT) as response, open(dest, "wb") as out:
-            shutil.copyfileobj(response, out, length=64 * 1024)
-    except urllib.error.HTTPError as exc:
-        raise UpdateError(f"Download fehlgeschlagen: HTTP {exc.code} {exc.reason}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise UpdateError(f"Download fehlgeschlagen. Bitte Internetverbindung prüfen. Details: {exc}") from exc
-
-    try:
-        with zipfile.ZipFile(dest) as archive:
-            bad_member = archive.testzip()
-    except (zipfile.BadZipFile, OSError) as exc:
-        raise UpdateError(f"Heruntergeladenes Archiv ist ungültig: {exc}") from exc
-    if bad_member is not None:
-        raise UpdateError(f"Heruntergeladenes Archiv ist beschädigt (Datei: {bad_member}).")
-    return dest
-
-
-def _safe_members(archive: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, str]]:
-    """Alle Dateien prüfen und um das obere Archivverzeichnis kürzen.
-
-    Lehnt symbolische Links, absolute Pfade, Laufwerksbuchstaben und ``..`` ab.
-    """
-    entries: list[tuple[zipfile.ZipInfo, str]] = []
-    top_levels: set[str] = set()
-    for info in archive.infolist():
-        name = info.filename
-        if stat.S_ISLNK(info.external_attr >> 16):
-            raise UpdateError(f"Unsicheres Archiv: symbolischer Link {name!r}")
-        if name.startswith(("/", "\\")) or "\\" in name or ":" in name:
-            raise UpdateError(f"Unsicheres Archiv: absoluter oder ungültiger Pfad {name!r}")
-        parts = [part for part in name.split("/") if part not in ("", ".")]
-        if any(part == ".." for part in parts):
-            raise UpdateError(f"Unsicheres Archiv: Pfad mit '..' {name!r}")
-        if not parts:
-            continue
-        if len(parts) == 1:
-            if info.is_dir():
-                top_levels.add(parts[0])
-                continue
-            raise UpdateError(f"Unerwartete Archivstruktur: {name!r}")
-        top_levels.add(parts[0])
-        if info.is_dir():
-            continue
-        entries.append((info, "/".join(parts[1:])))
-    if len(top_levels) != 1 or not entries:
-        raise UpdateError("Unerwartete Archivstruktur: kein einzelnes oberes Verzeichnis mit Dateien gefunden.")
-    return entries
-
-
 def _is_managed(rel: str) -> bool:
     return rel.startswith(MANAGED_PREFIXES) or rel in MANAGED_FILES
 
 
 def _is_cache_file(rel: str) -> bool:
     return "__pycache__" in rel.split("/") or rel.endswith((".pyc", ".pyo"))
-
-
-def _extract_archive(archive_path: Path, staging: Path) -> dict[str, set[str]]:
-    """Verwaltete Dateien sicher nach ``staging`` entpacken; Rückgabe: Dateien je Ordner."""
-    try:
-        archive = zipfile.ZipFile(archive_path)
-    except (zipfile.BadZipFile, OSError) as exc:
-        raise UpdateError(f"Archiv kann nicht geöffnet werden: {exc}") from exc
-
-    managed: dict[str, set[str]] = {name: set() for name in MANAGED_DIRS}
-    staging_root = staging.resolve()
-    with archive:
-        entries = _safe_members(archive)
-        for info, rel in entries:
-            if _is_cache_file(rel) or not _is_managed(rel):
-                continue
-            dest = staging.joinpath(*rel.split("/"))
-            if not dest.resolve().is_relative_to(staging_root):
-                raise UpdateError(f"Unsicheres Archiv: Pfad außerhalb des Zielordners {rel!r}")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(info) as src, open(dest, "wb") as out:
-                shutil.copyfileobj(src, out)
-            for name in MANAGED_DIRS:
-                if rel.startswith(name + "/"):
-                    managed[name].add(rel)
-                    break
-    return managed
 
 
 def _replace_file(src: Path, dst: Path) -> None:
@@ -371,39 +287,6 @@ def _replace_file(src: Path, dst: Path) -> None:
             pass
 
 
-def _prune_stale(top: Path, keep: set[str]) -> None:
-    """Dateien in ``top`` löschen, die nicht mehr im Archiv enthalten sind."""
-    if not top.is_dir():
-        return
-    for path in sorted(top.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        if path.is_file() or path.is_symlink():
-            if f"{top.name}/{path.relative_to(top).as_posix()}" not in keep:
-                path.unlink()
-        elif path.is_dir():
-            try:
-                path.rmdir()  # entfernt nur leere Ordner
-            except OSError:
-                pass
-
-
-def _install_staged(root: Path, staging: Path, managed: dict[str, set[str]]) -> int:
-    installed = 0
-    for src in sorted(staging.rglob("*")):
-        if not src.is_file():
-            continue
-        rel = src.relative_to(staging).as_posix()
-        dst = root.joinpath(*rel.split("/"))
-        if rel == "config/config.yaml" and dst.exists():
-            continue  # Benutzereinstellungen nie überschreiben
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        _replace_file(src, dst)
-        installed += 1
-    for name, keep in managed.items():
-        if keep:  # Ordner nur aufräumen, wenn das Archiv ihn auch liefert
-            _prune_stale(root / name, keep)
-    return installed
-
-
 def _write_marker(root: Path, sha: str) -> None:
     marker = root / MARKER_NAME
     tmp = root / (MARKER_NAME + ".tmp")
@@ -415,35 +298,6 @@ def _write_marker(root: Path, sha: str) -> None:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
-
-
-def apply_archive(root: Path, archive_path: Path, sha: str) -> int:
-    """Archiv in ``root`` einspielen und Commit-Marker schreiben.
-
-    Gibt die Anzahl kopierter Dateien zurück. Bei Fehlern wird UpdateError
-    ausgelöst; vorhandene Dateien bleiben so weit wie möglich unverändert.
-    """
-    root = Path(root)
-    archive_path = Path(archive_path)
-    sha = str(sha).strip()
-    if not sha:
-        raise UpdateError("Kein Commit-Hash angegeben.")
-    staging = root / "cache" / f"update-{os.getpid()}"
-    try:
-        staging.parent.mkdir(parents=True, exist_ok=True)
-        if staging.exists():
-            shutil.rmtree(staging)
-        staging.mkdir(parents=True)
-        managed = _extract_archive(archive_path, staging)
-        installed = _install_staged(root, staging, managed)
-        _write_marker(root, sha)
-        return installed
-    except UpdateError:
-        raise
-    except (OSError, zipfile.BadZipFile, shutil.Error) as exc:
-        raise UpdateError(f"Update fehlgeschlagen: {exc}") from exc
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
 
 
 def _print_remote(remote: dict[str, str], local: str | None) -> None:

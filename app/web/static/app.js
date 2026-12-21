@@ -2,6 +2,8 @@
 (() => {
   "use strict";
 
+  const { decodePcmBase64, isTextFile, formatBytes, formatSeconds, highlightRange } = globalThis.RealTTSHelpers;
+
   let TOKEN = "";
   const TOKEN_KEY = "realtts-token";
   const POLL_MS = 350;
@@ -538,7 +540,6 @@
       if (key === "class") node.className = value;
       else if (key === "text") node.textContent = value;
       else if (key === "dataset") Object.assign(node.dataset, value);
-      else if (key === "html") node.innerHTML = value;
       else if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value);
       else if (value === true) node.setAttribute(key, "");
       else node.setAttribute(key, String(value));
@@ -570,20 +571,6 @@
   };
 
   // ---------- formatting ----------
-  const nf = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 });
-  function formatBytes(bytes) {
-    let value = Number(bytes) || 0;
-    const units = ["B", "KB", "MB", "GB", "TB"];
-    let i = 0;
-    while (value >= 1024 && i < units.length - 1) { value /= 1024; i += 1; }
-    return `${i === 0 ? Math.round(value) : nf.format(value)} ${units[i]}`;
-  }
-  function formatSeconds(seconds) {
-    if (seconds === null || seconds === undefined || Number.isNaN(Number(seconds))) return "–";
-    const v = Number(seconds);
-    if (v < 1) return `${Math.round(v * 1000)} ms`;
-    return `${v.toFixed(2).replace(".", ",")} s`;
-  }
   function fmtSpeed(v) { return `${Number(v).toFixed(2).replace(".", ",")}×`; }
   function pct(v) { return `${Number(v).toFixed(1).replace(".", ",")} %`; }
 
@@ -633,7 +620,6 @@
     settingsTimer: null,
     uploading: false,
     uploadText: "",
-    lastSelectionPush: 0,
     shutdown: false,
     loadRetries: 0,
     detailsOpen: false,
@@ -641,7 +627,6 @@
     tab: "read",
     designInit: false,
     design: { gender: "", age: "", pitch: "", style: "", accent: "", dialect: "" },
-    studioSig: "",
     spokenFullText: "",
     spokenBase: 0,
   };
@@ -1372,6 +1357,7 @@
       : (info.mode === "voice_design" ? "qwen" : "other"));
     $("omniBuilder").hidden = mode !== "omni";
     $("designProse").hidden = mode !== "qwen";
+    $("savedProfiles").hidden = mode === "other";
     $("designModelNote").textContent = t(mode === "omni" ? "design.noteOmni" : mode === "qwen" ? "design.noteQwen" : "design.noteOther");
     if (!ui.designInit) initDesignBuilder();
     for (const id of ["profileName", "profileSpeed", "profileSaveBtn", "designName", "designInstruction", "designSaveBtn"]) {
@@ -1514,9 +1500,10 @@
     const ok = window.confirm(t("design.deleteConfirm", { name: label }));
     if (!ok) return;
     const result = await action("/api/voices/designs/delete", { design_id: designId });
+    if (!result) return;
     ui.designSig = "";
     await refreshState();
-    if (result) showToast(t("design.deleted"));
+    showToast(t("design.deleted"));
   }
 
   async function updateCloneSpeed(cloneId, speed) {
@@ -1704,7 +1691,8 @@
   async function deleteClone(cloneId) {
     const ok = window.confirm(t("clone.deleteConfirm"));
     if (!ok) return;
-    await action("/api/voices/delete", { clone_id: cloneId });
+    const result = await action("/api/voices/delete", { clone_id: cloneId });
+    if (!result) return;
     ui.cloneSig = "";
     await refreshState();
     showToast(t("clone.deleted"));
@@ -1724,18 +1712,6 @@
       player.gain.connect(player.ctx.destination);
     }
     return player.ctx;
-  }
-
-  function decodePcmBase64(b64) {
-    const binary = atob(b64);
-    const length = binary.length;
-    const bytes = new Uint8Array(length);
-    for (let i = 0; i < length; i += 1) bytes[i] = binary.charCodeAt(i);
-    const view = new DataView(bytes.buffer);
-    const count = Math.floor(length / 2);
-    const samples = new Float32Array(count);
-    for (let i = 0; i < count; i += 1) samples[i] = view.getInt16(i * 2, true) / 32768;
-    return samples;
   }
 
   function setAudioState(state) { document.documentElement.dataset.audio = state; }
@@ -1762,30 +1738,16 @@
   function showSentenceHighlight(st, meta) {
     if (!meta) return;
     const full = $("textInput").value;
-    let start = 0;
-    let end = 0;
-    if (full === st.highlightFull) {
-      start = st.highlightBase + Number(meta.start);
-      end = st.highlightBase + Number(meta.end);
-    } else if (meta.text) {
-      const found = full.indexOf(String(meta.text));
-      if (found < 0) { clearSentenceHighlight(); return; }
-      start = found;
-      end = found + String(meta.text).length;
-    } else {
-      clearSentenceHighlight();
-      return;
-    }
-    start = Math.max(0, Math.min(full.length, start));
-    end = Math.max(start, Math.min(full.length, end));
+    const range = highlightRange(full, meta, st.highlightFull, st.highlightBase);
+    if (!range) { clearSentenceHighlight(); return; }
     const box = $("textHighlight");
     if (!box) return;
     const mark = document.createElement("mark");
-    mark.textContent = full.slice(start, end);
+    mark.textContent = full.slice(range.start, range.end);
     box.replaceChildren(
-      document.createTextNode(full.slice(0, start)),
+      document.createTextNode(full.slice(0, range.start)),
       mark,
-      document.createTextNode(full.slice(end)),
+      document.createTextNode(full.slice(range.end)),
     );
     syncHighlightScroll();
     ensureHighlightVisible();
@@ -2019,7 +1981,7 @@
     const needsClone = !!(info && info.cloning) && (info.voices || []).length === 0;
     $("speakBtn").disabled = !idle || !model || !model.installed || !snap.audio_available || !text || needsClone;
     $("pauseBtn").disabled = snap.state !== "playing";
-    $("stopBtn").disabled = snap.state !== "playing";
+    $("stopBtn").disabled = snap.state !== "playing" && snap.state !== "loading";
     $("pauseLabel").textContent = snap.paused ? t("transport.resume") : t("transport.pause");
     const pauseSvg = $("pauseBtn").querySelector("svg");
     if (pauseSvg) {
@@ -2104,7 +2066,7 @@
   }
   async function onStop() {
     const snap = ui.snapshot;
-    if (!snap || snap.state !== "playing") return;
+    if (!snap || (snap.state !== "playing" && snap.state !== "loading")) return;
     stopLocalPlayback();
     await action("/api/stop", {});
   }
@@ -2286,17 +2248,7 @@
     }
   });
   // ---------- text editor: typing, scroll sync, drag & drop of text files ----------
-  const TEXT_EXTENSIONS = new Set([
-    ".txt", ".text", ".md", ".markdown", ".csv", ".tsv", ".log", ".json", ".xml", ".yaml", ".yml",
-    ".ini", ".cfg", ".srt", ".vtt", ".sub", ".html", ".htm", ".css", ".js", ".py",
-  ]);
   const MAX_TEXT_DROP_BYTES = 2 * 1024 * 1024;
-  function isTextFile(file) {
-    if (!file) return false;
-    if (file.type && (file.type.startsWith("text/") || ["application/json", "application/xml", "application/x-yaml"].includes(file.type))) return true;
-    const name = String(file.name || "").toLowerCase();
-    return Array.from(TEXT_EXTENSIONS).some((ext) => name.endsWith(ext));
-  }
 
   async function loadDroppedTextFiles(fileList) {
     const files = Array.from(fileList || []);
@@ -2425,7 +2377,8 @@
   });
   // Best effort: stop server-side playback when the tab is closed while playing.
   window.addEventListener("pagehide", () => {
-    if (player.current && TOKEN) {
+    const state = ui.snapshot && ui.snapshot.state;
+    if (TOKEN && (state === "loading" || state === "playing")) {
       stopLocalPlayback(false);
       try {
         fetch("/api/stop", {

@@ -16,14 +16,18 @@ import base64
 import io
 import json
 import logging
+import os
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import wave
 from pathlib import Path
+from unittest import mock
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 if str(APP_DIR) not in sys.path:
@@ -32,6 +36,8 @@ if str(APP_DIR) not in sys.path:
 from core import clones as clone_registry  # noqa: E402
 from core import designs as design_registry  # noqa: E402
 from core import hardware  # noqa: E402
+from core import playback as playback_mod  # noqa: E402
+from core import settings as settings_mod  # noqa: E402
 from core.paths import CATALOG_FILE, ROOT  # noqa: E402
 from model_manager.catalog import load_catalog  # noqa: E402
 from version import VERSION  # noqa: E402
@@ -400,29 +406,48 @@ def make_reference_wav() -> bytes:
 
 
 def main() -> int:
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        handlers=[logging.FileHandler(ROOT / "logs" / "app.log", encoding="utf-8")],
-    )
-    catalog = load_catalog(CATALOG_FILE)
-    required = [PIPER_DE, PIPER_EN, QWEN_06, QWEN_17_Q4, QWEN_17_Q8, QWEN_VD, QWEN_BASE]
-    missing = [m for m in required if not (ROOT / next(f["path"] for f in next(x for x in catalog if x["id"] == m)["files"] if f.get("role", "").endswith("talker") or f["path"].endswith(".onnx"))).is_file()]
-    if missing:
-        print("SKIP: Für den Integrationstest fehlen installierte Modelle:", ", ".join(missing))
-        print("      (network_download_check.py lädt Piper; Qwen-Modelle über die GUI/ModelManager herunterladen)")
-        return 3
+    tmp = tempfile.TemporaryDirectory()
+    temp_root = Path(tmp.name)
+    (temp_root / "logs").mkdir(parents=True, exist_ok=True)
 
-    # Remove leftover test reference voices/designs from earlier runs (never touches other user data).
-    for existing in clone_registry.list_clones():
-        if str(existing.get("name", "")).startswith("Teststimme"):
-            clone_registry.delete_clone(existing["id"])
-    for existing in design_registry.list_designs():
-        if str(existing.get("name", "")).startswith("Warme Erzählerin"):
-            design_registry.delete_design(existing["id"])
+    def rel_tmp(path) -> str:
+        return Path(os.path.relpath(Path(path).resolve(), temp_root.resolve())).as_posix()
 
-    service = AppService()
-    api = Api(service)
+    def resolve_tmp(relative: str) -> Path:
+        candidate = (temp_root / relative).resolve()
+        if candidate != temp_root and temp_root not in candidate.parents:
+            raise ValueError(f"Pfad verlässt Testordner: {relative}")
+        return candidate
+
+    patches = [
+        mock.patch.object(clone_registry, "CLONES_DIR", temp_root / "voices" / "qwen" / "clones"),
+        mock.patch.object(clone_registry, "CLONES_FILE", temp_root / "voices" / "qwen" / "clones.json"),
+        mock.patch.object(clone_registry, "rel", rel_tmp),
+        mock.patch.object(clone_registry, "resolve_relative", resolve_tmp),
+        mock.patch.object(design_registry, "DESIGNS_FILE", temp_root / "voices" / "qwen" / "designs.json"),
+        mock.patch.object(settings_mod, "SETTINGS_FILE", temp_root / "config" / "settings.json"),
+        mock.patch.object(playback_mod, "LOGS_DIR", temp_root / "logs"),
+        mock.patch.object(playback_mod, "METRICS_FILE", temp_root / "logs" / "metrics.jsonl"),
+    ]
+    for patch in patches:
+        patch.start()
+    service: AppService | None = None
+    api: Api | None = None
     try:
+        logging.basicConfig(
+            level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+            handlers=[logging.FileHandler(temp_root / "logs" / "app.log", encoding="utf-8")],
+        )
+        catalog = load_catalog(CATALOG_FILE)
+        required = [PIPER_DE, PIPER_EN, QWEN_06, QWEN_17_Q4, QWEN_17_Q8, QWEN_VD, QWEN_BASE]
+        missing = [m for m in required if not (ROOT / next(f["path"] for f in next(x for x in catalog if x["id"] == m)["files"] if f.get("role", "").endswith("talker") or f["path"].endswith(".onnx"))).is_file()]
+        if missing:
+            print("SKIP: Für den Integrationstest fehlen installierte Modelle:", ", ".join(missing))
+            print("      (network_download_check.py lädt Piper; Qwen-Modelle über die GUI/ModelManager herunterladen)")
+            return 3
+
+        service = AppService()
+        api = Api(service)
         snap = api.wait(lambda s: s.get("audio_ready") is True and s["state"] == "idle", 30.0, "Dienst bereit")
         check(snap is not None, "Server und Wiedergabe-Worker gestartet")
         snap = api.state()
@@ -500,6 +525,7 @@ def main() -> int:
 
         # ------------------------------------------------------------------ Qwen VoiceDesign
         print("\n[8] Qwen3-TTS 1.7B VoiceDesign (Stimmbeschreibung)", flush=True)
+        design_name = f"Teststimme {uuid.uuid4().hex[:8]}"
         snap = activate(api, QWEN_VD)
         check(snap is not None, "VoiceDesign aktiviert und geladen")
         if snap:
@@ -515,14 +541,14 @@ def main() -> int:
         metrics = speak_and_wait(api, "Qwen VoiceDesign DE kalt",
                                  "Guten Abend! Diese Stimme wurde nur durch eine Beschreibung erzeugt.")
         check(metrics is not None and metrics["audio_seconds"] > 2.0, "VoiceDesign: Audio erzeugt")
-        status, payload = api.post("/api/voices/designs/add", {"name": "Warme Erzählerin", "instruction": description})
+        status, payload = api.post("/api/voices/designs/add", {"name": design_name, "instruction": description})
         design_id = (payload.get("design") or {}).get("id", "")
         check(bool(design_id), f"Stimme gespeichert ({design_id})")
         snap = api.state()
         saved = snap["active_model_info"].get("designs") or []
         check(any(d["id"] == design_id and d["instruction"] == description for d in saved),
               "Gespeicherte Stimme erscheint in der Stimmbibliothek")
-        status, payload = api.post("/api/voices/designs/add", {"name": "Warme Erzählerin", "instruction": description}, expect_error=True)
+        status, payload = api.post("/api/voices/designs/add", {"name": design_name, "instruction": description}, expect_error=True)
         check(status == 400 and "existiert bereits" in payload.get("error", ""), "Doppelter Name wird abgelehnt")
         # wie Klick auf „Verwenden“: gespeicherte Beschreibung auswählen und warm erneut sprechen
         select(api, "de", "design:de", "Eine junge, lebhafte Stimme mit einem leichten Akzent.")
@@ -545,7 +571,7 @@ def main() -> int:
         wav_bytes = make_reference_wav()
         print(f"  Referenz-WAV erzeugt: {len(wav_bytes)} Bytes", flush=True)
         status, payload = api.post("/api/voices/upload", {
-            "name": "Teststimme", "transcript": REF_TEXT, "filename": "referenz.wav",
+            "name": f"Teststimme {uuid.uuid4().hex[:8]}", "transcript": REF_TEXT, "filename": "referenz.wav",
             "data": base64.b64encode(wav_bytes).decode("ascii"),
         })
         clone = payload.get("clone") or {}
@@ -636,12 +662,20 @@ def main() -> int:
         print("Alle Integrationsprüfungen bestanden (0 FAIL).")
         return 0
     finally:
-        try:
-            service.shutdown()
-        except Exception:  # noqa: BLE001
-            pass
-        api.close()
-        print(f"Messwerte gespeichert in {ROOT / 'logs' / 'metrics.jsonl'}", flush=True)
+        if service is not None:
+            try:
+                service.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+        if api is not None:
+            api.close()
+        print(f"Messwerte gespeichert in {playback_mod.METRICS_FILE}", flush=True)
+        for patch in reversed(patches):
+            patch.stop()
+        for handler in list(logging.getLogger().handlers):
+            handler.close()
+            logging.getLogger().removeHandler(handler)
+        tmp.cleanup()
 
 
 if __name__ == "__main__":

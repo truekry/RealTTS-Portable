@@ -26,30 +26,6 @@ class Voice:
 
 
 @dataclass(frozen=True)
-class EngineCapabilities:
-    languages: tuple[str, ...]
-    streaming: str  # "chunked" (sub-sentence) or "sentence"
-    speed_control: bool
-    gpu: bool
-    voice_cloning: bool = False
-    instruction_control: bool = False
-    voice_design: bool = False
-
-    @staticmethod
-    def from_model(model: dict) -> "EngineCapabilities":
-        caps = model.get("capabilities", {})
-        return EngineCapabilities(
-            languages=tuple(model.get("languages", [])),
-            streaming=str(caps.get("streaming", "sentence")),
-            speed_control=bool(caps.get("speed_control", False)),
-            gpu=bool(caps.get("gpu", False)),
-            voice_cloning=bool(caps.get("voice_cloning", False)),
-            instruction_control=bool(caps.get("instruction_control", False)),
-            voice_design=bool(caps.get("voice_design", False)),
-        )
-
-
-@dataclass(frozen=True)
 class AudioChunk:
     pcm: bytes        # mono signed 16-bit little-endian PCM
     sample_rate: int
@@ -60,7 +36,6 @@ class TTSEngine(ABC):
 
     def __init__(self, model: dict) -> None:
         self.model = model
-        self.capabilities = EngineCapabilities.from_model(model)
 
     @abstractmethod
     def list_voices(self) -> list[Voice]:
@@ -81,15 +56,5 @@ class TTSEngine(ABC):
         """
 
     @abstractmethod
-    def stop(self) -> None:
-        """Abort running synthesis."""
-
-    @abstractmethod
     def unload(self) -> None:
         """Free model resources (GPU VRAM, ONNX session)."""
-
-    def pause(self) -> None:
-        """Optional: suspend background generation while playback is paused."""
-
-    def resume(self) -> None:
-        """Optional: resume generation after pause."""

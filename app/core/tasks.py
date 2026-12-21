@@ -29,28 +29,13 @@ class TaskController:
         self._thread: threading.Thread | None = None
         self._cancel: threading.Event | None = None
         self._kind: str | None = None
-        self._model_id: str | None = None
 
     # -- state ---------------------------------------------------------------
-    def is_running(self, model_id: str | None = None) -> bool:
-        with self._lock:
-            thread = self._thread
-            if thread is None or not thread.is_alive():
-                return False
-            return model_id is None or self._model_id == model_id
-
     def running_kind(self) -> str | None:
         with self._lock:
             thread = self._thread
             if thread is not None and thread.is_alive():
                 return self._kind
-            return None
-
-    def running_model_id(self) -> str | None:
-        with self._lock:
-            thread = self._thread
-            if thread is not None and thread.is_alive():
-                return self._model_id
             return None
 
     def _start(self, kind: str, model_id: str, target) -> bool:
@@ -60,7 +45,6 @@ class TaskController:
             cancel = threading.Event()
             self._cancel = cancel
             self._kind = kind
-            self._model_id = model_id
             self._thread = threading.Thread(target=target, args=(model_id, cancel),
                                             name=f"model-{kind}", daemon=True)
             self._thread.start()
@@ -72,7 +56,6 @@ class TaskController:
             self._thread = None
             self._cancel = None
             self._kind = None
-            self._model_id = None
         self.callbacks.on_state_changed(False)
 
     # -- download ------------------------------------------------------------
@@ -98,13 +81,15 @@ class TaskController:
         except Exception as exc:  # noqa: BLE001
             logging.exception("Unerwarteter Downloadfehler")
             outcome, message = "failed", f"Unerwarteter Fehler beim Download: {exc}"
-        self._finish()
-        if outcome == "finished":
-            self.callbacks.on_download_finished(model_id)
-        elif outcome == "cancelled":
-            self.callbacks.on_download_cancelled(model_id)
-        else:
-            self.callbacks.on_download_failed(model_id, message)
+        try:
+            if outcome == "finished":
+                self.callbacks.on_download_finished(model_id)
+            elif outcome == "cancelled":
+                self.callbacks.on_download_cancelled(model_id)
+            else:
+                self.callbacks.on_download_failed(model_id, message)
+        finally:
+            self._finish()
 
     # -- verification ----------------------------------------------------------
     def start_verify(self, model_id: str) -> bool:
@@ -116,5 +101,7 @@ class TaskController:
         except Exception as exc:  # noqa: BLE001
             logging.exception("Integritätsprüfung fehlgeschlagen")
             ok, messages = False, [f"Prüfung fehlgeschlagen: {exc}"]
-        self._finish()
-        self.callbacks.on_verify_finished(model_id, ok, messages)
+        try:
+            self.callbacks.on_verify_finished(model_id, ok, messages)
+        finally:
+            self._finish()

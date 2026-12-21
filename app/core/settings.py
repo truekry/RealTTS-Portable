@@ -6,9 +6,11 @@ import json
 import logging
 import os
 from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
 from .paths import SETTINGS_FILE
+from .util import clamp
 
 DEFAULTS: dict[str, Any] = {
     "active_model": None,
@@ -20,13 +22,9 @@ DEFAULTS: dict[str, Any] = {
 }
 
 
-def _clamp(value: float, low: float, high: float) -> float:
-    return max(low, min(high, float(value)))
-
-
 class Settings:
-    def __init__(self, path=SETTINGS_FILE) -> None:
-        self._path = path
+    def __init__(self, path=None) -> None:
+        self._path = Path(path) if path is not None else SETTINGS_FILE
         self._data: dict[str, Any] = deepcopy(DEFAULTS)
         self.load()
 
@@ -44,10 +42,12 @@ class Settings:
             value = raw.get(key, deepcopy(default))
             if isinstance(default, dict):
                 self._data[key] = value if isinstance(value, dict) else deepcopy(default)
-            elif key == "volume":
-                self._data[key] = _clamp(value, 0.0, 1.0)
-            elif key == "speed":
-                self._data[key] = _clamp(value, 0.5, 2.0)
+            elif key in ("volume", "speed"):
+                low, high = (0.0, 1.0) if key == "volume" else (0.5, 2.0)
+                try:
+                    self._data[key] = clamp(value, low, high)
+                except (TypeError, ValueError):
+                    self._data[key] = deepcopy(default)
             else:
                 self._data[key] = value
 
@@ -62,9 +62,9 @@ class Settings:
 
     def set(self, key: str, value: Any, *, save: bool = True) -> None:
         if key == "volume":
-            value = _clamp(value, 0.0, 1.0)
+            value = clamp(value, 0.0, 1.0)
         elif key == "speed":
-            value = _clamp(value, 0.5, 2.0)
+            value = clamp(value, 0.5, 2.0)
         self._data[key] = value
         if save:
             self.save()

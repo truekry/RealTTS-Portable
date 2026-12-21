@@ -26,7 +26,3 @@ LANGUAGE_LABELS = {
 
 def language_label(code: str) -> str:
     return LANGUAGE_LABELS.get(code, code)
-
-
-def languages_text(codes) -> str:
-    return ", ".join(language_label(str(code)) for code in codes) or "–"

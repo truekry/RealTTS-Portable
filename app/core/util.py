@@ -14,6 +14,10 @@ def format_bytes(count: float) -> str:
     return f"{value:.2f} TB"
 
 
+def clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, float(value)))
+
+
 def format_seconds(seconds: float) -> str:
     value = float(seconds)
     if value < 1.0:
