@@ -1,0 +1,897 @@
+"""Self-tests for core logic (no GUI, no network). Run: python tests/test_core.py"""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import io
+import json
+import math
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import wave
+from pathlib import Path
+from unittest import mock
+
+APP_DIR = Path(__file__).resolve().parents[1] / "app"
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+from core import audio, clones, designs, paths, segmentation  # noqa: E402
+from core.clones import CloneError  # noqa: E402
+from core.config import load_config  # noqa: E402
+from core.playback import AudioFeed, encode_chunk_response  # noqa: E402
+from core.designs import DesignError  # noqa: E402
+from core.settings import Settings  # noqa: E402
+from engines.base import EngineError  # noqa: E402
+from engines.kokoro_adapter import KokoroAdapter  # noqa: E402
+from model_manager.catalog import load_catalog  # noqa: E402
+from model_manager.manager import (  # noqa: E402
+    DownloadCancelled,
+    DownloadError,
+    ModelManager,
+    _Corrupt,
+)
+
+
+# --------------------------------------------------------------------------- segmentation
+class SegmentationTests(unittest.TestCase):
+    def test_sentences_and_paragraphs(self) -> None:
+        text = "Guten Tag! Wie geht es dir? Mir geht es gut.\n\nNeuer Absatz; mit Komma, und Punkt."
+        parts = segmentation.split_text(text)
+        self.assertEqual(
+            parts,
+            ["Guten Tag!", "Wie geht es dir?", "Mir geht es gut.", "Neuer Absatz; mit Komma, und Punkt."],
+        )
+
+    def test_abbreviations_stay_together(self) -> None:
+        parts = segmentation.split_text("Das ist z.B. ein Test. Dr. Müller kommt um 10 Uhr. Ende.")
+        self.assertEqual(parts, ["Das ist z.B. ein Test.", "Dr. Müller kommt um 10 Uhr.", "Ende."])
+
+    def test_decimal_number_not_split(self) -> None:
+        parts = segmentation.split_text("Der Wert ist 3.14 und bleibt so. Fertig.")
+        self.assertEqual(parts, ["Der Wert ist 3.14 und bleibt so.", "Fertig."])
+
+    def test_long_sentence_split_at_clause(self) -> None:
+        sentence = "Dies ist ein sehr langer Satz, " + "der immer weiter läuft und weiter läuft " * 6 + "bis zum Ende."
+        parts = segmentation.split_text(sentence, max_chars=120)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(p) <= 121 for p in parts), [len(p) for p in parts])
+        self.assertTrue("".join(parts).replace(" ", "").endswith("biszumEnde."))
+
+    def test_empty_and_whitespace(self) -> None:
+        self.assertEqual(segmentation.split_text("   \n\t  "), [])
+
+
+# --------------------------------------------------------------------------- audio
+def _sine_pcm(seconds: float, rate: int, freq: float = 440.0) -> bytes:
+    import numpy as np
+
+    t = np.arange(int(seconds * rate)) / float(rate)
+    samples = (0.4 * np.sin(2 * np.pi * freq * t) * 32767).astype("<i2")
+    return samples.tobytes()
+
+
+class AudioTests(unittest.TestCase):
+    def test_resample_duration(self) -> None:
+        pcm = _sine_pcm(1.0, 22050)
+        out = audio.resample_pcm16(pcm, 22050, 24000)
+        self.assertAlmostEqual(len(out) / 2 / 24000, 1.0, delta=0.01)
+
+    def test_stretcher_tempo(self) -> None:
+        import numpy as np
+
+        pcm = _sine_pcm(2.0, 24000, 330.0)
+        for speed in (0.75, 1.25, 1.5, 2.0):
+            stretcher = audio.StreamingTimeStretcher(24000, speed)
+            pieces = []
+            step = 4096 * 2
+            for pos in range(0, len(pcm), step):
+                pieces.append(stretcher.feed(pcm[pos: pos + step]))
+            pieces.append(stretcher.flush())
+            out = b"".join(pieces)
+            expected = 2.0 / speed
+            actual = len(out) / 2 / 24000
+            self.assertAlmostEqual(actual, expected, delta=0.06, msg=f"speed {speed}: {actual} vs {expected}")
+            # Pitch must stay 330 Hz: count zero crossings of the output.
+            samples = np.frombuffer(out, dtype="<i2").astype(np.float32)
+            crossings = np.sum((samples[:-1] <= 0) & (samples[1:] > 0))
+            measured_hz = crossings / (len(samples) / 24000.0)
+            self.assertAlmostEqual(measured_hz, 330.0, delta=12.0, msg=f"speed {speed}: {measured_hz} Hz")
+
+    def test_stretcher_one_to_one_is_noop(self) -> None:
+        pcm = _sine_pcm(0.5, 24000)
+        self.assertEqual(audio.time_stretch_pcm(pcm, 24000, 1.0), pcm)
+
+    def test_stretcher_tiny_chunks(self) -> None:
+        pcm = _sine_pcm(1.0, 24000)
+        stretcher = audio.StreamingTimeStretcher(24000, 1.5)
+        out = b"".join(stretcher.feed(pcm[i: i + 200]) for i in range(0, len(pcm), 200)) + stretcher.flush()
+        self.assertAlmostEqual(len(out) / 2 / 24000, 1.0 / 1.5, delta=0.06)
+
+
+# --------------------------------------------------------------------------- settings
+class SettingsTests(unittest.TestCase):
+    def test_roundtrip_and_clamp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            settings = Settings(path)
+            settings.set("volume", 5.0)
+            settings.set("speed", 0.1)
+            settings.set("active_model", "m1")
+            settings.remember_selection("m1", "v1", "warm sprechen")
+            again = Settings(path)
+            self.assertEqual(again.get("volume"), 1.0)
+            self.assertEqual(again.get("speed"), 0.5)
+            self.assertEqual(again.get("active_model"), "m1")
+            self.assertEqual(again.get("voice_by_model"), {"m1": "v1"})
+            self.assertEqual(again.get("instruct_by_model"), {"m1": "warm sprechen"})
+            self.assertEqual(again.selected_voice("m1"), "v1")
+
+    def test_corrupt_file_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text("{ kaputt", encoding="utf-8")
+            settings = Settings(path)
+            self.assertEqual(settings.get("volume"), 0.8)
+
+
+# --------------------------------------------------------------------------- catalog
+class CatalogTests(unittest.TestCase):
+    def test_shipped_catalog_is_valid_and_pinned(self) -> None:
+        models = load_catalog(paths.CATALOG_FILE)
+        self.assertGreaterEqual(len(models), 15)
+        engines = {model["engine"] for model in models}
+        self.assertTrue({"piper", "qwen", "omnivoice"} <= engines)
+        by_id = {model["id"]: model for model in models}
+        # Version 1.1.0 catalogue: larger Qwen3 models incl. VoiceDesign and Voice Cloning.
+        for expected, mode in [
+            ("qwen3-tts-0.6b-customvoice-q8", "custom_voice"),
+            ("qwen3-tts-1.7b-customvoice-q4", "custom_voice"),
+            ("qwen3-tts-1.7b-customvoice-q8", "custom_voice"),
+            ("qwen3-tts-1.7b-voicedesign-q4", "voice_design"),
+            ("qwen3-tts-1.7b-base-q4", "base"),
+        ]:
+            self.assertIn(expected, by_id, expected)
+            self.assertEqual(by_id[expected]["qwen"]["mode"], mode)
+        self.assertTrue(by_id["qwen3-tts-1.7b-customvoice-q4"]["capabilities"]["instruction_control"])
+        self.assertFalse(by_id["qwen3-tts-0.6b-customvoice-q8"]["capabilities"]["instruction_control"])
+        self.assertTrue(by_id["qwen3-tts-1.7b-base-q4"]["capabilities"]["voice_cloning"])
+        self.assertTrue(by_id["qwen3-tts-1.7b-voicedesign-q4"]["capabilities"]["voice_design"])
+        piper_langs = {lang for m in models if m["engine"] == "piper" for lang in m["languages"]}
+        self.assertEqual(piper_langs, {"de", "en", "es", "fr"})
+        shared_tokenizers = 0
+        for model in models:
+            caps = model["capabilities"]
+            for key in ("streaming", "speed_control", "gpu", "voice_cloning"):
+                self.assertIn(key, caps, model["id"])
+            for entry in model["files"]:
+                self.assertIn("/resolve/", entry["url"])
+                self.assertIn(model["revision"], entry["url"])
+                self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
+                if entry["path"].endswith(".onnx"):
+                    json_rel = entry["path"] + ".json"
+                    self.assertIn(json_rel, [f["path"] for f in model["files"]])
+            if model["engine"] == "qwen":
+                self.assertIn("tokenizer", " ".join(f["path"] for f in model["files"]))
+                shared_tokenizers += sum(1 for f in model["files"] if "tokenizer" in f["path"])
+        self.assertGreaterEqual(shared_tokenizers, 4)  # Qwen models share the same tokenizer file
+
+    def test_rejects_http_and_parent_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "models.json"
+            base = {
+                "id": "x", "engine": "piper", "name": "x", "languages": ["de"],
+                "files": [{"path": "models/x.onnx", "url": "https://example.org/x", "size": 1, "sha256": "0" * 64}],
+            }
+            for mutate in (
+                lambda m: m["files"][0].__setitem__("url", "http://example.org/x"),
+                lambda m: m["files"][0].__setitem__("path", "../x.onnx"),
+                lambda m: m["files"][0].__setitem__("sha256", "abc"),
+            ):
+                data = {"models": [json.loads(json.dumps(base))]}
+                mutate(data["models"][0])
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_catalog(path)
+
+
+# --------------------------------------------------------------------------- downloads
+class _BlobHandler(http.server.BaseHTTPRequestHandler):
+    payload = b""
+    mode = "ok"  # ok | truncated-once | slow | notfound | wrong
+    seen_ranges: list[str] = []
+    state = {"requests": 0}
+    lock = threading.Lock()
+
+    def log_message(self, *args) -> None:  # silence
+        pass
+
+    def do_GET(self) -> None:  # noqa: N802
+        with self.lock:
+            type(self).state["requests"] += 1
+            request_no = type(self).state["requests"]
+        if self.mode == "notfound":
+            self.send_error(404, "Not Found")
+            return
+        payload = self.payload
+        if self.mode == "wrong":
+            payload = b"X" * len(payload)
+        range_header = self.headers.get("Range")
+        self.seen_ranges.append(range_header or "")
+        start = 0
+        if range_header and range_header.startswith("bytes="):
+            start = int(range_header[len("bytes="):].split("-")[0])
+        if start >= len(payload):
+            self.send_error(416, "Range Not Satisfiable")
+            return
+        body = payload[start:]
+        if start > 0:
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            if self.mode == "truncated-once" and request_no == 1:
+                self.wfile.write(body[: max(1, len(body) // 3)])
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            if self.mode == "slow":
+                for pos in range(0, len(body), 1024):
+                    self.wfile.write(body[pos: pos + 1024])
+                    self.wfile.flush()
+                    time.sleep(0.02)
+                return
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class _Server:
+    def __init__(self, payload: bytes, mode: str) -> None:
+        handler = type("Handler", (_BlobHandler,), {
+            "payload": payload, "mode": mode, "seen_ranges": [], "state": {"requests": 0},
+        })
+        self.handler = handler
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_Server":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}/blob.bin"
+
+
+class DownloadTests(unittest.TestCase):
+    REL = "models/_selftest/blob.bin"
+
+    def setUp(self) -> None:
+        self.dest = paths.resolve_relative(self.REL)
+        self.part = ModelManager.part_file(self.REL)
+        shutil.rmtree(self.dest.parent, ignore_errors=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.dest.parent, ignore_errors=True)
+
+    @staticmethod
+    def _manager(url: str, payload: bytes, sha: str | None = None, size: int | None = None) -> ModelManager:
+        model = {
+            "id": "selftest", "engine": "piper", "name": "Selftest", "languages": ["de"],
+            "files": [{
+                "path": DownloadTests.REL, "url": url,
+                "size": len(payload) if size is None else size,
+                "sha256": sha or hashlib.sha256(payload).hexdigest(),
+            }],
+        }
+        manager = ModelManager.__new__(ModelManager)
+        manager._models = [model]
+        manager._by_id = {"selftest": model}
+        return manager
+
+    def test_fresh_download_and_status(self) -> None:
+        payload = os.urandom(300_000)
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload)
+            progress: list[tuple[int, int]] = []
+            manager.download("selftest", progress=lambda done, total, label: progress.append((done, total)))
+            self.assertTrue(server.handler.seen_ranges == [""])
+        self.assertEqual(self.dest.read_bytes(), payload)
+        self.assertFalse(self.part.exists())
+        self.assertTrue(manager.status("selftest")["installed"])
+        self.assertEqual(progress[-1], (len(payload), len(payload)))
+        ok, messages = manager.verify("selftest")
+        self.assertTrue(ok, messages)
+
+    def test_resume_from_part_with_range(self) -> None:
+        payload = os.urandom(300_000)
+        self.dest.parent.mkdir(parents=True, exist_ok=True)
+        self.part.write_bytes(payload[:123_456])
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload)
+            manager.download("selftest")
+            self.assertEqual(server.handler.seen_ranges, ["bytes=123456-"])
+        self.assertEqual(self.dest.read_bytes(), payload)
+
+    def test_interrupted_download_resumes(self) -> None:
+        payload = os.urandom(300_000)
+        with _Server(payload, "truncated-once") as server:
+            manager = self._manager(server.url, payload)
+            manager.download("selftest")
+            self.assertGreaterEqual(len(server.handler.seen_ranges), 2)
+            self.assertTrue(server.handler.seen_ranges[1].startswith("bytes="))
+        self.assertEqual(self.dest.read_bytes(), payload)
+
+    def test_checksum_mismatch_is_rejected(self) -> None:
+        payload = os.urandom(300_000)
+        with _Server(payload, "wrong") as server:
+            manager = self._manager(server.url, payload)
+            with self.assertRaises(DownloadError) as ctx:
+                manager.download("selftest")
+        self.assertIn("SHA-256", str(ctx.exception))
+        self.assertFalse(self.dest.exists())
+        self.assertFalse(self.part.exists())
+
+    def test_cancel_keeps_partial_file(self) -> None:
+        payload = os.urandom(400_000)
+        with _Server(payload, "slow") as server:
+            manager = self._manager(server.url, payload)
+            cancel = threading.Event()
+
+            def progress(done, total, label):
+                if done >= 8000:
+                    cancel.set()
+
+            with self.assertRaises(DownloadCancelled):
+                manager.download("selftest", progress=progress, cancel=cancel)
+        self.assertFalse(self.dest.exists())
+        self.assertTrue(self.part.exists())
+        self.assertGreater(len(self.part.read_bytes()), 0)
+
+    def test_not_found_is_permanent_error(self) -> None:
+        payload = b"x" * 1000
+        with _Server(payload, "notfound") as server:
+            manager = self._manager(server.url, payload)
+            with self.assertRaises(DownloadError) as ctx:
+                manager.download("selftest")
+            self.assertIn("404", str(ctx.exception))
+            self.assertEqual(server.handler.state["requests"], 1)
+
+    def test_missing_disk_space_message(self) -> None:
+        payload = b"x" * 1000
+        manager = self._manager("http://127.0.0.1:9/blob.bin", payload)
+        fake = shutil.disk_usage(paths.ROOT)._replace(free=1024)
+        with mock.patch("model_manager.manager.shutil.disk_usage", return_value=fake):
+            with self.assertRaises(DownloadError) as ctx:
+                manager.download("selftest")
+        self.assertIn("Speicherplatz", str(ctx.exception))
+        self.assertFalse(self.dest.exists())
+
+    def test_corrupt_oversized_response(self) -> None:
+        payload = os.urandom(5000)
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload, sha=hashlib.sha256(payload).hexdigest(), size=4000)
+            with self.assertRaises(DownloadError) as ctx:
+                manager.download("selftest")
+        self.assertIn("größer", str(ctx.exception))
+        self.assertFalse(self.dest.exists())
+
+
+def _wav_bytes(seconds: float, rate: int = 24000, freq: float = 330.0) -> bytes:
+    frames = bytearray()
+    for i in range(int(seconds * rate)):
+        value = int(0.25 * math.sin(2 * math.pi * freq * i / rate) * 32767)
+        frames += struct.pack("<h", value)
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(bytes(frames))
+    return buffer.getvalue()
+
+
+class SharedFilesDeleteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = paths.resolve_relative("models/_selftest_shared")
+        shutil.rmtree(self.dir, ignore_errors=True)
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _manager(self) -> ModelManager:
+        shared = {"path": "models/_selftest_shared/tokenizer.bin", "url": "https://example.org/t", "size": 5, "sha256": "0" * 64}
+        models = [
+            {"id": "a", "engine": "qwen", "name": "A", "languages": ["de"],
+             "files": [{"path": "models/_selftest_shared/a.bin", "url": "https://example.org/a", "size": 3, "sha256": "0" * 64}, dict(shared)]},
+            {"id": "b", "engine": "qwen", "name": "B", "languages": ["de"],
+             "files": [{"path": "models/_selftest_shared/b.bin", "url": "https://example.org/b", "size": 3, "sha256": "0" * 64}, dict(shared)]},
+        ]
+        (self.dir / "tokenizer.bin").write_bytes(b"12345")
+        (self.dir / "a.bin").write_bytes(b"aaa")
+        (self.dir / "b.bin").write_bytes(b"bbb")
+        manager = ModelManager.__new__(ModelManager)
+        manager._models = models
+        manager._by_id = {m["id"]: m for m in models}
+        return manager
+
+    def test_delete_keeps_shared_files_of_installed_models(self) -> None:
+        manager = self._manager()
+        manager.delete("a")
+        self.assertFalse((self.dir / "a.bin").exists())
+        self.assertTrue((self.dir / "b.bin").exists())
+        self.assertTrue((self.dir / "tokenizer.bin").exists(), "gemeinsam genutzter Tokenizer muss erhalten bleiben")
+        self.assertTrue(manager.status("b")["installed"])
+        manager.delete("b")
+        self.assertFalse((self.dir / "b.bin").exists())
+        self.assertFalse((self.dir / "tokenizer.bin").exists())
+
+
+class CloneRegistryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.created: list[str] = []
+
+    def tearDown(self) -> None:
+        for clone_id in self.created:
+            try:
+                clones.delete_clone(clone_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def test_add_list_delete_and_adapter_voices(self) -> None:
+        from engines.qwen_adapter import QwenAdapter
+
+        entry = clones.add_clone("Teststimme", "Hallo, das ist ein Test.", "referenz.wav", _wav_bytes(1.2))
+        self.created.append(entry["id"])
+        self.assertTrue(Path(entry["abs_path"]).is_file())
+        self.assertAlmostEqual(entry["duration_s"], 1.2, delta=0.05)
+        listed = [c["id"] for c in clones.list_clones()]
+        self.assertIn(entry["id"], listed)
+        public = clones.public_clone(entry)
+        self.assertNotIn("abs_path", public)
+        self.assertEqual(public["name"], "Teststimme")
+        self.assertAlmostEqual(public["speed"], 1.0)
+        updated = clones.update_clone(entry["id"], speed=1.25, name="Teststimme Neu")
+        self.assertEqual(updated["name"], "Teststimme Neu")
+        self.assertAlmostEqual(clones.public_clone(updated)["speed"], 1.25)
+        exported = clones.export_clone(entry["id"])
+        self.assertEqual(exported["format"], "realtts-clone")
+        self.assertEqual(exported["name"], "Teststimme Neu")
+        self.assertAlmostEqual(exported["speed"], 1.25)
+        self.assertTrue(exported["audio_base64"])
+        imported = clones.import_clone(exported)
+        self.created.append(imported["id"])
+        self.assertNotEqual(imported["id"], entry["id"])
+        self.assertEqual(imported["name"], "Teststimme Neu")
+        self.assertEqual(imported["ref_text"], "Hallo, das ist ein Test.")
+        self.assertAlmostEqual(clones.public_clone(imported)["speed"], 1.25)
+        with self.assertRaises(CloneError) as ctx:
+            clones.import_clone({"format": "etwas-anderes"})
+        self.assertIn("realtts-clone", str(ctx.exception))
+        clones.delete_clone(imported["id"])
+        self.created.remove(imported["id"])
+
+        models = {m["id"]: m for m in load_catalog(paths.CATALOG_FILE)}
+        adapter = QwenAdapter(models["qwen3-tts-1.7b-base-q4"])
+        voices = [v for v in adapter.list_voices() if v.id == f"clone:{entry['id']}:de"]
+        self.assertEqual(len(voices), 1)
+        self.assertEqual(voices[0].ref_text, "Hallo, das ist ein Test.")
+        self.assertTrue(Path(voices[0].ref_audio).is_file())
+        self.assertEqual(voices[0].language, "de")
+        self.assertEqual(voices[0].language_name, "german")
+
+        clones.delete_clone(entry["id"])
+        self.created.remove(entry["id"])
+        self.assertFalse(Path(entry["abs_path"]).exists())
+        self.assertNotIn(entry["id"], [c["id"] for c in clones.list_clones()])
+
+    def test_validation_rules(self) -> None:
+        wav = _wav_bytes(1.0)
+        for name, transcript, filename, data, fragment in [
+            ("", "", "a.wav", wav, "Namen"),
+            ("X" * 41, "", "a.wav", wav, "40 Zeichen"),
+            ("Test", "", "a.mp3", wav, "WAV"),
+            ("Test", "", "a.wav", b"", "leer"),
+            ("Test", "", "a.wav", _wav_bytes(0.3), "zu kurz"),
+            ("Test", "", "a.wav", b"kein audio", "nicht gelesen"),
+            ("Test", "x" * 2001, "a.wav", wav, "Transkript"),
+        ]:
+            with self.subTest(filename=filename, fragment=fragment):
+                with self.assertRaises(CloneError) as ctx:
+                    clones.add_clone(name, transcript, filename, data)
+                self.assertIn(fragment, str(ctx.exception))
+        with self.assertRaises(CloneError):
+            clones.delete_clone("clone-gibtesnicht")
+
+
+class DesignRegistryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.created: list[str] = []
+        for existing in designs.list_designs():
+            if str(existing.get("name", "")).startswith("Teststimme "):
+                designs.delete_design(existing["id"])
+
+    def tearDown(self) -> None:
+        for design_id in self.created:
+            try:
+                designs.delete_design(design_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def test_add_list_delete_and_persistence(self) -> None:
+        instruction = "Eine warme, freundliche Erzählstimme mit ruhigem Tempo."
+        entry = designs.add_design("Teststimme Warm", instruction)
+        self.created.append(entry["id"])
+        self.assertEqual(entry["instruction"], instruction)
+        listed = designs.list_designs()
+        self.assertTrue(any(d["id"] == entry["id"] and d["name"] == "Teststimme Warm" for d in listed))
+        # stored as JSON inside the portable folder -> survives restarts
+        stored = json.loads(designs.DESIGNS_FILE.read_text(encoding="utf-8"))
+        self.assertTrue(any(d["id"] == entry["id"] for d in stored["designs"]))
+        public = designs.public_design(entry)
+        self.assertEqual(set(public), {"id", "name", "instruction", "speed", "engine", "created"})
+        self.assertAlmostEqual(public["speed"], 1.0)
+        self.assertEqual(public["engine"], "qwen")
+        updated = designs.update_design(entry["id"], speed=1.3)
+        self.assertAlmostEqual(updated["speed"], 1.3)
+        omni = designs.add_design("Teststimme Omni", "female, low pitch", speed=1.1, engine="omnivoice")
+        self.created.append(omni["id"])
+        self.assertEqual(designs.public_design(omni)["engine"], "omnivoice")
+        self.assertAlmostEqual(designs.public_design(omni)["speed"], 1.1)
+        with self.assertRaises(DesignError) as ctx:
+            designs.add_design("teststimme warm", "Andere Beschreibung.")
+        self.assertIn("existiert bereits", str(ctx.exception))
+        designs.delete_design(entry["id"])
+        self.created.remove(entry["id"])
+        self.assertFalse(any(d["id"] == entry["id"] for d in designs.list_designs()))
+        with self.assertRaises(DesignError):
+            designs.delete_design(entry["id"])
+
+    def test_validation_rules(self) -> None:
+        for name, instruction, fragment in [
+            ("", "Eine warme Stimme.", "Namen"),
+            ("Teststimme " + "X" * 40, "Eine warme Stimme.", "40 Zeichen"),
+            ("Teststimme Leer", "   ", "Stimmbeschreibung"),
+            ("Teststimme Lang", "x" * 601, "600 Zeichen"),
+        ]:
+            with self.subTest(fragment=fragment):
+                with self.assertRaises(DesignError) as ctx:
+                    designs.add_design(name, instruction)
+                self.assertIn(fragment, str(ctx.exception))
+
+
+class AdapterStubTests(unittest.TestCase):
+    def test_kokoro_placeholder_is_clearly_unavailable(self) -> None:
+        adapter = KokoroAdapter({"id": "k", "engine": "kokoro", "languages": []})
+        with self.assertRaises(EngineError) as ctx:
+            adapter.load(paths.ROOT)
+        self.assertIn("Kokoro", str(ctx.exception))
+
+
+# --------------------------------------------------------------------------- config
+class ConfigTests(unittest.TestCase):
+    @staticmethod
+    def _paths(tmp: str) -> tuple[Path, Path]:
+        return Path(tmp) / "config" / "config.yaml", Path(tmp) / "config" / "access_token.txt"
+
+    def test_missing_file_writes_defaults_and_token_persists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path, token_path = self._paths(tmp)
+            cfg = load_config(cfg_path, token_path)
+            self.assertTrue(cfg_path.is_file())
+            self.assertIn("server-mode: false", cfg_path.read_text(encoding="utf-8"))
+            self.assertFalse(cfg.server_mode)
+            self.assertEqual(cfg.bind, "0.0.0.0")
+            self.assertEqual(cfg.port, 8765)
+            self.assertTrue(cfg.open_browser)
+            self.assertEqual(cfg.path, cfg_path)
+            self.assertGreaterEqual(len(cfg.access_token), 12)
+            self.assertEqual(token_path.read_text(encoding="utf-8").strip(), cfg.access_token)
+            again = load_config(cfg_path, token_path)
+            self.assertEqual(again.access_token, cfg.access_token)
+            self.assertFalse(again.server_mode)
+            self.assertEqual(again.port, 8765)
+
+    def test_custom_values_and_token_from_yaml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path, token_path = self._paths(tmp)
+            cfg_path.parent.mkdir(parents=True)
+            cfg_path.write_text(
+                'server-mode: true\nbind: "127.0.0.1"\nport: 9001\n'
+                'access-token: "yaml-token-123456"\nopen-browser: false\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path, token_path)
+            self.assertTrue(cfg.server_mode)
+            self.assertEqual(cfg.bind, "127.0.0.1")
+            self.assertEqual(cfg.port, 9001)
+            self.assertEqual(cfg.access_token, "yaml-token-123456")
+            self.assertFalse(cfg.open_browser)
+            self.assertFalse(token_path.exists())
+
+    def test_string_booleans_and_invalid_port_fall_back(self) -> None:
+        for raw, expected in [
+            ("yes", True), ("nein", False), ("on", True), ("off", False),
+            ("1", True), ("0", False), ("ja", True), ("aus", False),
+        ]:
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp:
+                cfg_path, token_path = self._paths(tmp)
+                cfg_path.parent.mkdir(parents=True)
+                cfg_path.write_text(
+                    f'server-mode: "{raw}"\nopen-browser: "{raw}"\n', encoding="utf-8",
+                )
+                cfg = load_config(cfg_path, token_path)
+                self.assertIs(cfg.server_mode, expected)
+                self.assertIs(cfg.open_browser, expected)
+        for port_text in ("99999", "-1", "abc"):
+            with self.subTest(port=port_text), tempfile.TemporaryDirectory() as tmp:
+                cfg_path, token_path = self._paths(tmp)
+                cfg_path.parent.mkdir(parents=True)
+                cfg_path.write_text(f"port: {port_text}\n", encoding="utf-8")
+                cfg = load_config(cfg_path, token_path)
+                self.assertEqual(cfg.port, 8765)
+
+    def test_corrupt_yaml_falls_back_to_defaults(self) -> None:
+        for broken in ("server-mode: [kaputt\nport: {", "- nur\n- eine Liste\n", "access-token: [kaputt"):
+            with self.subTest(broken=broken), tempfile.TemporaryDirectory() as tmp:
+                cfg_path, token_path = self._paths(tmp)
+                cfg_path.parent.mkdir(parents=True)
+                cfg_path.write_text(broken, encoding="utf-8")
+                cfg = load_config(cfg_path, token_path)
+                self.assertFalse(cfg.server_mode)
+                self.assertEqual(cfg.bind, "0.0.0.0")
+                self.assertEqual(cfg.port, 8765)
+                self.assertTrue(cfg.open_browser)
+                self.assertGreaterEqual(len(cfg.access_token), 12)
+                self.assertEqual(cfg_path.read_text(encoding="utf-8"), broken)
+
+
+# --------------------------------------------------------------------------- chunk processor
+class ChunkProcessorTests(unittest.TestCase):
+    @staticmethod
+    def _run(pcm: bytes, rate: int, speed: float, step: int = 4096) -> bytes:
+        processor = audio.ChunkProcessor(speed)
+        pieces = [processor.process(pcm[pos:pos + step], rate) for pos in range(0, len(pcm), step)]
+        pieces.append(processor.flush())
+        return b"".join(pieces)
+
+    def test_24k_input_at_speed_1_is_unchanged(self) -> None:
+        pcm = _sine_pcm(0.5, 24000)
+        processor = audio.ChunkProcessor(1.0)
+        self.assertEqual(processor.process(pcm[:24000], 24000), pcm[:24000])
+        self.assertEqual(processor.process(pcm[24000:], 24000), pcm[24000:])
+        self.assertEqual(processor.flush(), b"")
+
+    def test_resamples_22050_to_24000(self) -> None:
+        import numpy as np
+
+        pcm = _sine_pcm(1.0, 22050, 440.0)
+        out = self._run(pcm, 22050, 1.0)
+        self.assertAlmostEqual(audio.pcm_duration(out, 24000), 1.0, delta=0.02)
+        samples = np.frombuffer(out, dtype="<i2").astype(np.float32)
+        crossings = np.sum((samples[:-1] <= 0) & (samples[1:] > 0))
+        hz = crossings / (len(samples) / 24000.0)
+        self.assertAlmostEqual(hz, 440.0, delta=12.0)
+
+    def test_speed_1_5_shortens_total_duration(self) -> None:
+        pcm = _sine_pcm(2.0, 24000, 330.0)
+        out = self._run(pcm, 24000, 1.5)
+        self.assertAlmostEqual(audio.pcm_duration(out, 24000), 2.0 / 1.5, delta=0.08)
+
+    def test_speed_1_25_and_0_75(self) -> None:
+        pcm = _sine_pcm(2.0, 24000, 330.0)
+        for speed in (1.25, 0.75):
+            with self.subTest(speed=speed):
+                out = self._run(pcm, 24000, speed)
+                actual = audio.pcm_duration(out, 24000)
+                self.assertAlmostEqual(actual, 2.0 / speed, delta=0.08, msg=f"speed {speed}: {actual}")
+
+    def test_flush_returns_tail_once(self) -> None:
+        pcm = _sine_pcm(1.0, 24000, 330.0)
+        processor = audio.ChunkProcessor(1.5)
+        first = processor.process(pcm, 24000)
+        tail = processor.flush()
+        self.assertTrue(first)
+        self.assertTrue(tail)
+        self.assertEqual(processor.flush(), b"")
+        self.assertAlmostEqual(audio.pcm_duration(first + tail, 24000), 1.0 / 1.5, delta=0.08)
+
+    def test_live_speed_change_and_clamp(self) -> None:
+        pcm = _sine_pcm(1.0, 24000, 330.0)
+        processor = audio.ChunkProcessor(1.0)
+        self.assertEqual(processor.speed, 1.0)
+        first = processor.process(pcm[:24000], 24000)
+        processor.set_speed(1.5)
+        self.assertEqual(processor.speed, 1.5)
+        second = processor.process(pcm[24000:], 24000)
+        tail = processor.flush()
+        self.assertTrue(first)
+        self.assertAlmostEqual(audio.pcm_duration(second + tail, 24000), 0.5 / 1.5, delta=0.06)
+        processor.set_speed(99.0)
+        self.assertEqual(processor.speed, 2.0)
+        processor.set_speed(0.01)
+        self.assertEqual(processor.speed, 0.5)
+
+
+# --------------------------------------------------------------------------- audio feed
+class AudioFeedTests(unittest.TestCase):
+    @staticmethod
+    def _pcm(seconds: float = 0.05, rate: int = 24000, value: int = 1000) -> bytes:
+        return struct.pack("<h", value) * int(round(seconds * rate))
+
+    def test_order_seq_and_after_seq(self) -> None:
+        feed = AudioFeed("u1")
+        self.assertIsNone(feed.first_fetch_time)
+        a, b, c = struct.pack("<h", 1), struct.pack("<h", 2), struct.pack("<h", 3)
+        for chunk in (a, b, c):
+            self.assertTrue(feed.push(chunk, 24000))
+        self.assertIsNone(feed.first_fetch_time)
+        r1 = feed.next_chunk(0, 0.1)
+        self.assertEqual(
+            (r1["seq"], r1["pcm"], r1["sample_rate"], r1["done"], r1["pending"], r1["stale"]),
+            (1, a, 24000, False, False, False),
+        )
+        self.assertIsNotNone(feed.first_fetch_time)
+        r2 = feed.next_chunk(1, 0.1)
+        self.assertEqual((r2["seq"], r2["pcm"]), (2, b))
+        r3 = feed.next_chunk(2, 0.1)
+        self.assertEqual((r3["seq"], r3["pcm"]), (3, c))
+        r4 = feed.next_chunk(3, 0.05)
+        self.assertTrue(r4["pending"])
+        self.assertFalse(r4["done"])
+        self.assertFalse(r4["stale"])
+
+    def test_after_seq_skips_older_chunks(self) -> None:
+        feed = AudioFeed("u2")
+        for value in range(4):
+            feed.push(struct.pack("<h", value), 24000)
+        result = feed.next_chunk(2, 0.1)
+        self.assertEqual(result["seq"], 3)
+        self.assertEqual(result["pcm"], struct.pack("<h", 2))
+        self.assertAlmostEqual(feed.buffered_seconds(), 1 / 24000.0, delta=1e-6)
+
+    def test_pending_timeout_does_not_set_first_fetch(self) -> None:
+        feed = AudioFeed("u3")
+        result = feed.next_chunk(0, 0.05)
+        self.assertTrue(result["pending"])
+        self.assertFalse(result["done"])
+        self.assertFalse(result["stale"])
+        self.assertIsNone(feed.first_fetch_time)
+
+    def test_close_returns_done_after_queued_chunks(self) -> None:
+        feed = AudioFeed("u4")
+        chunk = self._pcm(0.01)
+        feed.push(chunk, 24000)
+        feed.close()
+        first = feed.next_chunk(0, 0.1)
+        self.assertEqual((first["seq"], first["pcm"]), (1, chunk))
+        done = feed.next_chunk(1, 0.1)
+        self.assertTrue(done["done"])
+        self.assertFalse(done["pending"])
+        self.assertFalse(done["cancelled"])
+        self.assertEqual(done["error"], "")
+        self.assertFalse(feed.push(chunk, 24000))
+
+    def test_cancel_clears_queue_and_reports_cancelled(self) -> None:
+        feed = AudioFeed("u5")
+        feed.push(self._pcm(0.01), 24000)
+        feed.push(self._pcm(0.01), 24000)
+        feed.cancel()
+        self.assertEqual(feed.buffered_seconds(), 0.0)
+        result = feed.next_chunk(0, 0.1)
+        self.assertTrue(result["done"])
+        self.assertTrue(result["cancelled"])
+        self.assertFalse(result["pending"])
+        self.assertIsNone(feed.first_fetch_time)
+        self.assertFalse(feed.push(self._pcm(0.01), 24000))
+
+    def test_error_is_passed_through_and_clears_queue(self) -> None:
+        feed = AudioFeed("u6")
+        feed.push(self._pcm(0.01), 24000)
+        feed.close(error="Synthese kaputt")
+        result = feed.next_chunk(0, 0.1)
+        self.assertTrue(result["done"])
+        self.assertEqual(result["error"], "Synthese kaputt")
+        self.assertFalse(result["cancelled"])
+        feed2 = AudioFeed("u7")
+        feed2.push(self._pcm(0.01), 24000)
+        feed2.close(cancelled=True, error="abgebrochen")
+        result2 = feed2.next_chunk(0, 0.1)
+        self.assertTrue(result2["done"])
+        self.assertTrue(result2["cancelled"])
+        self.assertEqual(result2["error"], "abgebrochen")
+
+    def test_backpressure_blocks_producer_until_consumed(self) -> None:
+        feed = AudioFeed("u8", max_buffer_seconds=0.1)
+        chunk = self._pcm(0.05)
+        # A chunk larger than the buffer is still accepted while the queue is empty.
+        self.assertTrue(AudioFeed("u8b", max_buffer_seconds=0.01).push(self._pcm(0.1), 24000))
+        self.assertTrue(feed.push(chunk, 24000))
+        self.assertTrue(feed.push(chunk, 24000))
+        self.assertGreaterEqual(feed.buffered_seconds(), 0.1 - 1e-9)
+        outcome: dict = {}
+
+        def producer() -> None:
+            started = time.monotonic()
+            outcome["ok"] = feed.push(chunk, 24000)
+            outcome["waited"] = time.monotonic() - started
+
+        thread = threading.Thread(target=producer, daemon=True)
+        thread.start()
+        time.sleep(0.25)
+        self.assertTrue(thread.is_alive(), "push muss bei vollem Puffer blockieren")
+        first = feed.next_chunk(0, 0.5)
+        self.assertEqual(first["seq"], 1)
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(outcome["ok"])
+        self.assertGreaterEqual(outcome["waited"], 0.2)
+        second = feed.next_chunk(1, 0.5)
+        third = feed.next_chunk(2, 0.5)
+        self.assertEqual((second["seq"], third["seq"]), (2, 3))
+
+    def test_blocked_push_unblocks_on_cancel(self) -> None:
+        feed = AudioFeed("u9", max_buffer_seconds=0.1)
+        chunk = self._pcm(0.05)
+        feed.push(chunk, 24000)
+        feed.push(chunk, 24000)
+        outcome: dict = {}
+
+        def producer() -> None:
+            outcome["ok"] = feed.push(chunk, 24000)
+
+        thread = threading.Thread(target=producer, daemon=True)
+        thread.start()
+        time.sleep(0.15)
+        self.assertTrue(thread.is_alive())
+        feed.cancel()
+        thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertIs(outcome.get("ok"), False)
+        result = feed.next_chunk(0, 0.1)
+        self.assertTrue(result["done"])
+        self.assertTrue(result["cancelled"])
+
+    def test_encode_chunk_response(self) -> None:
+        import base64
+
+        feed = AudioFeed("u10")
+        pcm = struct.pack("<4h", 123, -456, 789, -321)
+        feed.push(pcm, 24000)
+        encoded = encode_chunk_response(feed.next_chunk(0, 0.1))
+        self.assertEqual(encoded["ok"], True)
+        self.assertFalse(encoded["done"])
+        self.assertFalse(encoded["pending"])
+        self.assertFalse(encoded["stale"])
+        self.assertEqual(encoded["seq"], 1)
+        self.assertEqual(encoded["sample_rate"], 24000)
+        self.assertEqual(base64.b64decode(encoded["pcm"]), pcm)
+        pending = encode_chunk_response(feed.next_chunk(1, 0.01))
+        self.assertEqual((pending["ok"], pending["pending"], pending["done"], pending["stale"]), (True, True, False, False))
+        stale = encode_chunk_response({"stale": True, "done": True, "pending": False})
+        self.assertEqual((stale["ok"], stale["stale"], stale["done"], stale["pending"]), (True, True, True, False))
+        done = encode_chunk_response({"done": True, "pending": False, "stale": False, "cancelled": True, "error": "kaputt"})
+        self.assertEqual(
+            (done["ok"], done["done"], done["pending"], done["stale"], done["cancelled"], done["error"]),
+            (True, True, False, False, True, "kaputt"),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

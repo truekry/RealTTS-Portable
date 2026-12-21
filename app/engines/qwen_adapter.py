@@ -1,0 +1,330 @@
+"""Qwen3-TTS adapter built on RealtimeTTS's verified QwenEngine (qwentts.cpp native backend).
+
+Supports three checkpoint families from the pinned Qwen3-TTS GGUF repository:
+  * custom_voice  (0.6B / 1.7B): named built-in speakers, 1.7B also accepts style instructions
+  * voice_design  (1.7B): voice described by a text instruction
+  * base          (1.7B): voice cloning from a reference audio file (x-vector or ICL with transcript)
+Models are local GGUF files downloaded through the model manager. Output: 24 kHz mono s16le.
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+from pathlib import Path
+from typing import Iterator
+
+from core import clones
+from .base import AudioChunk, EngineError, TTSEngine, Voice
+
+_DONE = object()
+_QUEUE_INTERVAL = 0.05
+_MAX_INSTRUCT_CHARS = 600
+
+
+class QwenAdapter(TTSEngine):
+    engine_id = "qwen"
+
+    def __init__(self, model: dict) -> None:
+        super().__init__(model)
+        self._qwen = model.get("qwen", {})
+        self._mode = str(self._qwen.get("mode", "custom_voice"))
+        self._languages = list(self._qwen.get("languages", []))
+        self._lang_names = {str(l["code"]): str(l["name"]) for l in self._languages}
+        self._engine = None
+        self._speaker_map: dict[str, str] = {}
+        self._active_voice_key: tuple | None = None
+
+    # -- voices ----------------------------------------------------------------
+    def list_voices(self) -> list[Voice]:
+        if self._mode == "custom_voice":
+            voices: list[Voice] = []
+            for speaker in self._qwen.get("speakers", []):
+                for language in self._languages:
+                    voices.append(Voice(
+                        id=f"{speaker['id']}:{language['code']}",
+                        label=str(speaker.get("label", speaker["id"])),
+                        language=str(language["code"]),
+                        language_name=str(language["name"]),
+                        speaker=str(speaker["id"]),
+                    ))
+            return voices
+        if self._mode == "voice_design":
+            return [
+                Voice(
+                    id=f"design:{language['code']}",
+                    label="Stimmdesign",
+                    language=str(language["code"]),
+                    language_name=str(language["name"]),
+                )
+                for language in self._languages
+            ]
+        if self._mode == "base":
+            voices = []
+            for clone in clones.list_clones():
+                for language in self._languages:
+                    voices.append(Voice(
+                        id=f"clone:{clone['id']}:{language['code']}",
+                        label=str(clone.get("name", clone["id"])),
+                        language=str(language["code"]),
+                        language_name=str(language["name"]),
+                        ref_audio=str(clone.get("abs_path", "")),
+                        ref_text=str(clone.get("ref_text", "")),
+                        speed=float(clone.get("speed", 1.0)),
+                    ))
+            return voices
+        raise EngineError(f"Unbekannter Qwen-Modelltyp: {self._mode!r}")
+
+    # -- loading -----------------------------------------------------------------
+    def load(self, root: Path) -> None:
+        if self._engine is not None:
+            return
+        from core.hardware import detect_gpu
+
+        gpu = detect_gpu()
+        if not gpu.available:
+            raise EngineError("Qwen3-TTS kann nicht geladen werden: " + gpu.error)
+
+        files = {f.get("role"): f for f in self.model.get("files", [])}
+        talker = files.get("talker")
+        codec = files.get("codec")
+        if not talker or not codec:
+            raise EngineError("Modellkatalog enthält keine Qwen-Modelldateien (Talker/Codec).")
+        talker_path = root / talker["path"]
+        codec_path = root / codec["path"]
+        if not talker_path.is_file() or not codec_path.is_file():
+            raise EngineError("Qwen-Modelldateien fehlen. Bitte das Modell im Modellmanager herunterladen.")
+
+        try:
+            from RealtimeTTS import QwenEngine, QwenVoice
+        except Exception as exc:
+            raise EngineError(f"RealtimeTTS QwenEngine konnte nicht importiert werden: {exc}") from exc
+
+        initial_voice = None
+        if self._mode == "custom_voice":
+            speakers = [s["id"] for s in self._qwen.get("speakers", [])]
+            default_speaker = "vivian" if "vivian" in speakers else (speakers[0] if speakers else "")
+            if default_speaker:
+                initial_voice = QwenVoice(name=default_speaker, speaker=default_speaker, language="english")
+        elif self._mode == "voice_design":
+            initial_voice = QwenVoice(name="design", language="english",
+                                      instruct="A clear, natural voice at a moderate pace.")
+
+        started = time.perf_counter()
+        try:
+            engine = QwenEngine(
+                model_id=str(self._qwen.get("model_id", "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice")),
+                quant=str(self._qwen.get("quant", "Q8_0")),
+                talker_path=str(talker_path),
+                codec_path=str(codec_path),
+                voice=initial_voice,
+                model_cache_dir=str(root / "cache" / "qwen"),
+                voice_cache_dir=str(root / "voices" / "qwen"),
+                local_files_only=True,
+                warmup=True,
+            )
+        except Exception as exc:
+            raise EngineError(self._translate_error(exc, gpu, phase="Laden")) from exc
+
+        speaker_map = {name.lower(): name for name in (engine.speaker_names or [])}
+        if self._mode == "custom_voice":
+            catalog_speakers = [s["id"].lower() for s in self._qwen.get("speakers", [])]
+            missing = [s for s in catalog_speakers if s not in speaker_map]
+            if missing:
+                engine.shutdown()
+                raise EngineError("Das geladene Qwen-Modell kennt die Katalog-Stimmen nicht: " + ", ".join(missing))
+            self._speaker_map = speaker_map
+            self._active_voice_key = ("cv", "vivian" if "vivian" in speaker_map else next(iter(speaker_map), ""), "english", "")
+        elif self._mode == "voice_design":
+            self._active_voice_key = ("vd", "english", "A clear, natural voice at a moderate pace.")
+        else:
+            self._active_voice_key = None
+        self._engine = engine
+        logging.info(
+            "Qwen geladen in %.2f s (%s, Modus %s, Typ %s, Steuerung: %s)",
+            time.perf_counter() - started, engine.native_version, self._mode,
+            engine.model_type, getattr(engine, "instruction_control", False),
+        )
+
+    # -- voice selection -----------------------------------------------------------
+    def _select_voice(self, voice: Voice, instruct: str) -> None:
+        engine = self._engine
+        if engine is None:
+            raise EngineError("Qwen-Modell ist nicht geladen.")
+        instruction = (instruct or "").strip()
+        if len(instruction) > _MAX_INSTRUCT_CHARS:
+            raise EngineError(f"Die Stimm-Anweisung ist zu lang (höchstens {_MAX_INSTRUCT_CHARS} Zeichen).")
+        language_name = voice.language_name or self._lang_names.get(voice.language, "")
+        if not language_name:
+            raise EngineError(f"Keine Qwen-Sprache für Stimme {voice.id!r} hinterlegt.")
+        from RealtimeTTS import QwenVoice
+
+        try:
+            if self._mode == "custom_voice":
+                speaker = self._speaker_map.get(voice.speaker.lower())
+                if speaker is None:
+                    raise EngineError(f"Unbekannte Qwen-Stimme: {voice.speaker!r}")
+                if instruction and not getattr(engine, "instruction_control", False):
+                    raise EngineError(
+                        "Stimmstil-Anweisungen unterstützt nur Qwen3-TTS 1.7B CustomVoice. "
+                        "Für das 0.6B-Modell das Feld leer lassen."
+                    )
+                qwen_voice = QwenVoice(name=speaker, speaker=speaker, language=language_name,
+                                       instruct=instruction or None)
+                key = ("cv", speaker, language_name, instruction)
+            elif self._mode == "voice_design":
+                if not instruction:
+                    raise EngineError(
+                        "Bitte eine Stimmbeschreibung eingeben, z. B. „Eine warme, freundliche "
+                        "weibliche Stimme, ruhig und klar.“"
+                    )
+                qwen_voice = QwenVoice(name="design", language=language_name, instruct=instruction)
+                key = ("vd", language_name, instruction)
+            elif self._mode == "base":
+                ref_audio = voice.ref_audio
+                if not ref_audio or not Path(ref_audio).is_file():
+                    raise EngineError(
+                        "Keine Referenzstimme verfügbar. Bitte im Bereich Stimmklonung eine "
+                        "Referenzdatei (WAV, FLAC oder OGG) hochladen."
+                    )
+                ref_text = voice.ref_text.strip() or None
+                qwen_voice = QwenVoice(name=voice.id, ref_audio=ref_audio, ref_text=ref_text,
+                                       language=language_name)
+                try:
+                    stat = Path(ref_audio).stat()
+                    stamp = (stat.st_size, stat.st_mtime_ns)
+                except OSError:
+                    stamp = (0, 0)
+                key = ("base", voice.id, language_name, stamp, ref_text or "")
+            else:
+                raise EngineError(f"Unbekannter Qwen-Modelltyp: {self._mode!r}")
+        except ValueError as exc:
+            raise EngineError(f"Stimme konnte nicht vorbereitet werden: {exc}") from exc
+
+        if key == self._active_voice_key:
+            return
+        started = time.perf_counter()
+        try:
+            engine.set_voice(qwen_voice)
+        except ValueError as exc:
+            raise EngineError(f"Stimmwechsel fehlgeschlagen: {exc}") from exc
+        except Exception as exc:
+            raise EngineError(self._translate_error(exc, None, phase="Stimmwechsel")) from exc
+        self._active_voice_key = key
+        logging.info(
+            "Qwen-Stimme gewechselt auf %s (%.2f s)",
+            "/".join(str(part) for part in key if isinstance(part, str) and part) or voice.id,
+            time.perf_counter() - started,
+        )
+
+    # -- synthesis ------------------------------------------------------------------
+    def synthesize_stream(
+        self, text: str, voice: Voice, cancel: threading.Event, instruct: str = ""
+    ) -> Iterator[AudioChunk]:
+        engine = self._engine
+        if engine is None:
+            raise EngineError("Qwen-Modell ist nicht geladen.")
+        self._select_voice(voice, instruct)
+
+        # Remove stale chunks from a previously cancelled utterance.
+        while True:
+            try:
+                engine.queue.get_nowait()
+            except queue.Empty:
+                break
+
+        errors: list[BaseException] = []
+
+        def produce() -> None:
+            try:
+                ok = engine.synthesize(text)
+                if not ok:
+                    errors.append(engine.last_error or EngineError("Qwen-Synthese wurde vom Backend abgelehnt."))
+            except BaseException as exc:  # noqa: BLE001 - forwarded to the caller below
+                errors.append(exc)
+            finally:
+                engine.queue.put(_DONE)
+
+        producer = threading.Thread(target=produce, name="qwen-synthesis", daemon=True)
+        producer.start()
+        try:
+            while True:
+                if cancel.is_set():
+                    engine.stop()
+                    break
+                try:
+                    item = engine.queue.get(timeout=_QUEUE_INTERVAL)
+                except queue.Empty:
+                    continue
+                if item is _DONE or item is None:
+                    break
+                if isinstance(item, (bytes, bytearray)) and item:
+                    yield AudioChunk(pcm=bytes(item), sample_rate=24000)
+            if errors and not cancel.is_set():
+                raise EngineError(self._translate_error(errors[0], None, phase="Synthese"))
+        finally:
+            if cancel.is_set() or producer.is_alive():
+                engine.stop()
+            producer.join(timeout=5.0)
+            if producer.is_alive():
+                logging.warning("Qwen-Synthesethread hat nach Stop nicht innerhalb von 5 s geendet.")
+
+    def pause(self) -> None:
+        if self._engine is not None:
+            try:
+                self._engine.pause(timeout=0.05)
+            except Exception:
+                logging.debug("QwenEngine.pause fehlgeschlagen", exc_info=True)
+
+    def resume(self) -> None:
+        if self._engine is not None:
+            try:
+                self._engine.resume()
+            except Exception:
+                logging.debug("QwenEngine.resume fehlgeschlagen", exc_info=True)
+
+    def stop(self) -> None:
+        if self._engine is None:
+            return
+        # QwenEngine.stop() does not clear a pending pause request, so clear it first.
+        try:
+            self._engine.resume()
+        except Exception:
+            pass
+        try:
+            self._engine.stop()
+        except Exception:
+            logging.exception("QwenEngine.stop fehlgeschlagen")
+
+    def unload(self) -> None:
+        engine, self._engine = self._engine, None
+        self._active_voice_key = None
+        if engine is not None:
+            try:
+                engine.shutdown()
+            except Exception:
+                logging.exception("QwenEngine.shutdown fehlgeschlagen")
+
+    @staticmethod
+    def _translate_error(exc: BaseException, gpu, phase: str) -> str:
+        if isinstance(exc, EngineError):
+            return str(exc)
+        text = str(exc).strip() or exc.__class__.__name__
+        lowered = text.lower()
+        if "out of memory" in lowered or "vram" in lowered or ("alloc" in lowered and "cuda" in lowered):
+            return (
+                "Nicht genügend GPU-Speicher (VRAM) für dieses Qwen3-TTS-Modell. Bitte andere "
+                "GPU-Anwendungen schließen, die Q4_K_M-Variante bzw. das 0.6B-Modell wählen oder "
+                f"Piper (CPU) verwenden. Details: {text}"
+            )
+        gpu_hints = ("cuda", "driver", "nvml", "cublas", "cudart", "no kernel image", "compute capability")
+        if any(hint in lowered for hint in gpu_hints):
+            gpu_text = gpu.summary() if gpu is not None else "siehe Details"
+            return (
+                f"Qwen3-TTS konnte nicht auf der NVIDIA-GPU gestartet werden ({phase}; GPU: {gpu_text}). "
+                "Möglicherweise ist der NVIDIA-Treiber zu alt oder nicht CUDA-12-kompatibel. Bitte den "
+                f"NVIDIA-Treiber aktualisieren oder Piper (CPU) verwenden. Details: {text}"
+            )
+        return f"Qwen3-TTS ({phase}) fehlgeschlagen: {text}"

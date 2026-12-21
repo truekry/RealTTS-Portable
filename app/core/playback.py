@@ -1,0 +1,523 @@
+"""Synthesis worker for browser playback (no host audio output).
+
+The worker synthesizes PCM chunks on the server and exposes them through an AudioFeed that
+the browser pulls via /api/audio/next (long-poll). Audio is played on the client PC in the
+browser (Web Audio API); the worker waits for the client's /api/audio/finished before
+reporting completion, so pause/volume/tempo/stop stay in sync with what the user hears.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import queue
+import threading
+import time
+from collections import deque
+
+from engines.registry import create_engine
+from .audio import OUTPUT_RATE, ChunkProcessor
+from .paths import LOGS_DIR, METRICS_FILE, ROOT
+from .segmentation import split_text
+from .util import format_seconds
+
+
+def _friendly(exc: BaseException) -> str:
+    if isinstance(exc, RuntimeError):
+        return str(exc).strip() or exc.__class__.__name__
+    return f"Unerwarteter Fehler: {exc}"
+
+
+class PlaybackCallbacks:
+    """Observer hooks; all are called from the playback worker thread."""
+
+    def __init__(self, *, on_state=None, on_status=None, on_error=None, on_model_loaded=None,
+                 on_model_load_failed=None, on_model_unloaded=None, on_metrics=None,
+                 on_utterance_finished=None) -> None:
+        self.on_state = on_state or (lambda state: None)
+        self.on_status = on_status or (lambda message: None)
+        self.on_error = on_error or (lambda message: None)
+        self.on_model_loaded = on_model_loaded or (lambda model_id, seconds: None)
+        self.on_model_load_failed = on_model_load_failed or (lambda model_id, message: None)
+        self.on_model_unloaded = on_model_unloaded or (lambda model_id: None)
+        self.on_metrics = on_metrics or (lambda metrics: None)
+        self.on_utterance_finished = on_utterance_finished or (lambda cancelled: None)
+
+
+class AudioFeed:
+    """Bounded queue of 24 kHz PCM chunks for one utterance, consumed by the browser."""
+
+    def __init__(self, utterance_id: str, max_buffer_seconds: float = 2.5) -> None:
+        self.utterance_id = utterance_id
+        self.max_buffer_seconds = float(max_buffer_seconds)
+        self._cond = threading.Condition()
+        self._chunks: deque[tuple[int, bytes, int]] = deque()
+        self._next_seq = 1
+        self._buffered_seconds = 0.0
+        self._closed = False
+        self._cancelled = False
+        self._error = ""
+        self._first_fetch_time: float | None = None
+        self.finished_event = threading.Event()
+        self.created = time.perf_counter()
+
+    @property
+    def first_fetch_time(self) -> float | None:
+        with self._cond:
+            return self._first_fetch_time
+
+    def buffered_seconds(self) -> float:
+        with self._cond:
+            return self._buffered_seconds
+
+    def push(self, pcm: bytes, sample_rate: int = OUTPUT_RATE) -> bool:
+        """Queue a chunk; blocks while the client is behind (backpressure). False = cancelled."""
+        if not pcm or sample_rate <= 0:
+            return True
+        duration = len(pcm) / 2.0 / float(sample_rate)
+        with self._cond:
+            while (not self._closed and not self._cancelled
+                   and self._chunks and self._buffered_seconds >= self.max_buffer_seconds):
+                self._cond.wait(0.25)
+            if self._closed or self._cancelled:
+                return False
+            seq = self._next_seq
+            self._next_seq += 1
+            self._chunks.append((seq, bytes(pcm), int(sample_rate)))
+            self._buffered_seconds += duration
+            self._cond.notify_all()
+            return True
+
+    def close(self, cancelled: bool = False, error: str = "") -> None:
+        with self._cond:
+            if cancelled:
+                self._cancelled = True
+            if error and not self._error:
+                self._error = str(error)
+            self._closed = True
+            if self._cancelled or error:
+                # Never deliver stale audio after stop or a synthesis error.
+                self._chunks.clear()
+                self._buffered_seconds = 0.0
+            self._cond.notify_all()
+
+    def cancel(self) -> None:
+        with self._cond:
+            self._cancelled = True
+            self._closed = True
+            self._chunks.clear()
+            self._buffered_seconds = 0.0
+            self._cond.notify_all()
+
+    def next_chunk(self, after_seq: int, timeout: float) -> dict:
+        """Long-poll for the next chunk with seq > after_seq (or pending/done/stale)."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._cond:
+            while True:
+                while self._chunks and self._chunks[0][0] <= after_seq:
+                    _, pcm, sr = self._chunks.popleft()
+                    self._buffered_seconds = max(0.0, self._buffered_seconds - len(pcm) / 2.0 / float(sr))
+                    self._cond.notify_all()
+                if self._chunks:
+                    seq, pcm, sr = self._chunks.popleft()
+                    self._buffered_seconds = max(0.0, self._buffered_seconds - len(pcm) / 2.0 / float(sr))
+                    if self._first_fetch_time is None:
+                        self._first_fetch_time = time.perf_counter()
+                    self._cond.notify_all()
+                    return {"done": False, "pending": False, "stale": False, "seq": seq,
+                            "pcm": pcm, "sample_rate": sr}
+                if self._closed:
+                    return {"done": True, "pending": False, "stale": False,
+                            "cancelled": self._cancelled, "error": self._error}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {"done": False, "pending": True, "stale": False}
+                self._cond.wait(min(remaining, 0.5))
+
+
+class PlaybackController:
+    MAX_BUFFER_SECONDS = 2.5
+    # Extra time (beyond the audio duration) the worker waits for the client's "finished"
+    # message before assuming the browser tab is gone and ending the utterance.
+    CLIENT_FINISH_GRACE_SECONDS = 45.0
+
+    def __init__(self, models: list[dict], callbacks: PlaybackCallbacks | None = None) -> None:
+        self._models = {model["id"]: model for model in models}
+        self.callbacks = callbacks or PlaybackCallbacks()
+        self._commands: queue.Queue = queue.Queue()
+        self._cond = threading.Condition()
+        self._cancel = threading.Event()
+        self._pause_flag = False
+        self._speed = 1.0
+        self._speed_lock = threading.Lock()
+        self._feed_lock = threading.Lock()
+        self._feed: AudioFeed | None = None
+        self._pending_utterance: str | None = None
+        self._adapter = None
+        self._loaded_model_id: str | None = None
+        self._state_lock = threading.Lock()
+        self._state = "idle"
+        self._thread = threading.Thread(target=self._run, name="tts-worker", daemon=True)
+        self._thread.start()
+
+    # -- public, non-blocking API -------------------------------------------------
+    def speak(self, model_id: str, text: str, voice_id: str, speed: float, instruct: str = "",
+              utterance_id: str | None = None) -> str:
+        utterance_id = str(utterance_id or f"u{int(time.time() * 1000)}")
+        with self._feed_lock:
+            self._pending_utterance = utterance_id
+        self._commands.put(("speak", {
+            "model_id": model_id, "text": text, "voice_id": voice_id,
+            "speed": float(speed), "instruct": str(instruct or ""), "utterance_id": utterance_id,
+        }))
+        return utterance_id
+
+    def preload(self, model_id: str) -> None:
+        self._commands.put(("preload", model_id))
+
+    def unload(self) -> None:
+        self._commands.put(("unload",))
+
+    def pause(self) -> None:
+        with self._cond:
+            self._pause_flag = True
+            self._cond.notify_all()
+
+    def resume(self) -> None:
+        with self._cond:
+            self._pause_flag = False
+            self._cond.notify_all()
+
+    def stop(self) -> None:
+        self._cancel.set()
+        with self._cond:
+            self._pause_flag = False
+            self._cond.notify_all()
+        with self._feed_lock:
+            feed = self._feed
+        if feed is not None:
+            feed.cancel()
+
+    def set_speed(self, speed: float) -> None:
+        with self._speed_lock:
+            self._speed = max(0.5, min(2.0, float(speed)))
+
+    def current_speed(self) -> float:
+        with self._speed_lock:
+            return self._speed
+
+    def audio_next(self, utterance_id: str, after_seq: int, timeout: float = 20.0) -> dict:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            with self._feed_lock:
+                feed = self._feed
+                pending = self._pending_utterance
+            if feed is not None and feed.utterance_id == utterance_id:
+                remaining = max(0.0, deadline - time.monotonic())
+                return feed.next_chunk(after_seq, remaining)
+            if pending != utterance_id:
+                return {"stale": True, "done": True, "pending": False}
+            # The speak command is queued (e.g. waiting behind model loading); keep waiting.
+            if time.monotonic() >= deadline:
+                return {"done": False, "pending": True, "stale": False}
+            time.sleep(0.03)
+
+    def audio_finished(self, utterance_id: str) -> bool:
+        with self._feed_lock:
+            feed = self._feed
+        if feed is not None and feed.utterance_id == utterance_id:
+            feed.finished_event.set()
+            return True
+        return False
+
+    def loaded_model_id(self) -> str | None:
+        return self._loaded_model_id
+
+    def state(self) -> str:
+        with self._state_lock:
+            return self._state
+
+    def shutdown(self) -> None:
+        self._cancel.set()
+        with self._cond:
+            self._pause_flag = False
+            self._cond.notify_all()
+        with self._feed_lock:
+            feed = self._feed
+        if feed is not None:
+            feed.cancel()
+        self._commands.put(("shutdown",))
+        self._thread.join(timeout=6.0)
+
+    # -- worker thread --------------------------------------------------------------
+    def _emit_state(self, state: str) -> None:
+        with self._state_lock:
+            self._state = state
+        self.callbacks.on_state(state)
+
+    def _set_feed(self, feed: AudioFeed | None) -> None:
+        with self._feed_lock:
+            self._feed = feed
+
+    def _run(self) -> None:
+        while True:
+            command = self._commands.get()
+            kind = command[0]
+            if kind == "shutdown":
+                break
+            if kind == "speak":
+                self._do_speak(command[1])
+            elif kind == "preload":
+                self._do_preload(command[1])
+            elif kind == "unload":
+                self._do_unload(announce=True)
+        self._do_unload()
+
+    def _do_unload(self, announce: bool = False) -> None:
+        adapter, model_id = self._adapter, self._loaded_model_id
+        self._adapter = None
+        self._loaded_model_id = None
+        if adapter is not None:
+            try:
+                adapter.unload()
+            except Exception:
+                logging.exception("Engine konnte nicht entladen werden")
+            if model_id:
+                self.callbacks.on_model_unloaded(model_id)
+            if announce:
+                self.callbacks.on_status("Modell entladen (Arbeitsspeicher/VRAM freigegeben).")
+
+    def _ensure_loaded(self, model_id: str) -> float:
+        if self._adapter is not None and self._loaded_model_id == model_id:
+            return 0.0
+        if model_id not in self._models:
+            raise RuntimeError(f"Unbekanntes Modell: {model_id!r}")
+        self._do_unload()
+        model = self._models[model_id]
+        self.callbacks.on_status(f"Lade Modell „{model['name']}“ … (einmalig, bitte warten)")
+        started = time.perf_counter()
+        adapter = create_engine(model)
+        try:
+            adapter.load(ROOT)
+        except Exception:
+            try:
+                adapter.unload()
+            except Exception:
+                pass
+            raise
+        elapsed = time.perf_counter() - started
+        self._adapter = adapter
+        self._loaded_model_id = model_id
+        self.callbacks.on_model_loaded(model_id, elapsed)
+        self.callbacks.on_status(
+            f"Modell „{model['name']}“ geladen in {format_seconds(elapsed)} (bleibt warm, bis das Modell wechselt)."
+        )
+        return elapsed
+
+    def _do_preload(self, model_id: str) -> None:
+        self._emit_state("loading")
+        try:
+            self._ensure_loaded(model_id)
+        except Exception as exc:  # noqa: BLE001
+            message = _friendly(exc)
+            self.callbacks.on_model_load_failed(model_id, message)
+            self.callbacks.on_error(message)
+        finally:
+            self._emit_state("idle")
+
+    def _fail(self, message: str, feed: AudioFeed | None = None) -> None:
+        if feed is not None:
+            feed.close(cancelled=True, error=message)
+            with self._feed_lock:
+                if self._feed is feed:
+                    self._feed = None
+                self._pending_utterance = None
+        self.callbacks.on_error(message)
+        self._emit_state("idle")
+        self.callbacks.on_utterance_finished(True)
+
+    def _wait_for_client_finish(self, feed: AudioFeed, audio_seconds: float) -> bool:
+        """Wait until the browser reports that playback ended. Returns True if cancelled."""
+        previous = time.monotonic()
+        waited_running = 0.0
+        limit = audio_seconds + self.CLIENT_FINISH_GRACE_SECONDS
+        while True:
+            if feed.finished_event.wait(0.1):
+                break
+            if self._cancel.is_set():
+                return True
+            now = time.monotonic()
+            delta = now - previous
+            previous = now
+            with self._cond:
+                paused = self._pause_flag
+            if not paused:
+                waited_running += delta
+            if waited_running > limit:
+                logging.warning(
+                    "Browser hat das Wiedergabeende nicht gemeldet (%.0f s ohne Fortschritt) – "
+                    "Wiedergabe wird beendet.", waited_running,
+                )
+                return True
+        return self._cancel.is_set()
+
+    def _do_speak(self, job: dict) -> None:
+        started = time.perf_counter()
+        self._cancel.clear()
+        with self._cond:
+            self._pause_flag = False
+            self._cond.notify_all()
+
+        model_id = str(job["model_id"])
+        text = str(job["text"])
+        voice_id = str(job["voice_id"])
+        speed = float(job["speed"])
+        instruct = str(job.get("instruct", ""))
+        utterance_id = str(job["utterance_id"])
+        self.set_speed(speed)
+        buffer_seconds = float(self._models[model_id].get("playback_buffer_seconds", self.MAX_BUFFER_SECONDS))
+        with self._feed_lock:
+            if self._feed is not None:
+                self._feed.cancel()
+            feed = AudioFeed(utterance_id, buffer_seconds)
+            self._feed = feed
+            if self._pending_utterance == utterance_id:
+                self._pending_utterance = None
+
+        self._emit_state("loading")
+        try:
+            load_seconds = self._ensure_loaded(model_id)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(_friendly(exc), feed)
+            return
+
+        adapter = self._adapter
+        voices = {voice.id: voice for voice in adapter.list_voices()}
+        voice = voices.get(voice_id)
+        if voice is None:
+            self._fail("Die gewählte Stimme ist für das aktive Modell nicht verfügbar.", feed)
+            return
+        seg = self._models[model_id].get("segmentation") or {}
+        segments = split_text(
+            text,
+            max_chars=int(seg.get("max_chars", 220)),
+            first_max_chars=int(seg.get("first_max_chars", 140)),
+        )
+        if not segments:
+            self._fail("Bitte zuerst einen Text zum Vorlesen eingeben.", feed)
+            return
+
+        self._emit_state("playing")
+        self.callbacks.on_status(f"Vorlesen mit {self._models[model_id]['name']} …")
+
+        metrics: dict = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "model_id": model_id,
+            "engine": adapter.engine_id,
+            "voice_id": voice_id,
+            "utterance_id": utterance_id,
+            "segments": len(segments),
+            "characters": len(text),
+            "load_seconds": round(load_seconds, 3),
+            "first_chunk_seconds": None,
+            "first_audio_seconds": None,
+            "synthesis_seconds": None,
+            "audio_seconds": 0.0,
+            "total_seconds": None,
+            "cancelled": False,
+            "playback": "browser",
+        }
+        processor = ChunkProcessor(self.current_speed())
+        error: str | None = None
+        synthesis_started = time.perf_counter()
+        try:
+            for segment in segments:
+                if self._cancel.is_set():
+                    break
+                for chunk in adapter.synthesize_stream(segment, voice, self._cancel, instruct):
+                    if self._cancel.is_set():
+                        break
+                    processor.set_speed(self.current_speed())
+                    processed = processor.process(chunk.pcm, chunk.sample_rate)
+                    if not processed:
+                        continue
+                    if metrics["first_chunk_seconds"] is None:
+                        metrics["first_chunk_seconds"] = round(time.perf_counter() - started, 3)
+                    if not feed.push(processed, OUTPUT_RATE):
+                        break
+                    metrics["audio_seconds"] += len(processed) / 2.0 / OUTPUT_RATE
+            tail = processor.flush()
+            if tail and not self._cancel.is_set():
+                if feed.push(tail, OUTPUT_RATE):
+                    metrics["audio_seconds"] += len(tail) / 2.0 / OUTPUT_RATE
+        except Exception as exc:  # noqa: BLE001
+            logging.exception("Synthese fehlgeschlagen")
+            error = _friendly(exc)
+        metrics["synthesis_seconds"] = round(time.perf_counter() - synthesis_started, 3)
+
+        cancelled = self._cancel.is_set()
+        if error is not None:
+            feed.close(cancelled=True, error=error)
+        elif cancelled:
+            feed.close(cancelled=True)
+        else:
+            feed.close()  # production finished; browser still plays queued chunks
+            cancelled = self._wait_for_client_finish(feed, metrics["audio_seconds"])
+            if cancelled:
+                feed.cancel()
+        if cancelled and error is None:
+            # Let the browser know promptly that the utterance was stopped.
+            feed.close(cancelled=True)
+
+        first_fetch = feed.first_fetch_time
+        metrics["first_audio_seconds"] = round(first_fetch - started, 3) if first_fetch else None
+        metrics["cancelled"] = bool(cancelled)
+        metrics["audio_seconds"] = round(metrics["audio_seconds"], 3)
+        metrics["total_seconds"] = round(time.perf_counter() - started, 3)
+        if error is not None:
+            # error result is already reported through on_error; keep playable chunks out of reach
+            with self._feed_lock:
+                if self._feed is feed:
+                    self._feed = None
+        elif not cancelled:
+            with self._feed_lock:
+                if self._feed is feed:
+                    self._feed = None
+        self._write_metric(metrics)
+        self.callbacks.on_metrics(metrics)
+
+        if error is not None:
+            self.callbacks.on_error(error)
+        elif cancelled:
+            self.callbacks.on_status("Wiedergabe gestoppt.")
+        else:
+            self.callbacks.on_status("Fertig vorgelesen.")
+        self._emit_state("idle")
+        self.callbacks.on_utterance_finished(bool(cancelled or error is not None))
+
+    @staticmethod
+    def _write_metric(metrics: dict) -> None:
+        try:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            with open(METRICS_FILE, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(metrics, ensure_ascii=False) + "\n")
+        except OSError:
+            logging.debug("Messwerte konnten nicht geschrieben werden", exc_info=True)
+
+
+def encode_chunk_response(result: dict) -> dict:
+    """Convert an AudioFeed result into a JSON-serialisable API response."""
+    if result.get("stale"):
+        return {"ok": True, "stale": True, "done": True, "pending": False}
+    if result.get("pending"):
+        return {"ok": True, "pending": True, "done": False, "stale": False}
+    if result.get("done"):
+        return {"ok": True, "done": True, "pending": False, "stale": False,
+                "cancelled": bool(result.get("cancelled")), "error": result.get("error", "")}
+    return {
+        "ok": True, "done": False, "pending": False, "stale": False,
+        "seq": int(result["seq"]),
+        "sample_rate": int(result["sample_rate"]),
+        "pcm": base64.b64encode(result["pcm"]).decode("ascii"),
+    }

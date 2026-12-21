@@ -1,0 +1,614 @@
+"""OmniVoice adapter (k2-fsa/OmniVoice) via the native omnivoice.cpp GGUF runtime.
+
+Uses the resident ``tts-server`` binary (model stays loaded, OpenAI-compatible loopback API)
+so sentence segments synthesize without a model reload between them. Falls back to spawning
+``omnivoice-tts`` per segment (streaming WAV on stdout) if the server binary is missing or
+fails. Supports voice cloning from a reference clip (transcript required) and voice-design
+presets (fixed taxonomy tags + deterministic seed). Output: 24 kHz mono s16le.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import logging
+import os
+import queue
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import wave
+from pathlib import Path
+from typing import Iterator
+
+from core import clones, designs
+from .base import AudioChunk, EngineError, TTSEngine, Voice
+
+_SAMPLE_RATE = 24000
+_CREATE_NO_WINDOW = 0x08000000
+_GPU_CRASH_CODES = {0xC0000005, 0xC0000409, 0xC0000374}
+_CANCEL_POLL = 0.05
+_SERVER_READY_TIMEOUT = 30.0
+
+
+def _is_native_crash(returncode: int) -> bool:
+    return (int(returncode) & 0xFFFFFFFF) in _GPU_CRASH_CODES
+
+
+def _pump(stream, sink: "queue.Queue[bytes | None]") -> None:
+    """Read a pipe as soon as bytes arrive (read1/os.read, not buffered read)."""
+    try:
+        fd = stream.fileno()
+        while True:
+            data = os.read(fd, 16384)
+            if not data:
+                break
+            sink.put(data)
+    except Exception:  # noqa: BLE001 - closing pipes during stop is expected
+        pass
+    finally:
+        sink.put(None)
+
+
+class _RunError(RuntimeError):
+    pass
+
+
+class _GpuCrash(_RunError):
+    pass
+
+
+class _ServerUnavailable(RuntimeError):
+    pass
+
+
+class OmniVoiceAdapter(TTSEngine):
+    engine_id = "omnivoice"
+
+    def __init__(self, model: dict) -> None:
+        super().__init__(model)
+        self._omni = model.get("omnivoice", {})
+        self._languages = list(self._omni.get("languages", []))
+        self._lang_names = {str(l["code"]): str(l.get("name") or l["code"]) for l in self._languages}
+        self._presets = list(self._omni.get("voices", []))
+        self._binary: Path | None = None
+        self._server_binary: Path | None = None
+        self._base: Path | None = None
+        self._tokenizer: Path | None = None
+        self._loaded = False
+        self._force_cpu = False
+        self._procs_lock = threading.Lock()
+        self._procs: list[subprocess.Popen] = []
+        self._server_proc: subprocess.Popen | None = None
+        self._server_port: int | None = None
+        self._server_log = None
+        self._server_voices: dict[str, str] = {}
+        self._server_voice_cache: dict[tuple, str] = {}
+
+    # -- voices ----------------------------------------------------------------
+    def list_voices(self) -> list[Voice]:
+        voices: list[Voice] = []
+        for preset in self._presets:
+            for language in self._languages:
+                voices.append(Voice(
+                    id=f"preset:{preset['id']}:{language['code']}",
+                    label=str(preset.get("label", preset["id"])),
+                    language=str(language["code"]),
+                    language_name=str(language.get("name") or language["code"]),
+                    speaker=str(preset.get("instruct", "")),
+                ))
+        for clone in clones.list_clones():
+            for language in self._languages:
+                voices.append(Voice(
+                    id=f"clone:{clone['id']}:{language['code']}",
+                    label=str(clone.get("name", clone["id"])),
+                    language=str(language["code"]),
+                    language_name=str(language.get("name") or language["code"]),
+                    ref_audio=str(clone.get("abs_path", "")),
+                    ref_text=str(clone.get("ref_text", "")),
+                    speed=float(clone.get("speed", 1.0)),
+                ))
+        for design in designs.list_designs():
+            if str(design.get("engine") or "qwen") != "omnivoice":
+                continue
+            for language in self._languages:
+                voices.append(Voice(
+                    id=f"design:{design['id']}:{language['code']}",
+                    label=str(design.get("name", design["id"])),
+                    language=str(language["code"]),
+                    language_name=str(language.get("name") or language["code"]),
+                    speaker=str(design.get("instruction", "")),
+                    speed=float(design.get("speed", 1.0)),
+                ))
+        return voices
+
+    # -- loading -----------------------------------------------------------------
+    def load(self, root: Path) -> None:
+        if self._loaded:
+            return
+        for key in ("binary", "base", "tokenizer"):
+            if not self._omni.get(key):
+                raise EngineError(f"OmniVoice-Konfiguration unvollständig: '{key}' fehlt.")
+        binary = (root / self._omni["binary"]).resolve()
+        base = (root / self._omni["base"]).resolve()
+        tokenizer = (root / self._omni["tokenizer"]).resolve()
+        if not binary.is_file():
+            raise EngineError(f"OmniVoice-Laufzeit fehlt: {binary}. Bitte die Portable-Dateien prüfen.")
+        if not base.is_file() or not tokenizer.is_file():
+            raise EngineError("OmniVoice-Modelldateien fehlen. Bitte das Modell im Modellmanager herunterladen.")
+        self._binary, self._base, self._tokenizer = binary, base, tokenizer
+        server_rel = self._omni.get("server_binary")
+        server = (root / server_rel).resolve() if server_rel else binary.with_name("tts-server-windows-x86_64.exe")
+        self._server_binary = server if server.is_file() else None
+        self._loaded = True
+        started = self._start_server(root)
+        logging.info(
+            "OmniVoice geladen (GGUF, %s, %s)", base.name,
+            "Resident-Server" if started else "CLI-Fallback",
+        )
+
+    def _start_server(self, root: Path) -> bool:
+        self._stop_server()
+        if self._server_binary is None or self._base is None or self._tokenizer is None:
+            return False
+        try:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = int(sock.getsockname()[1])
+            logs_dir = root / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            log_handle = (logs_dir / "omnivoice-server.log").open("ab")
+            env = os.environ.copy()
+            if self._force_cpu:
+                env["GGML_BACKEND"] = "CPU"
+            argv = [
+                str(self._server_binary), "--model", str(self._base), "--codec", str(self._tokenizer),
+                "--host", "127.0.0.1", "--port", str(port),
+            ]
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=log_handle, stderr=subprocess.STDOUT,
+                cwd=str(self._server_binary.parent), env=env,
+                creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            self._server_proc = proc
+            self._server_port = port
+            self._server_log = log_handle
+            self._server_voices = {}
+            self._server_voice_cache = {}
+            deadline = time.monotonic() + _SERVER_READY_TIMEOUT
+            expected_id = self._base.name
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"tts-server beendete sich beim Start (Exit-Code {proc.returncode})")
+                try:
+                    body = self._http("GET", "/v1/models", None, 2.0)
+                    ids = [str(row.get("id")) for row in json.loads(body.decode("utf-8")).get("data", [])
+                           if isinstance(row, dict)]
+                    if expected_id not in ids:
+                        raise RuntimeError("Port wird nicht von diesem Modell bedient")
+                    self._http("GET", "/v1/audio/voices", None, 2.0)
+                    break
+                except _ServerUnavailable:
+                    time.sleep(0.2)
+            else:
+                raise TimeoutError(f"nicht bereit nach {_SERVER_READY_TIMEOUT:.0f} s")
+            # Warm-up: compiles GPU kernels once so the first user sentence is not delayed.
+            default_lang = self._lang_names.get(str(self._languages[0]["code"]), "English") if self._languages else "English"
+            try:
+                warm = self._http("POST", "/v1/audio/speech", {
+                    "input": "Hallo.", "response_format": "wav", "language": default_lang,
+                }, 120.0)
+                if not warm.startswith(b"RIFF"):
+                    logging.debug("OmniVoice-Warmup lieferte kein WAV")
+            except _ServerUnavailable as exc:
+                logging.debug("OmniVoice-Warmup fehlgeschlagen: %s", exc)
+            logging.info("OmniVoice-Resident-Server bereit auf 127.0.0.1:%d", port)
+            return True
+        except Exception as exc:  # noqa: BLE001 - fall back to the CLI path
+            logging.warning("OmniVoice-Resident-Server nicht verfügbar (%s); nutze CLI-Fallback.", exc)
+            self._stop_server()
+            return False
+
+    def _stop_server(self) -> None:
+        proc, log_handle = self._server_proc, self._server_log
+        self._server_proc = None
+        self._server_port = None
+        self._server_log = None
+        self._server_voices = {}
+        self._server_voice_cache = {}
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+            except OSError:
+                pass
+        if log_handle is not None:
+            try:
+                log_handle.close()
+            except OSError:
+                pass
+
+    def _http(self, method: str, path: str, payload: dict | None, timeout: float) -> bytes:
+        port = self._server_port
+        if port is None or self._server_proc is None or self._server_proc.poll() is not None:
+            raise _ServerUnavailable("Resident-Server läuft nicht")
+        request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method)
+        if payload is not None:
+            request.add_header("Content-Type", "application/json")
+            request.data = json.dumps(payload).encode("utf-8")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(request, timeout=timeout) as response:  # noqa: S310 - loopback only
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+            except Exception:  # noqa: BLE001
+                detail = ""
+            raise _ServerUnavailable(f"HTTP {exc.code}: {detail}".strip()) from exc
+        except Exception as exc:  # noqa: BLE001 - URLError, timeout, connection reset
+            raise _ServerUnavailable(str(exc)) from exc
+
+    def _server_request(self, path: str, payload: dict, timeout: float,
+                        cancel: threading.Event | None) -> bytes | None:
+        """POST to the resident server; returns None if cancelled while waiting."""
+        result_q: "queue.Queue[tuple[bool, object]]" = queue.Queue()
+
+        def call() -> None:
+            try:
+                result_q.put((True, self._http("POST", path, payload, timeout)))
+            except BaseException as exc:  # noqa: BLE001 - forwarded to the caller
+                result_q.put((False, exc))
+
+        threading.Thread(target=call, name="omnivoice-http", daemon=True).start()
+        while True:
+            try:
+                ok, value = result_q.get(timeout=_CANCEL_POLL)
+                break
+            except queue.Empty:
+                if cancel is not None and cancel.is_set():
+                    return None
+                if cancel is None:
+                    continue
+        if ok:
+            return value  # type: ignore[return-value]
+        raise _ServerUnavailable(str(value))
+
+    # -- synthesis ------------------------------------------------------------------
+    def synthesize_stream(
+        self, text: str, voice: Voice, cancel: threading.Event, instruct: str = ""
+    ) -> Iterator[AudioChunk]:
+        if not self._loaded or self._binary is None or self._base is None or self._tokenizer is None:
+            raise EngineError("OmniVoice-Modell ist nicht geladen.")
+        language = voice.language_name or self._lang_names.get(voice.language, voice.language)
+        if not language:
+            raise EngineError(f"Keine OmniVoice-Sprache für Stimme {voice.id!r} hinterlegt.")
+        if voice.ref_audio and not voice.ref_text.strip():
+            raise EngineError(
+                "OmniVoice benötigt ein Transkript der Referenzaufnahme. Bitte die "
+                "Referenzstimme mit dem gesprochenen Text neu hochladen."
+            )
+        if voice.ref_audio and not Path(voice.ref_audio).is_file():
+            raise EngineError("Die Referenz-Audiodatei der gewählten Stimme fehlt.")
+        seed = self._seed_for(voice)
+
+        if self._server_port is not None and self._server_proc is not None and self._server_proc.poll() is None:
+            yielded = False
+            try:
+                # Synthesize whole sentences only: tts-server answers after synthesizing the
+                # complete request, and splitting inside a sentence causes audible stops.
+                for chunk in self._synthesize_via_server(text, voice, language, seed, cancel):
+                    yielded = True
+                    yield chunk
+                return
+            except _ServerUnavailable as exc:
+                if yielded:
+                    raise EngineError(f"OmniVoice-Serverfehler während der Ausgabe: {exc}") from exc
+                logging.warning("OmniVoice-Server nicht verfügbar (%s); nutze CLI-Fallback.", exc)
+
+        temp_paths: list[Path] = []
+        try:
+            argv = [
+                str(self._binary), "--model", str(self._base), "--codec", str(self._tokenizer),
+                "-o", "-", "--lang", language,
+            ]
+            if voice.ref_audio:
+                ref_wav = self._prepare_wav(Path(voice.ref_audio), temp_paths)
+                fd, name = tempfile.mkstemp(suffix=".ref.txt")
+                os.close(fd)
+                ref_txt = Path(name)
+                temp_paths.append(ref_txt)
+                ref_txt.write_text(voice.ref_text, encoding="utf-8")
+                argv += ["--ref-wav", str(ref_wav), "--ref-text", str(ref_txt)]
+            elif voice.speaker:
+                argv += ["--instruct", voice.speaker]
+            argv += ["--seed", str(seed)]
+
+            for attempt in (0, 1):
+                yielded = False
+                try:
+                    for chunk in self._run_once(argv, text, cancel, self._force_cpu or attempt == 1):
+                        yielded = True
+                        yield chunk
+                    return
+                except _GpuCrash as exc:
+                    if yielded or attempt == 1:
+                        raise EngineError(self._gpu_error(str(exc))) from exc
+                    self._force_cpu = True
+                    logging.warning("OmniVoice-GPU-Laufzeit abgestürzt; neuer Versuch auf der CPU.")
+                except _RunError as exc:
+                    raise EngineError(str(exc)) from exc
+        finally:
+            for path in temp_paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _seed_for(self, voice: Voice) -> int:
+        if voice.ref_audio or not voice.id.startswith("preset:"):
+            return max(1, int.from_bytes(hashlib.sha256(voice.id.encode("utf-8")).digest()[:4], "big") & 0x7FFFFFFF)
+        preset_id = voice.id.split(":")[1] if voice.id.startswith("preset:") else ""
+        preset = next((p for p in self._presets if str(p.get("id")) == preset_id), None)
+        return max(1, int(preset.get("seed", 4242)) if preset else 4242)
+
+    def _synthesize_via_server(self, text: str, voice: Voice, language: str, seed: int,
+                               cancel: threading.Event) -> Iterator[AudioChunk]:
+        temp_paths: list[Path] = []
+        try:
+            payload: dict = {
+                "input": text.rstrip("\r\n"), "response_format": "wav",
+                "language": language, "seed": int(seed),
+            }
+            if voice.ref_audio:
+                name = self._server_voice(voice, temp_paths, cancel)
+                if name is None:
+                    return
+                payload["voice"] = name
+            elif voice.speaker:
+                payload["instructions"] = voice.speaker
+            body = self._server_request("/v1/audio/speech", payload, 300.0, cancel)
+            if body is None or cancel.is_set():
+                return
+            if not body.startswith(b"RIFF"):
+                raise _ServerUnavailable("Antwort war kein WAV")
+            try:
+                with wave.open(io.BytesIO(body), "rb") as wav:
+                    pcm = wav.readframes(wav.getnframes())
+            except Exception as exc:  # noqa: BLE001
+                raise _ServerUnavailable(f"WAV nicht lesbar: {exc}") from exc
+            for offset in range(0, len(pcm), 4800):
+                if cancel.is_set():
+                    return
+                yield AudioChunk(pcm=pcm[offset:offset + 4800], sample_rate=_SAMPLE_RATE)
+        finally:
+            for path in temp_paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _server_voice(self, voice: Voice, temp_paths: list[Path], cancel: threading.Event) -> str | None:
+        source = Path(voice.ref_audio)
+        try:
+            stat = source.stat()
+            stamp = (stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            stamp = (0, 0)
+        cache_key = (str(source), stamp, voice.ref_text)
+        cached = self._server_voice_cache.get(cache_key)
+        if cached:
+            return cached
+        ref_wav = self._prepare_wav(source, temp_paths)
+        data = ref_wav.read_bytes()
+        digest = hashlib.sha256(data + b"\0" + voice.ref_text.encode("utf-8")).hexdigest()
+        name = "rt-" + digest[:32]
+        if name not in self._server_voices:
+            body = self._server_request("/v1/audio/voices", {
+                "name": name, "ref_text": voice.ref_text,
+                "wav_b64": base64.b64encode(data).decode("ascii"),
+            }, 120.0, cancel)
+            if body is None:
+                return None
+            self._server_voices[name] = name
+        self._server_voice_cache[cache_key] = name
+        return name
+
+    def _prepare_wav(self, source: Path, temp_paths: list[Path]) -> Path:
+        """Convert WAV/FLAC/OGG reference audio to a plain PCM16 mono WAV (runtime needs WAV)."""
+        import soundfile as sf
+
+        fd, name = tempfile.mkstemp(suffix=".ref.wav")
+        os.close(fd)
+        dest = Path(name)
+        temp_paths.append(dest)
+        try:
+            data, rate = sf.read(str(source), dtype="float32", always_2d=True)
+            if data.shape[1] > 1:
+                data = data.mean(axis=1)
+            else:
+                data = data[:, 0]
+            sf.write(str(dest), data, int(rate), subtype="PCM_16", format="WAV")
+        except Exception as exc:  # noqa: BLE001 - soundfile raises various types
+            raise EngineError(f"Referenz-Audiodatei konnte nicht gelesen werden: {exc}") from exc
+        return dest
+
+    def _run_once(self, argv: list[str], text: str, cancel: threading.Event, cpu: bool) -> Iterator[AudioChunk]:
+        env = os.environ.copy()
+        if cpu:
+            env["GGML_BACKEND"] = "CPU"
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(self._binary.parent),
+            env=env,
+            creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        with self._procs_lock:
+            self._procs.append(proc)
+        out_q: "queue.Queue[bytes | None]" = queue.Queue()
+        err_buf = bytearray()
+        err_lock = threading.Lock()
+
+        def pump_err() -> None:
+            try:
+                fd = proc.stderr.fileno()
+                while True:
+                    data = os.read(fd, 8192)
+                    if not data:
+                        break
+                    with err_lock:
+                        err_buf.extend(data)
+                        if len(err_buf) > 65536:
+                            del err_buf[:-65536]
+            except Exception:  # noqa: BLE001
+                pass
+
+        t_out = threading.Thread(target=_pump, args=(proc.stdout, out_q), name="omnivoice-out", daemon=True)
+        t_err = threading.Thread(target=pump_err, name="omnivoice-err", daemon=True)
+        t_out.start()
+        t_err.start()
+        try:
+            try:
+                proc.stdin.write(text.encode("utf-8"))
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
+
+            buffer = bytearray()
+            header_done = False
+            yielded_any = False
+            while True:
+                if cancel.is_set():
+                    self._terminate(proc)
+                    return
+                try:
+                    item = out_q.get(timeout=_CANCEL_POLL)
+                except queue.Empty:
+                    if proc.poll() is not None and not t_out.is_alive():
+                        break
+                    continue
+                if item is None:
+                    break
+                buffer.extend(item)
+                if not header_done:
+                    consumed = self._parse_wav_header(buffer)
+                    if consumed is None:
+                        continue
+                    del buffer[:consumed]
+                    header_done = True
+                while len(buffer) >= 4800:
+                    chunk = bytes(buffer[:4800])
+                    del buffer[:4800]
+                    yielded_any = True
+                    yield AudioChunk(pcm=chunk, sample_rate=_SAMPLE_RATE)
+            if header_done and len(buffer) >= 2:
+                usable = len(buffer) - (len(buffer) % 2)
+                if usable:
+                    yielded_any = True
+                    yield AudioChunk(pcm=bytes(buffer[:usable]), sample_rate=_SAMPLE_RATE)
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self._terminate(proc)
+                proc.wait(timeout=5)
+            t_err.join(timeout=2)
+            rc = proc.returncode
+            if cancel.is_set():
+                return
+            if rc != 0:
+                message = self._clean_error(err_buf.decode("utf-8", "replace"))
+                if _is_native_crash(rc):
+                    raise _GpuCrash(message or f"Exit-Code {rc}")
+                if not yielded_any:
+                    raise _RunError(self._friendly_error(message, rc))
+                logging.warning("OmniVoice endete mit Code %s nach Teil-Audio: %s", rc, message[-300:])
+        finally:
+            if proc.poll() is None:
+                self._terminate(proc)
+            with self._procs_lock:
+                if proc in self._procs:
+                    self._procs.remove(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream:
+                        stream.close()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _parse_wav_header(buffer: bytearray) -> int | None:
+        """Return header length once the 'data' chunk starts, else None (wait for more bytes)."""
+        if len(buffer) < 12:
+            return None
+        if buffer[:4] != b"RIFF" or buffer[8:12] != b"WAVE":
+            raise _RunError("OmniVoice lieferte keine gültige WAV-Ausgabe.")
+        pos = 12
+        while True:
+            if len(buffer) < pos + 8:
+                return None
+            chunk_id = bytes(buffer[pos:pos + 4])
+            size = int.from_bytes(buffer[pos + 4:pos + 8], "little")
+            if chunk_id == b"data":
+                return pos + 8
+            pos += 8 + size + (size & 1)
+            if pos > 1024 * 1024:
+                raise _RunError("OmniVoice-WAV-Kopf ist unerwartet groß.")
+
+    def _terminate(self, proc: subprocess.Popen) -> None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _clean_error(text: str) -> str:
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        interesting = [l for l in lines if "error" in l.lower() or "fatal" in l.lower()
+                       or "unsupported" in l.lower() or "failed" in l.lower()]
+        return "\n".join(interesting[-4:] or lines[-4:])
+
+    @staticmethod
+    def _friendly_error(message: str, returncode: int) -> str:
+        lowered = message.lower()
+        if "instruct" in lowered and ("vocabulary" in lowered or "unsupported" in lowered):
+            return "OmniVoice-Stimmvorgabe ungültig. Bitte eine der vorgefertigten Stimmen wählen."
+        if "ref" in lowered and ("text" in lowered or "wav" in lowered):
+            return f"OmniVoice-Referenzstimme konnte nicht verwendet werden: {message}"
+        return f"OmniVoice-Synthese fehlgeschlagen (Exit-Code {returncode}): {message or 'keine Details'}"
+
+    @staticmethod
+    def _gpu_error(details: str) -> str:
+        return (
+            "OmniVoice ist auf der GPU-Laufzeit (Vulkan) abgestürzt und auch der CPU-Ausweichweg "
+            f"schlug fehl. Details: {details}"
+        )
+
+    def stop(self) -> None:
+        with self._procs_lock:
+            procs = list(self._procs)
+        for proc in procs:
+            self._terminate(proc)
+
+    def unload(self) -> None:
+        self.stop()
+        self._stop_server()
+        self._loaded = False
+        self._binary = self._base = self._tokenizer = None

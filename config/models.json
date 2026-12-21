@@ -1,0 +1,1760 @@
+{
+  "schema": 1,
+  "models": [
+    {
+      "id": "piper-de-kerstin-medium",
+      "engine": "piper",
+      "name": "Piper – Kerstin (Deutsch)",
+      "description": "Schnelle lokale Sprachausgabe auf der CPU. Eine Stimme, 22,05 kHz.",
+      "languages": [
+        "de"
+      ],
+      "license": "Stimmdataset laut Modellkarte: CC0; Laufzeit piper-tts (piper1-gpl): GPL-3.0-or-later",
+      "license_note": "Modellkarte der Stimme: Dataset-Lizenz CC0, trainiert auf Basis von hifi_tts_92; benötigt Piper 1.5 oder neuer.",
+      "source": "https://huggingface.co/rhasspy/piper-voices",
+      "revision": "496a42ec36e99a5b544de784a102fbbb35b9967d",
+      "requires": {
+        "gpu": false,
+        "notes": "CPU, kein NVIDIA-Treiber nötig."
+      },
+      "capabilities": {
+        "streaming": "sentence",
+        "speed_control": true,
+        "gpu": false,
+        "voice_cloning": false,
+        "instruction_control": false,
+        "voice_design": false
+      },
+      "voices": [
+        {
+          "id": "kerstin",
+          "label": "Kerstin",
+          "language": "de"
+        }
+      ],
+      "piper": {
+        "voice": "kerstin",
+        "quality": "medium"
+      },
+      "files": [
+        {
+          "path": "models/piper/de_DE-kerstin-medium.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/de/de_DE/kerstin/medium/de_DE-kerstin-medium.onnx",
+          "size": 63221984,
+          "sha256": "c56d70475fb99248a20e60dafbcd107475e60d7e01deec18ba65201d288d015d"
+        },
+        {
+          "path": "models/piper/de_DE-kerstin-medium.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/de/de_DE/kerstin/medium/de_DE-kerstin-medium.onnx.json",
+          "size": 6390,
+          "sha256": "cf620f4fa16400f7e49d16b08fda3979d50f12d245870c0657e3b2e7ebf05081"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-tts-0.6b-customvoice-q8",
+      "engine": "qwen",
+      "name": "Qwen3-TTS 0.6B CustomVoice (Q8_0)",
+      "description": "Kompaktes, natürliches und mehrsprachiges Qwen3-TTS-Modell mit 9 benannten Stimmen. Läuft auf einer NVIDIA-GPU (CUDA 12).",
+      "languages": [
+        "de",
+        "en",
+        "zh",
+        "ja",
+        "ko",
+        "fr",
+        "es",
+        "it",
+        "ru",
+        "pt"
+      ],
+      "license": "Apache-2.0 (Qwen3-TTS-12Hz-0.6B-CustomVoice: Qwen; GGUF-Konvertierung: Serveurperso/Qwen3-TTS-GGUF; qwentts.cpp: MIT; realtimetts-qwen-native: MIT; RealtimeTTS: MIT)",
+      "license_note": "Basismodell Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice (Apache-2.0); GGUF-Konvertierung Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 laut HF-Repo). Native Laufzeit qwentts.cpp / qwentts_cpp (MIT).",
+      "source": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF",
+      "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
+      "requires": {
+        "gpu": true,
+        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Download ca. 1,26 GB. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15."
+      },
+      "capabilities": {
+        "streaming": "chunked",
+        "speed_control": true,
+        "gpu": true,
+        "voice_cloning": false,
+        "instruction_control": false,
+        "voice_design": false
+      },
+      "qwen": {
+        "model_id": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+        "quant": "Q8_0",
+        "languages": [
+          {
+            "code": "de",
+            "name": "german",
+            "label": "Deutsch"
+          },
+          {
+            "code": "en",
+            "name": "english",
+            "label": "Englisch"
+          },
+          {
+            "code": "zh",
+            "name": "chinese",
+            "label": "Chinesisch"
+          },
+          {
+            "code": "ja",
+            "name": "japanese",
+            "label": "Japanisch"
+          },
+          {
+            "code": "ko",
+            "name": "korean",
+            "label": "Koreanisch"
+          },
+          {
+            "code": "fr",
+            "name": "french",
+            "label": "Französisch"
+          },
+          {
+            "code": "es",
+            "name": "spanish",
+            "label": "Spanisch"
+          },
+          {
+            "code": "it",
+            "name": "italian",
+            "label": "Italienisch"
+          },
+          {
+            "code": "ru",
+            "name": "russian",
+            "label": "Russisch"
+          },
+          {
+            "code": "pt",
+            "name": "portuguese",
+            "label": "Portugiesisch"
+          }
+        ],
+        "speakers": [
+          {
+            "id": "vivian",
+            "label": "Vivian"
+          },
+          {
+            "id": "serena",
+            "label": "Serena"
+          },
+          {
+            "id": "uncle_fu",
+            "label": "Uncle Fu"
+          },
+          {
+            "id": "dylan",
+            "label": "Dylan"
+          },
+          {
+            "id": "eric",
+            "label": "Eric"
+          },
+          {
+            "id": "ryan",
+            "label": "Ryan"
+          },
+          {
+            "id": "aiden",
+            "label": "Aiden"
+          },
+          {
+            "id": "ono_anna",
+            "label": "Ono Anna"
+          },
+          {
+            "id": "sohee",
+            "label": "Sohee"
+          }
+        ],
+        "mode": "custom_voice",
+        "instruction": {
+          "supported": false,
+          "required": false
+        }
+      },
+      "files": [
+        {
+          "path": "models/qwen/qwen-talker-0.6b-customvoice-Q8_0.gguf",
+          "url": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-talker-0.6b-customvoice-Q8_0.gguf",
+          "size": 968588544,
+          "sha256": "4eb38675c736ed6ac72012846ac8d6ef80e5af8bc05726870f0b3a6569588519",
+          "role": "talker"
+        },
+        {
+          "path": "models/qwen/qwen-tokenizer-12hz-Q8_0.gguf",
+          "url": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-tokenizer-12hz-Q8_0.gguf",
+          "size": 291150624,
+          "sha256": "1883beeed99348fc35e23dd225e9082f93f6f8c109330a33d935baa8acdbfd94",
+          "role": "codec"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-tts-1.7b-customvoice-q4",
+      "engine": "qwen",
+      "name": "Qwen3-TTS 1.7B CustomVoice (Q4_K_M)",
+      "description": "Größeres, natürlicheres Qwen3-TTS mit 1,7 Mrd. Parametern (Q4_K_M), 9 benannten Stimmen und optionalen Stil-Anweisungen. Platzsparende Quantisierung für 6-GB-GPUs.",
+      "languages": [
+        "de",
+        "en",
+        "zh",
+        "ja",
+        "ko",
+        "fr",
+        "es",
+        "it",
+        "ru",
+        "pt"
+      ],
+      "license": "Apache-2.0 (Qwen3-TTS-12Hz-1.7B-CustomVoice/-VoiceDesign/-Base: Qwen; GGUF-Konvertierung: Serveurperso/Qwen3-TTS-GGUF; qwentts.cpp: MIT; realtimetts-qwen-native: MIT; RealtimeTTS: MIT)",
+      "license_note": "Basismodelle Qwen/Qwen3-TTS-12Hz-0.6B-* bzw. -1.7B-* (Apache-2.0); GGUF-Konvertierung Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 laut HF-Repo). Native Laufzeit qwentts.cpp / qwentts_cpp (MIT).",
+      "source": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF",
+      "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
+      "requires": {
+        "gpu": true,
+        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Kein CUDA-Toolkit nötig. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15. Download ca. 1,47 GB (Talker 1,18 GB + gemeinsamer Q8_0-Tokenizer 0,29 GB). Gemessen auf RTX 2060 6 GB: ca. 2,55 GB VRAM, Laden ca. 3–5 s. Stimmstil-Anweisungen werden unterstützt."
+      },
+      "capabilities": {
+        "streaming": "chunked",
+        "speed_control": true,
+        "gpu": true,
+        "voice_cloning": false,
+        "instruction_control": true,
+        "voice_design": false
+      },
+      "qwen": {
+        "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        "quant": "Q4_K_M",
+        "mode": "custom_voice",
+        "languages": [
+          {
+            "code": "de",
+            "name": "german",
+            "label": "Deutsch"
+          },
+          {
+            "code": "en",
+            "name": "english",
+            "label": "Englisch"
+          },
+          {
+            "code": "zh",
+            "name": "chinese",
+            "label": "Chinesisch"
+          },
+          {
+            "code": "ja",
+            "name": "japanese",
+            "label": "Japanisch"
+          },
+          {
+            "code": "ko",
+            "name": "korean",
+            "label": "Koreanisch"
+          },
+          {
+            "code": "fr",
+            "name": "french",
+            "label": "Französisch"
+          },
+          {
+            "code": "es",
+            "name": "spanish",
+            "label": "Spanisch"
+          },
+          {
+            "code": "it",
+            "name": "italian",
+            "label": "Italienisch"
+          },
+          {
+            "code": "ru",
+            "name": "russian",
+            "label": "Russisch"
+          },
+          {
+            "code": "pt",
+            "name": "portuguese",
+            "label": "Portugiesisch"
+          }
+        ],
+        "speakers": [
+          {
+            "id": "vivian",
+            "label": "Vivian"
+          },
+          {
+            "id": "serena",
+            "label": "Serena"
+          },
+          {
+            "id": "uncle_fu",
+            "label": "Uncle Fu"
+          },
+          {
+            "id": "dylan",
+            "label": "Dylan"
+          },
+          {
+            "id": "eric",
+            "label": "Eric"
+          },
+          {
+            "id": "ryan",
+            "label": "Ryan"
+          },
+          {
+            "id": "aiden",
+            "label": "Aiden"
+          },
+          {
+            "id": "ono_anna",
+            "label": "Ono Anna"
+          },
+          {
+            "id": "sohee",
+            "label": "Sohee"
+          }
+        ],
+        "instruction": {
+          "supported": true,
+          "required": false,
+          "label": "Stimmstil (optional)",
+          "placeholder": "z. B. ruhig, warm und langsam sprechen",
+          "examples": [
+            "Ruhig und warm sprechen.",
+            "Fröhlich und energiegeladen sprechen.",
+            "Langsam und deutlich, wie in einem Hörbuch."
+          ],
+          "hint": "Der 1.7B-CustomVoice-Checkpoint versteht Stil-Anweisungen zusätzlich zur gewählten Stimme."
+        }
+      },
+      "files": [
+        {
+          "path": "models/qwen/qwen-talker-1.7b-customvoice-Q4_K_M.gguf",
+          "url": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-talker-1.7b-customvoice-Q4_K_M.gguf",
+          "size": 1182631296,
+          "sha256": "cc328834a631bc08bf9f43e62fa23f8a1383d9b429864ce6690cfb172077fc4a",
+          "role": "talker"
+        },
+        {
+          "path": "models/qwen/qwen-tokenizer-12hz-Q8_0.gguf",
+          "url": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-tokenizer-12hz-Q8_0.gguf",
+          "size": 291150624,
+          "sha256": "1883beeed99348fc35e23dd225e9082f93f6f8c109330a33d935baa8acdbfd94",
+          "role": "codec"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-tts-1.7b-customvoice-q8",
+      "engine": "qwen",
+      "name": "Qwen3-TTS 1.7B CustomVoice (Q8_0)",
+      "description": "Größeres, natürlicheres Qwen3-TTS mit 1,7 Mrd. Parametern in höherer Q8_0-Qualität, 9 Stimmen und optionalen Stil-Anweisungen.",
+      "languages": [
+        "de",
+        "en",
+        "zh",
+        "ja",
+        "ko",
+        "fr",
+        "es",
+        "it",
+        "ru",
+        "pt"
+      ],
+      "license": "Apache-2.0 (Qwen3-TTS-12Hz-1.7B-CustomVoice/-VoiceDesign/-Base: Qwen; GGUF-Konvertierung: Serveurperso/Qwen3-TTS-GGUF; qwentts.cpp: MIT; realtimetts-qwen-native: MIT; RealtimeTTS: MIT)",
+      "license_note": "Basismodelle Qwen/Qwen3-TTS-12Hz-0.6B-* bzw. -1.7B-* (Apache-2.0); GGUF-Konvertierung Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 laut HF-Repo). Native Laufzeit qwentts.cpp / qwentts_cpp (MIT).",
+      "source": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF",
+      "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
+      "requires": {
+        "gpu": true,
+        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Kein CUDA-Toolkit nötig. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15. Download ca. 2,33 GB (Talker 2,04 GB + gemeinsamer Q8_0-Tokenizer 0,29 GB). Gemessen auf RTX 2060 6 GB: ca. 3,37 GB VRAM, Laden ca. 4,4 s. Stimmstil-Anweisungen werden unterstützt."
+      },
+      "capabilities": {
+        "streaming": "chunked",
+        "speed_control": true,
+        "gpu": true,
+        "voice_cloning": false,
+        "instruction_control": true,
+        "voice_design": false
+      },
+      "qwen": {
+        "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        "quant": "Q8_0",
+        "mode": "custom_voice",
+        "languages": [
+          {
+            "code": "de",
+            "name": "german",
+            "label": "Deutsch"
+          },
+          {
+            "code": "en",
+            "name": "english",
+            "label": "Englisch"
+          },
+          {
+            "code": "zh",
+            "name": "chinese",
+            "label": "Chinesisch"
+          },
+          {
+            "code": "ja",
+            "name": "japanese",
+            "label": "Japanisch"
+          },
+          {
+            "code": "ko",
+            "name": "korean",
+            "label": "Koreanisch"
+          },
+          {
+            "code": "fr",
+            "name": "french",
+            "label": "Französisch"
+          },
+          {
+            "code": "es",
+            "name": "spanish",
+            "label": "Spanisch"
+          },
+          {
+            "code": "it",
+            "name": "italian",
+            "label": "Italienisch"
+          },
+          {
+            "code": "ru",
+            "name": "russian",
+            "label": "Russisch"
+          },
+          {
+            "code": "pt",
+            "name": "portuguese",
+            "label": "Portugiesisch"
+          }
+        ],
+        "speakers": [
+          {
+            "id": "vivian",
+            "label": "Vivian"
+          },
+          {
+            "id": "serena",
+            "label": "Serena"
+          },
+          {
+            "id": "uncle_fu",
+            "label": "Uncle Fu"
+          },
+          {
+            "id": "dylan",
+            "label": "Dylan"
+          },
+          {
+            "id": "eric",
+            "label": "Eric"
+          },
+          {
+            "id": "ryan",
+            "label": "Ryan"
+          },
+          {
+            "id": "aiden",
+            "label": "Aiden"
+          },
+          {
+            "id": "ono_anna",
+            "label": "Ono Anna"
+          },
+          {
+            "id": "sohee",
+            "label": "Sohee"
+          }
+        ],
+        "instruction": {
+          "supported": true,
+          "required": false,
+          "label": "Stimmstil (optional)",
+          "placeholder": "z. B. ruhig, warm und langsam sprechen",
+          "examples": [
+            "Ruhig und warm sprechen.",
+            "Fröhlich und energiegeladen sprechen.",
+            "Langsam und deutlich, wie in einem Hörbuch."
+          ],
+          "hint": "Der 1.7B-CustomVoice-Checkpoint versteht Stil-Anweisungen zusätzlich zur gewählten Stimme."
+        }
+      },
+      "files": [
+        {
+          "path": "models/qwen/qwen-talker-1.7b-customvoice-Q8_0.gguf",
+          "url": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-talker-1.7b-customvoice-Q8_0.gguf",
+          "size": 2042834304,
+          "sha256": "cab2cff67a0a557310febe558dc83076b28ed790e491867eb2751759f4cd89fa",
+          "role": "talker"
+        },
+        {
+          "path": "models/qwen/qwen-tokenizer-12hz-Q8_0.gguf",
+          "url": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-tokenizer-12hz-Q8_0.gguf",
+          "size": 291150624,
+          "sha256": "1883beeed99348fc35e23dd225e9082f93f6f8c109330a33d935baa8acdbfd94",
+          "role": "codec"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-tts-1.7b-voicedesign-q4",
+      "engine": "qwen",
+      "name": "Qwen3-TTS 1.7B VoiceDesign (Q4_K_M)",
+      "description": "Erzeugt eine Stimme allein aus einer Textbeschreibung (z. B. „warme weibliche Erzählstimme“). 1,7 Mrd. Parameter, Q4_K_M, 10 Sprachen.",
+      "languages": [
+        "de",
+        "en",
+        "zh",
+        "ja",
+        "ko",
+        "fr",
+        "es",
+        "it",
+        "ru",
+        "pt"
+      ],
+      "license": "Apache-2.0 (Qwen3-TTS-12Hz-1.7B-CustomVoice/-VoiceDesign/-Base: Qwen; GGUF-Konvertierung: Serveurperso/Qwen3-TTS-GGUF; qwentts.cpp: MIT; realtimetts-qwen-native: MIT; RealtimeTTS: MIT)",
+      "license_note": "Basismodelle Qwen/Qwen3-TTS-12Hz-0.6B-* bzw. -1.7B-* (Apache-2.0); GGUF-Konvertierung Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 laut HF-Repo). Native Laufzeit qwentts.cpp / qwentts_cpp (MIT).",
+      "source": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF",
+      "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
+      "requires": {
+        "gpu": true,
+        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Kein CUDA-Toolkit nötig. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15. Download ca. 1,47 GB (Talker 1,18 GB + gemeinsamer Q8_0-Tokenizer 0,29 GB). Gemessen auf RTX 2060 6 GB: ca. 2,55 GB VRAM, Laden ca. 3,2 s. Benötigt eine Stimmbeschreibung."
+      },
+      "capabilities": {
+        "streaming": "chunked",
+        "speed_control": true,
+        "gpu": true,
+        "voice_cloning": false,
+        "instruction_control": true,
+        "voice_design": true
+      },
+      "qwen": {
+        "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        "quant": "Q4_K_M",
+        "mode": "voice_design",
+        "languages": [
+          {
+            "code": "de",
+            "name": "german",
+            "label": "Deutsch"
+          },
+          {
+            "code": "en",
+            "name": "english",
+            "label": "Englisch"
+          },
+          {
+            "code": "zh",
+            "name": "chinese",
+            "label": "Chinesisch"
+          },
+          {
+            "code": "ja",
+            "name": "japanese",
+            "label": "Japanisch"
+          },
+          {
+            "code": "ko",
+            "name": "korean",
+            "label": "Koreanisch"
+          },
+          {
+            "code": "fr",
+            "name": "french",
+            "label": "Französisch"
+          },
+          {
+            "code": "es",
+            "name": "spanish",
+            "label": "Spanisch"
+          },
+          {
+            "code": "it",
+            "name": "italian",
+            "label": "Italienisch"
+          },
+          {
+            "code": "ru",
+            "name": "russian",
+            "label": "Russisch"
+          },
+          {
+            "code": "pt",
+            "name": "portuguese",
+            "label": "Portugiesisch"
+          }
+        ],
+        "speakers": [],
+        "instruction": {
+          "supported": true,
+          "required": true,
+          "label": "Stimmbeschreibung",
+          "placeholder": "Beschreibe die gewünschte Stimme, z. B. „Eine warme, freundliche weibliche Stimme, ruhig und klar.“",
+          "examples": [
+            "Eine warme, freundliche weibliche Stimme, ruhig und klar.",
+            "Eine tiefe, ruhige männliche Erzählstimme mit langsamer Sprechweise.",
+            "Eine junge, lebhafte Stimme mit einem leichten britischen Akzent."
+          ],
+          "hint": "VoiceDesign erzeugt die Stimme nur aus dieser Beschreibung – es gibt keine festen Sprecher."
+        }
+      },
+      "files": [
+        {
+          "path": "models/qwen/qwen-talker-1.7b-voicedesign-Q4_K_M.gguf",
+          "url": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-talker-1.7b-voicedesign-Q4_K_M.gguf",
+          "size": 1182630816,
+          "sha256": "7605ed0cc5e72059f27468c27f70c070e05d1cc0c7b1c76bfb9cba717a59eee3",
+          "role": "talker"
+        },
+        {
+          "path": "models/qwen/qwen-tokenizer-12hz-Q8_0.gguf",
+          "url": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-tokenizer-12hz-Q8_0.gguf",
+          "size": 291150624,
+          "sha256": "1883beeed99348fc35e23dd225e9082f93f6f8c109330a33d935baa8acdbfd94",
+          "role": "codec"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-tts-1.7b-base-q4",
+      "engine": "qwen",
+      "name": "Qwen3-TTS 1.7B Base (Q4_K_M, Voice Cloning)",
+      "description": "1,7-Mrd.-Parameter-Basismodell für Voice Cloning: eigene Referenzstimme (WAV/FLAC/OGG) hochladen, optional mit Transkript für höhere Ähnlichkeit.",
+      "languages": [
+        "de",
+        "en",
+        "zh",
+        "ja",
+        "ko",
+        "fr",
+        "es",
+        "it",
+        "ru",
+        "pt"
+      ],
+      "license": "Apache-2.0 (Qwen3-TTS-12Hz-1.7B-CustomVoice/-VoiceDesign/-Base: Qwen; GGUF-Konvertierung: Serveurperso/Qwen3-TTS-GGUF; qwentts.cpp: MIT; realtimetts-qwen-native: MIT; RealtimeTTS: MIT)",
+      "license_note": "Basismodelle Qwen/Qwen3-TTS-12Hz-0.6B-* bzw. -1.7B-* (Apache-2.0); GGUF-Konvertierung Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 laut HF-Repo). Native Laufzeit qwentts.cpp / qwentts_cpp (MIT).",
+      "source": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF",
+      "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
+      "requires": {
+        "gpu": true,
+        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Kein CUDA-Toolkit nötig. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15. Download ca. 1,51 GB (Talker 1,22 GB + gemeinsamer Q8_0-Tokenizer 0,29 GB). Gemessen auf RTX 2060 6 GB: ca. 2,98 GB VRAM, Laden ca. 6,6 s. Referenzstimme: 1–60 s, Mono/Stereo, 24 kHz oder andere Raten (werden auf 24 kHz umgerechnet)."
+      },
+      "capabilities": {
+        "streaming": "chunked",
+        "speed_control": true,
+        "gpu": true,
+        "voice_cloning": true,
+        "instruction_control": false,
+        "voice_design": false
+      },
+      "qwen": {
+        "model_id": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "quant": "Q4_K_M",
+        "mode": "base",
+        "languages": [
+          {
+            "code": "de",
+            "name": "german",
+            "label": "Deutsch"
+          },
+          {
+            "code": "en",
+            "name": "english",
+            "label": "Englisch"
+          },
+          {
+            "code": "zh",
+            "name": "chinese",
+            "label": "Chinesisch"
+          },
+          {
+            "code": "ja",
+            "name": "japanese",
+            "label": "Japanisch"
+          },
+          {
+            "code": "ko",
+            "name": "korean",
+            "label": "Koreanisch"
+          },
+          {
+            "code": "fr",
+            "name": "french",
+            "label": "Französisch"
+          },
+          {
+            "code": "es",
+            "name": "spanish",
+            "label": "Spanisch"
+          },
+          {
+            "code": "it",
+            "name": "italian",
+            "label": "Italienisch"
+          },
+          {
+            "code": "ru",
+            "name": "russian",
+            "label": "Russisch"
+          },
+          {
+            "code": "pt",
+            "name": "portuguese",
+            "label": "Portugiesisch"
+          }
+        ],
+        "speakers": [],
+        "instruction": {
+          "supported": false,
+          "required": false
+        }
+      },
+      "files": [
+        {
+          "path": "models/qwen/qwen-talker-1.7b-base-Q4_K_M.gguf",
+          "url": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-talker-1.7b-base-Q4_K_M.gguf",
+          "size": 1219245248,
+          "sha256": "ea393ebaf2167ea23ce9fc18b093822851358a950d7075cd47ab4f6ce23e887d",
+          "role": "talker"
+        },
+        {
+          "path": "models/qwen/qwen-tokenizer-12hz-Q8_0.gguf",
+          "url": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/b7ee2e8c7459c3bea99da23e3d178125a7d1713c/qwen-tokenizer-12hz-Q8_0.gguf",
+          "size": 291150624,
+          "sha256": "1883beeed99348fc35e23dd225e9082f93f6f8c109330a33d935baa8acdbfd94",
+          "role": "codec"
+        }
+      ]
+    },
+    {
+      "id": "piper-de-thorsten",
+      "engine": "piper",
+      "name": "Piper – Thorsten (Deutsch, high)",
+      "description": "Schnelle lokale Sprachausgabe auf der CPU mit Piper (Deutsch, Qualität high, 22,05 kHz, Einzelstimme).",
+      "languages": [
+        "de"
+      ],
+      "license": "Stimmdataset laut Modellkarte: CC0; Laufzeit piper-tts (piper1-gpl): GPL-3.0-or-later",
+      "license_note": "Modellkarte: Dataset-Lizenz CC0 (Quelle: https://github.com/thorstenMueller/Thorsten-Voice); Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2).",
+      "source": "https://huggingface.co/rhasspy/piper-voices",
+      "revision": "496a42ec36e99a5b544de784a102fbbb35b9967d",
+      "requires": {
+        "gpu": false,
+        "notes": "CPU, kein NVIDIA-Treiber nötig. Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2)."
+      },
+      "capabilities": {
+        "streaming": "sentence",
+        "speed_control": true,
+        "gpu": false,
+        "voice_cloning": false,
+        "instruction_control": false,
+        "voice_design": false
+      },
+      "voices": [
+        {
+          "id": "thorsten",
+          "label": "Thorsten",
+          "language": "de"
+        }
+      ],
+      "piper": {
+        "voice": "thorsten",
+        "quality": "high"
+      },
+      "files": [
+        {
+          "path": "models/piper/de_DE-thorsten-high.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/de/de_DE/thorsten/high/de_DE-thorsten-high.onnx",
+          "size": 113895201,
+          "sha256": "9df1c43c61149ef9b39e618e2b861fbe41e1fcea9390b2dac62e8761573ea4f1"
+        },
+        {
+          "path": "models/piper/de_DE-thorsten-high.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/de/de_DE/thorsten/high/de_DE-thorsten-high.onnx.json",
+          "size": 4875,
+          "sha256": "6de734444e4c3f9e33b7ebe2746dbc19b71e85f613e79c65acf623200b99a76a"
+        }
+      ]
+    },
+    {
+      "id": "piper-en-us-kristin",
+      "engine": "piper",
+      "name": "Piper – Kristin (Englisch (US), medium)",
+      "description": "Schnelle lokale Sprachausgabe auf der CPU mit Piper (Englisch (US), Qualität medium, 22,05 kHz, Einzelstimme).",
+      "languages": [
+        "en"
+      ],
+      "license": "Stimmdataset laut Modellkarte: public domain; Laufzeit piper-tts (piper1-gpl): GPL-3.0-or-later",
+      "license_note": "Modellkarte: Dataset-Lizenz public domain (Quelle: https://librivox.org); Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2).",
+      "source": "https://huggingface.co/rhasspy/piper-voices",
+      "revision": "496a42ec36e99a5b544de784a102fbbb35b9967d",
+      "requires": {
+        "gpu": false,
+        "notes": "CPU, kein NVIDIA-Treiber nötig. Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2)."
+      },
+      "capabilities": {
+        "streaming": "sentence",
+        "speed_control": true,
+        "gpu": false,
+        "voice_cloning": false,
+        "instruction_control": false,
+        "voice_design": false
+      },
+      "voices": [
+        {
+          "id": "kristin",
+          "label": "Kristin",
+          "language": "en"
+        }
+      ],
+      "piper": {
+        "voice": "kristin",
+        "quality": "medium"
+      },
+      "files": [
+        {
+          "path": "models/piper/en_US-kristin-medium.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/kristin/medium/en_US-kristin-medium.onnx",
+          "size": 63531379,
+          "sha256": "5849957f929cbf720c258f8458692d6103fff2f0e3d3b19c8259474bb06a18d4"
+        },
+        {
+          "path": "models/piper/en_US-kristin-medium.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/kristin/medium/en_US-kristin-medium.onnx.json",
+          "size": 4968,
+          "sha256": "5681426d4aead22195de70531eeeeddb46493cfaffc5764b2ea3db73428b651c"
+        }
+      ]
+    },
+    {
+      "id": "piper-en-us-joe",
+      "engine": "piper",
+      "name": "Piper – Joe (Englisch (US), medium)",
+      "description": "Schnelle lokale Sprachausgabe auf der CPU mit Piper (Englisch (US), Qualität medium, 22,05 kHz, Einzelstimme).",
+      "languages": [
+        "en"
+      ],
+      "license": "Stimmdataset laut Modellkarte: CC0; Laufzeit piper-tts (piper1-gpl): GPL-3.0-or-later",
+      "license_note": "Modellkarte: Dataset-Lizenz CC0 (Quelle: https://github.com/OHF-Voice/voice-datasets); Requires Piper 1.5 or higher.",
+      "source": "https://huggingface.co/rhasspy/piper-voices",
+      "revision": "496a42ec36e99a5b544de784a102fbbb35b9967d",
+      "requires": {
+        "gpu": false,
+        "notes": "CPU, kein NVIDIA-Treiber nötig. Requires Piper 1.5 or higher."
+      },
+      "capabilities": {
+        "streaming": "sentence",
+        "speed_control": true,
+        "gpu": false,
+        "voice_cloning": false,
+        "instruction_control": false,
+        "voice_design": false
+      },
+      "voices": [
+        {
+          "id": "joe",
+          "label": "Joe",
+          "language": "en"
+        }
+      ],
+      "piper": {
+        "voice": "joe",
+        "quality": "medium"
+      },
+      "files": [
+        {
+          "path": "models/piper/en_US-joe-medium.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/joe/medium/en_US-joe-medium.onnx",
+          "size": 63221984,
+          "sha256": "abf4b998e34045cbd00eaf050de2de620f81ded6eb8b85a24b022a1c2b3f08d2"
+        },
+        {
+          "path": "models/piper/en_US-joe-medium.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/joe/medium/en_US-joe-medium.onnx.json",
+          "size": 6284,
+          "sha256": "9b91a652090ffa8a49e36569afa9acc8ead2b3a22a950e8e6ca11914f3e85d56"
+        }
+      ]
+    },
+    {
+      "id": "piper-es-mx-claude",
+      "engine": "piper",
+      "name": "Piper – Claude (Spanisch (Mexiko), high)",
+      "description": "Schnelle lokale Sprachausgabe auf der CPU mit Piper (Spanisch (Mexiko), Qualität high, 22,05 kHz, Einzelstimme).",
+      "languages": [
+        "es"
+      ],
+      "license": "Stimmdataset laut Modellkarte: apache-2.0; Laufzeit piper-tts (piper1-gpl): GPL-3.0-or-later",
+      "license_note": "Modellkarte: Dataset-Lizenz apache-2.0 (Quelle: https://huggingface.co/spaces/HirCoir/Piper-TTS-Spanish); Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2).",
+      "source": "https://huggingface.co/rhasspy/piper-voices",
+      "revision": "496a42ec36e99a5b544de784a102fbbb35b9967d",
+      "requires": {
+        "gpu": false,
+        "notes": "CPU, kein NVIDIA-Treiber nötig. Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2)."
+      },
+      "capabilities": {
+        "streaming": "sentence",
+        "speed_control": true,
+        "gpu": false,
+        "voice_cloning": false,
+        "instruction_control": false,
+        "voice_design": false
+      },
+      "voices": [
+        {
+          "id": "claude",
+          "label": "Claude",
+          "language": "es"
+        }
+      ],
+      "piper": {
+        "voice": "claude",
+        "quality": "high"
+      },
+      "files": [
+        {
+          "path": "models/piper/es_MX-claude-high.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/es/es_MX/claude/high/es_MX-claude-high.onnx",
+          "size": 63122309,
+          "sha256": "3ef40a71ea63852cd8ab7e6fa7d2ecdcfa67a0b47c9c48e3f10e02ee02083ea0"
+        },
+        {
+          "path": "models/piper/es_MX-claude-high.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/es/es_MX/claude/high/es_MX-claude-high.onnx.json",
+          "size": 4963,
+          "sha256": "1afc81f703c0e4cb3b4d7c0dca096b8b54a98806807f0170cf5eb5557723c12d"
+        }
+      ]
+    },
+    {
+      "id": "piper-fr-siwis",
+      "engine": "piper",
+      "name": "Piper – Siwis (Französisch, medium)",
+      "description": "Schnelle lokale Sprachausgabe auf der CPU mit Piper (Französisch, Qualität medium, 22,05 kHz, Einzelstimme).",
+      "languages": [
+        "fr"
+      ],
+      "license": "Stimmdataset laut Modellkarte: CC-BY 4.0; Laufzeit piper-tts (piper1-gpl): GPL-3.0-or-later",
+      "license_note": "Modellkarte: Dataset-Lizenz CC-BY 4.0 (Quelle: https://datashare.is.ed.ac.uk/handle/10283/2353); Requires Piper 1.5 or higher. Namensnennung/Attribution gemäß CC-BY erforderlich.",
+      "source": "https://huggingface.co/rhasspy/piper-voices",
+      "revision": "496a42ec36e99a5b544de784a102fbbb35b9967d",
+      "requires": {
+        "gpu": false,
+        "notes": "CPU, kein NVIDIA-Treiber nötig. Requires Piper 1.5 or higher."
+      },
+      "capabilities": {
+        "streaming": "sentence",
+        "speed_control": true,
+        "gpu": false,
+        "voice_cloning": false,
+        "instruction_control": false,
+        "voice_design": false
+      },
+      "voices": [
+        {
+          "id": "siwis",
+          "label": "Siwis",
+          "language": "fr"
+        }
+      ],
+      "piper": {
+        "voice": "siwis",
+        "quality": "medium"
+      },
+      "files": [
+        {
+          "path": "models/piper/fr_FR-siwis-medium.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx",
+          "size": 63221984,
+          "sha256": "b1d946fd68d0347155fa59bce0a018924abbef3c1561181db45ca463d83963ef"
+        },
+        {
+          "path": "models/piper/fr_FR-siwis-medium.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx.json",
+          "size": 6369,
+          "sha256": "3b3efdbcdcae930c40d8255527170ec5c87bf05e510b67f53d75fd028df40f43"
+        }
+      ]
+    },
+    {
+      "id": "omnivoice-bf16",
+      "engine": "omnivoice",
+      "name": "OmniVoice (BF16, 646 Sprachen, Voice Cloning)",
+      "description": "Mehrsprachige Zero-Shot-Sprachausgabe (k2-fsa/OmniVoice) in quellgetreuer BF16-Präzision mit Voice Cloning und Stimm-Presets. Native omnivoice.cpp-Laufzeit (Vulkan/CPU), 24 kHz mono.",
+      "languages": [
+        "de",
+        "en",
+        "zh",
+        "ja",
+        "ko",
+        "fr",
+        "es",
+        "it",
+        "ru",
+        "pt",
+        "nl",
+        "pl",
+        "cs",
+        "da",
+        "sv",
+        "no",
+        "fi",
+        "hu",
+        "el",
+        "ar"
+      ],
+      "license": "CC-BY-NC 4.0 (OmniVoice-Gewichte, nichtkommerziell); Laufzeit omnivoice.cpp (MIT); Audio-Codec Higgs Audio v2 (Apache-2.0)",
+      "license_note": "Die GGUF-Konvertierung übernimmt die nichtkommerziellen Bedingungen (CC-BY-NC 4.0) der OmniVoice-Gewichte von k2-fsa/OmniVoice; der Upstream-Code ist Apache-2.0, die trainierten Gewichte sind wegen Auflagen der Trainingsdaten nichtkommerziell. Nur für private bzw. nichtkommerzielle Nutzung; vor Weitergabe selbst prüfen.",
+      "source": "https://huggingface.co/Serveurperso/OmniVoice-GGUF",
+      "revision": "017094167b5c9ed565a5076ac9b3b93c5ecf5c73",
+      "requires": {
+        "gpu": false,
+        "notes": "Höchste Präzision (source faithful), empfohlen ab 4 GB VRAM. Download ca. 1,60 GB. Vulkan-fähige GPU empfohlen (NVIDIA/AMD/Intel), CPU-Ausweichweg vorhanden."
+      },
+      "capabilities": {
+        "streaming": "chunked",
+        "speed_control": true,
+        "gpu": true,
+        "voice_cloning": true,
+        "instruction_control": false,
+        "voice_design": false
+      },
+      "omnivoice": {
+        "binary": "bin/omnivoice/omnivoice-tts-windows-x86_64.exe",
+        "server_binary": "bin/omnivoice/tts-server-windows-x86_64.exe",
+        "resident": true,
+        "base": "models/omnivoice/omnivoice-base-BF16.gguf",
+        "tokenizer": "models/omnivoice/omnivoice-tokenizer-BF16.gguf",
+        "languages": [
+          {
+            "code": "de",
+            "name": "German"
+          },
+          {
+            "code": "en",
+            "name": "English"
+          },
+          {
+            "code": "zh",
+            "name": "Chinese"
+          },
+          {
+            "code": "ja",
+            "name": "Japanese"
+          },
+          {
+            "code": "ko",
+            "name": "Korean"
+          },
+          {
+            "code": "fr",
+            "name": "French"
+          },
+          {
+            "code": "es",
+            "name": "Spanish"
+          },
+          {
+            "code": "it",
+            "name": "Italian"
+          },
+          {
+            "code": "ru",
+            "name": "Russian"
+          },
+          {
+            "code": "pt",
+            "name": "Portuguese"
+          },
+          {
+            "code": "nl",
+            "name": "nl"
+          },
+          {
+            "code": "pl",
+            "name": "pl"
+          },
+          {
+            "code": "cs",
+            "name": "cs"
+          },
+          {
+            "code": "da",
+            "name": "da"
+          },
+          {
+            "code": "sv",
+            "name": "sv"
+          },
+          {
+            "code": "no",
+            "name": "no"
+          },
+          {
+            "code": "fi",
+            "name": "fi"
+          },
+          {
+            "code": "hu",
+            "name": "hu"
+          },
+          {
+            "code": "el",
+            "name": "el"
+          },
+          {
+            "code": "ar",
+            "name": "Arabic"
+          }
+        ],
+        "voices": [
+          {
+            "id": "narrator_female",
+            "label": "Erzählerin (warm)",
+            "instruct": "female, middle-aged, low pitch",
+            "seed": 1101
+          },
+          {
+            "id": "narrator_male",
+            "label": "Erzähler (tief)",
+            "instruct": "male, middle-aged, low pitch",
+            "seed": 1102
+          },
+          {
+            "id": "anchor",
+            "label": "Nachrichten (klar)",
+            "instruct": "male, middle-aged, moderate pitch",
+            "seed": 1103
+          },
+          {
+            "id": "casual",
+            "label": "Locker (jung)",
+            "instruct": "young adult, moderate pitch",
+            "seed": 1104
+          },
+          {
+            "id": "energetic",
+            "label": "Lebhaft (jung)",
+            "instruct": "female, young adult, high pitch",
+            "seed": 1105
+          },
+          {
+            "id": "storyteller",
+            "label": "Märchen (warm)",
+            "instruct": "female, young adult, moderate pitch",
+            "seed": 1106
+          }
+        ]
+      },
+      "files": [
+        {
+          "path": "models/omnivoice/omnivoice-base-BF16.gguf",
+          "url": "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/017094167b5c9ed565a5076ac9b3b93c5ecf5c73/omnivoice-base-BF16.gguf",
+          "size": 1230624768,
+          "sha256": "c4d2e4e6506a88f9c9900621606470bca6a523c72819bf4a5e5dac80961075bf"
+        },
+        {
+          "path": "models/omnivoice/omnivoice-tokenizer-BF16.gguf",
+          "url": "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/017094167b5c9ed565a5076ac9b3b93c5ecf5c73/omnivoice-tokenizer-BF16.gguf",
+          "size": 373308160,
+          "sha256": "c2179e4cf528b19fea22a5be94c34c083877bb5fc28ac0245d2b4299a262dcec"
+        }
+      ],
+      "segmentation": {
+        "first_max_chars": 400,
+        "max_chars": 400
+      },
+      "playback_buffer_seconds": 12.0
+    },
+    {
+      "id": "omnivoice-q8",
+      "engine": "omnivoice",
+      "name": "OmniVoice (Q8_0, 646 Sprachen, Voice Cloning)",
+      "description": "Mehrsprachige Zero-Shot-Sprachausgabe (k2-fsa/OmniVoice) mit Voice Cloning und vorgefertigten Stimm-Presets – empfohlener Standard. Native omnivoice.cpp-Laufzeit (Vulkan/CPU), 24 kHz mono.",
+      "languages": [
+        "de",
+        "en",
+        "zh",
+        "ja",
+        "ko",
+        "fr",
+        "es",
+        "it",
+        "ru",
+        "pt",
+        "nl",
+        "pl",
+        "cs",
+        "da",
+        "sv",
+        "no",
+        "fi",
+        "hu",
+        "el",
+        "ar"
+      ],
+      "license": "CC-BY-NC 4.0 (OmniVoice-Gewichte, nichtkommerziell); Laufzeit omnivoice.cpp (MIT); Audio-Codec Higgs Audio v2 (Apache-2.0)",
+      "license_note": "Die GGUF-Konvertierung übernimmt die nichtkommerziellen Bedingungen (CC-BY-NC 4.0) der OmniVoice-Gewichte von k2-fsa/OmniVoice; der Upstream-Code ist Apache-2.0, die trainierten Gewichte sind wegen Auflagen der Trainingsdaten nichtkommerziell. Nur für private bzw. nichtkommerzielle Nutzung; vor Weitergabe selbst prüfen.",
+      "source": "https://huggingface.co/Serveurperso/OmniVoice-GGUF",
+      "revision": "017094167b5c9ed565a5076ac9b3b93c5ecf5c73",
+      "requires": {
+        "gpu": false,
+        "notes": "Empfohlener Standard (guter Kompromiss aus Qualität und Größe), ca. 945 MB Download, ca. 0,95 GB VRAM. Vulkan-fähige GPU empfohlen (NVIDIA/AMD/Intel), CPU-Ausweichweg vorhanden. Referenzstimmen benötigen ein Transkript (WAV/FLAC/OGG, 1–60 s)."
+      },
+      "capabilities": {
+        "streaming": "chunked",
+        "speed_control": true,
+        "gpu": true,
+        "voice_cloning": true,
+        "instruction_control": false,
+        "voice_design": false
+      },
+      "omnivoice": {
+        "binary": "bin/omnivoice/omnivoice-tts-windows-x86_64.exe",
+        "server_binary": "bin/omnivoice/tts-server-windows-x86_64.exe",
+        "resident": true,
+        "base": "models/omnivoice/omnivoice-base-Q8_0.gguf",
+        "tokenizer": "models/omnivoice/omnivoice-tokenizer-Q8_0.gguf",
+        "languages": [
+          {
+            "code": "de",
+            "name": "German"
+          },
+          {
+            "code": "en",
+            "name": "English"
+          },
+          {
+            "code": "zh",
+            "name": "Chinese"
+          },
+          {
+            "code": "ja",
+            "name": "Japanese"
+          },
+          {
+            "code": "ko",
+            "name": "Korean"
+          },
+          {
+            "code": "fr",
+            "name": "French"
+          },
+          {
+            "code": "es",
+            "name": "Spanish"
+          },
+          {
+            "code": "it",
+            "name": "Italian"
+          },
+          {
+            "code": "ru",
+            "name": "Russian"
+          },
+          {
+            "code": "pt",
+            "name": "Portuguese"
+          },
+          {
+            "code": "nl",
+            "name": "nl"
+          },
+          {
+            "code": "pl",
+            "name": "pl"
+          },
+          {
+            "code": "cs",
+            "name": "cs"
+          },
+          {
+            "code": "da",
+            "name": "da"
+          },
+          {
+            "code": "sv",
+            "name": "sv"
+          },
+          {
+            "code": "no",
+            "name": "no"
+          },
+          {
+            "code": "fi",
+            "name": "fi"
+          },
+          {
+            "code": "hu",
+            "name": "hu"
+          },
+          {
+            "code": "el",
+            "name": "el"
+          },
+          {
+            "code": "ar",
+            "name": "Arabic"
+          }
+        ],
+        "voices": [
+          {
+            "id": "narrator_female",
+            "label": "Erzählerin (warm)",
+            "instruct": "female, middle-aged, low pitch",
+            "seed": 1101
+          },
+          {
+            "id": "narrator_male",
+            "label": "Erzähler (tief)",
+            "instruct": "male, middle-aged, low pitch",
+            "seed": 1102
+          },
+          {
+            "id": "anchor",
+            "label": "Nachrichten (klar)",
+            "instruct": "male, middle-aged, moderate pitch",
+            "seed": 1103
+          },
+          {
+            "id": "casual",
+            "label": "Locker (jung)",
+            "instruct": "young adult, moderate pitch",
+            "seed": 1104
+          },
+          {
+            "id": "energetic",
+            "label": "Lebhaft (jung)",
+            "instruct": "female, young adult, high pitch",
+            "seed": 1105
+          },
+          {
+            "id": "storyteller",
+            "label": "Märchen (warm)",
+            "instruct": "female, young adult, moderate pitch",
+            "seed": 1106
+          }
+        ]
+      },
+      "files": [
+        {
+          "path": "models/omnivoice/omnivoice-base-Q8_0.gguf",
+          "url": "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/017094167b5c9ed565a5076ac9b3b93c5ecf5c73/omnivoice-base-Q8_0.gguf",
+          "size": 656395008,
+          "sha256": "2882d887921798aea13d45236556bdf8012842ab6f8cd2690943eead6289f298"
+        },
+        {
+          "path": "models/omnivoice/omnivoice-tokenizer-Q8_0.gguf",
+          "url": "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/017094167b5c9ed565a5076ac9b3b93c5ecf5c73/omnivoice-tokenizer-Q8_0.gguf",
+          "size": 288889600,
+          "sha256": "75204fa566a8e30984e7a1066da6557184c9fd099c8f1bc0cb5b9415edfec255"
+        }
+      ],
+      "segmentation": {
+        "first_max_chars": 400,
+        "max_chars": 400
+      },
+      "playback_buffer_seconds": 12.0
+    },
+    {
+      "id": "omnivoice-q4",
+      "engine": "omnivoice",
+      "name": "OmniVoice (Q4_K_M, 646 Sprachen, Voice Cloning)",
+      "description": "Kleinste OmniVoice-Variante (Q4_K_M) für wenig VRAM: mehrsprachige Zero-Shot-Sprachausgabe mit Voice Cloning und Stimm-Presets. Native omnivoice.cpp-Laufzeit (Vulkan/CPU), 24 kHz mono.",
+      "languages": [
+        "de",
+        "en",
+        "zh",
+        "ja",
+        "ko",
+        "fr",
+        "es",
+        "it",
+        "ru",
+        "pt",
+        "nl",
+        "pl",
+        "cs",
+        "da",
+        "sv",
+        "no",
+        "fi",
+        "hu",
+        "el",
+        "ar"
+      ],
+      "license": "CC-BY-NC 4.0 (OmniVoice-Gewichte, nichtkommerziell); Laufzeit omnivoice.cpp (MIT); Audio-Codec Higgs Audio v2 (Apache-2.0)",
+      "license_note": "Die GGUF-Konvertierung übernimmt die nichtkommerziellen Bedingungen (CC-BY-NC 4.0) der OmniVoice-Gewichte von k2-fsa/OmniVoice; der Upstream-Code ist Apache-2.0, die trainierten Gewichte sind wegen Auflagen der Trainingsdaten nichtkommerziell. Nur für private bzw. nichtkommerzielle Nutzung; vor Weitergabe selbst prüfen.",
+      "source": "https://huggingface.co/Serveurperso/OmniVoice-GGUF",
+      "revision": "017094167b5c9ed565a5076ac9b3b93c5ecf5c73",
+      "requires": {
+        "gpu": false,
+        "notes": "Kleinste Variante für wenig VRAM, ca. 659 MB Download, ca. 0,66 GB VRAM. Geringere Genauigkeit als Q8_0/BF16. Vulkan-fähige GPU empfohlen, CPU-Ausweichweg vorhanden."
+      },
+      "capabilities": {
+        "streaming": "chunked",
+        "speed_control": true,
+        "gpu": true,
+        "voice_cloning": true,
+        "instruction_control": false,
+        "voice_design": false
+      },
+      "omnivoice": {
+        "binary": "bin/omnivoice/omnivoice-tts-windows-x86_64.exe",
+        "server_binary": "bin/omnivoice/tts-server-windows-x86_64.exe",
+        "resident": true,
+        "base": "models/omnivoice/omnivoice-base-Q4_K_M.gguf",
+        "tokenizer": "models/omnivoice/omnivoice-tokenizer-Q4_K_M.gguf",
+        "languages": [
+          {
+            "code": "de",
+            "name": "German"
+          },
+          {
+            "code": "en",
+            "name": "English"
+          },
+          {
+            "code": "zh",
+            "name": "Chinese"
+          },
+          {
+            "code": "ja",
+            "name": "Japanese"
+          },
+          {
+            "code": "ko",
+            "name": "Korean"
+          },
+          {
+            "code": "fr",
+            "name": "French"
+          },
+          {
+            "code": "es",
+            "name": "Spanish"
+          },
+          {
+            "code": "it",
+            "name": "Italian"
+          },
+          {
+            "code": "ru",
+            "name": "Russian"
+          },
+          {
+            "code": "pt",
+            "name": "Portuguese"
+          },
+          {
+            "code": "nl",
+            "name": "nl"
+          },
+          {
+            "code": "pl",
+            "name": "pl"
+          },
+          {
+            "code": "cs",
+            "name": "cs"
+          },
+          {
+            "code": "da",
+            "name": "da"
+          },
+          {
+            "code": "sv",
+            "name": "sv"
+          },
+          {
+            "code": "no",
+            "name": "no"
+          },
+          {
+            "code": "fi",
+            "name": "fi"
+          },
+          {
+            "code": "hu",
+            "name": "hu"
+          },
+          {
+            "code": "el",
+            "name": "el"
+          },
+          {
+            "code": "ar",
+            "name": "Arabic"
+          }
+        ],
+        "voices": [
+          {
+            "id": "narrator_female",
+            "label": "Erzählerin (warm)",
+            "instruct": "female, middle-aged, low pitch",
+            "seed": 1101
+          },
+          {
+            "id": "narrator_male",
+            "label": "Erzähler (tief)",
+            "instruct": "male, middle-aged, low pitch",
+            "seed": 1102
+          },
+          {
+            "id": "anchor",
+            "label": "Nachrichten (klar)",
+            "instruct": "male, middle-aged, moderate pitch",
+            "seed": 1103
+          },
+          {
+            "id": "casual",
+            "label": "Locker (jung)",
+            "instruct": "young adult, moderate pitch",
+            "seed": 1104
+          },
+          {
+            "id": "energetic",
+            "label": "Lebhaft (jung)",
+            "instruct": "female, young adult, high pitch",
+            "seed": 1105
+          },
+          {
+            "id": "storyteller",
+            "label": "Märchen (warm)",
+            "instruct": "female, young adult, moderate pitch",
+            "seed": 1106
+          }
+        ]
+      },
+      "files": [
+        {
+          "path": "models/omnivoice/omnivoice-base-Q4_K_M.gguf",
+          "url": "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/017094167b5c9ed565a5076ac9b3b93c5ecf5c73/omnivoice-base-Q4_K_M.gguf",
+          "size": 407485216,
+          "sha256": "4836ba5affcb83c04d08b3e96b6e48ac839947ee3864188739807b68e0e159c6"
+        },
+        {
+          "path": "models/omnivoice/omnivoice-tokenizer-Q4_K_M.gguf",
+          "url": "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/017094167b5c9ed565a5076ac9b3b93c5ecf5c73/omnivoice-tokenizer-Q4_K_M.gguf",
+          "size": 252474112,
+          "sha256": "988fc32bc699bce361c44e9af8383be9811960441f293eb5ab4ec6bf6386378d"
+        }
+      ],
+      "segmentation": {
+        "first_max_chars": 400,
+        "max_chars": 400
+      },
+      "playback_buffer_seconds": 12.0
+    },
+    {
+      "id": "omnivoice-f32",
+      "engine": "omnivoice",
+      "name": "OmniVoice (F32, 646 Sprachen, Voice Cloning)",
+      "description": "Referenz-/Debug-Variante von OmniVoice in voller F32-Präzision. Kein Qualitätsgewinn gegenüber BF16, aber deutlich größer. Native omnivoice.cpp-Laufzeit (Vulkan/CPU), 24 kHz mono.",
+      "languages": [
+        "de",
+        "en",
+        "zh",
+        "ja",
+        "ko",
+        "fr",
+        "es",
+        "it",
+        "ru",
+        "pt",
+        "nl",
+        "pl",
+        "cs",
+        "da",
+        "sv",
+        "no",
+        "fi",
+        "hu",
+        "el",
+        "ar"
+      ],
+      "license": "CC-BY-NC 4.0 (OmniVoice-Gewichte, nichtkommerziell); Laufzeit omnivoice.cpp (MIT); Audio-Codec Higgs Audio v2 (Apache-2.0)",
+      "license_note": "Die GGUF-Konvertierung übernimmt die nichtkommerziellen Bedingungen (CC-BY-NC 4.0) der OmniVoice-Gewichte von k2-fsa/OmniVoice; der Upstream-Code ist Apache-2.0, die trainierten Gewichte sind wegen Auflagen der Trainingsdaten nichtkommerziell. Nur für private bzw. nichtkommerzielle Nutzung; vor Weitergabe selbst prüfen.",
+      "source": "https://huggingface.co/Serveurperso/OmniVoice-GGUF",
+      "revision": "017094167b5c9ed565a5076ac9b3b93c5ecf5c73",
+      "requires": {
+        "gpu": false,
+        "notes": "Referenz, Debug und Konvertierung – ca. 3,19 GB Download, ca. 3,2 GB VRAM; für den normalen Einsatz BF16 oder Q8_0 wählen. Vulkan-fähige GPU empfohlen."
+      },
+      "capabilities": {
+        "streaming": "chunked",
+        "speed_control": true,
+        "gpu": true,
+        "voice_cloning": true,
+        "instruction_control": false,
+        "voice_design": false
+      },
+      "omnivoice": {
+        "binary": "bin/omnivoice/omnivoice-tts-windows-x86_64.exe",
+        "server_binary": "bin/omnivoice/tts-server-windows-x86_64.exe",
+        "resident": true,
+        "base": "models/omnivoice/omnivoice-base-F32.gguf",
+        "tokenizer": "models/omnivoice/omnivoice-tokenizer-F32.gguf",
+        "languages": [
+          {
+            "code": "de",
+            "name": "German"
+          },
+          {
+            "code": "en",
+            "name": "English"
+          },
+          {
+            "code": "zh",
+            "name": "Chinese"
+          },
+          {
+            "code": "ja",
+            "name": "Japanese"
+          },
+          {
+            "code": "ko",
+            "name": "Korean"
+          },
+          {
+            "code": "fr",
+            "name": "French"
+          },
+          {
+            "code": "es",
+            "name": "Spanish"
+          },
+          {
+            "code": "it",
+            "name": "Italian"
+          },
+          {
+            "code": "ru",
+            "name": "Russian"
+          },
+          {
+            "code": "pt",
+            "name": "Portuguese"
+          },
+          {
+            "code": "nl",
+            "name": "nl"
+          },
+          {
+            "code": "pl",
+            "name": "pl"
+          },
+          {
+            "code": "cs",
+            "name": "cs"
+          },
+          {
+            "code": "da",
+            "name": "da"
+          },
+          {
+            "code": "sv",
+            "name": "sv"
+          },
+          {
+            "code": "no",
+            "name": "no"
+          },
+          {
+            "code": "fi",
+            "name": "fi"
+          },
+          {
+            "code": "hu",
+            "name": "hu"
+          },
+          {
+            "code": "el",
+            "name": "el"
+          },
+          {
+            "code": "ar",
+            "name": "Arabic"
+          }
+        ],
+        "voices": [
+          {
+            "id": "narrator_female",
+            "label": "Erzählerin (warm)",
+            "instruct": "female, middle-aged, low pitch",
+            "seed": 1101
+          },
+          {
+            "id": "narrator_male",
+            "label": "Erzähler (tief)",
+            "instruct": "male, middle-aged, low pitch",
+            "seed": 1102
+          },
+          {
+            "id": "anchor",
+            "label": "Nachrichten (klar)",
+            "instruct": "male, middle-aged, moderate pitch",
+            "seed": 1103
+          },
+          {
+            "id": "casual",
+            "label": "Locker (jung)",
+            "instruct": "young adult, moderate pitch",
+            "seed": 1104
+          },
+          {
+            "id": "energetic",
+            "label": "Lebhaft (jung)",
+            "instruct": "female, young adult, high pitch",
+            "seed": 1105
+          },
+          {
+            "id": "storyteller",
+            "label": "Märchen (warm)",
+            "instruct": "female, young adult, moderate pitch",
+            "seed": 1106
+          }
+        ]
+      },
+      "files": [
+        {
+          "path": "models/omnivoice/omnivoice-base-F32.gguf",
+          "url": "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/017094167b5c9ed565a5076ac9b3b93c5ecf5c73/omnivoice-base-F32.gguf",
+          "size": 2455648160,
+          "sha256": "29d95c52692e701218b823ed63519f7d3bbf8e613bca399b7412e918784155c5"
+        },
+        {
+          "path": "models/omnivoice/omnivoice-tokenizer-F32.gguf",
+          "url": "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/017094167b5c9ed565a5076ac9b3b93c5ecf5c73/omnivoice-tokenizer-F32.gguf",
+          "size": 734300704,
+          "sha256": "83820c6316da023076af7c1d06de5e38dcd09ae9f42203675bf8b3bd9a58e330"
+        }
+      ],
+      "segmentation": {
+        "first_max_chars": 400,
+        "max_chars": 400
+      },
+      "playback_buffer_seconds": 12.0
+    }
+  ]
+}

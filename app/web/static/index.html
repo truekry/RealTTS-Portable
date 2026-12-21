@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="app-token" content="__APP_TOKEN__">
+  <meta name="app-mode" content="__APP_MODE__">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="RealTTS Portable – natural multilingual reading, local and offline.">
+  <title>RealTTS Portable</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div id="authGate" class="auth-gate" hidden>
+    <form id="authForm" class="auth-card" autocomplete="off">
+      <div class="auth-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/><circle cx="12" cy="15.8" r="1.3"/></svg>
+      </div>
+      <h2 data-i18n="auth.title">Access protected</h2>
+      <p class="auth-desc" data-i18n="auth.desc">This RealTTS instance runs in server mode. Please enter the access token. It is shown in the server console or in config/access_token.txt.</p>
+      <label class="sr-only" for="authToken" data-i18n="auth.token">Access token</label>
+      <input id="authToken" type="password" placeholder="Access token" autocomplete="off" required>
+      <p id="authError" class="auth-error" role="alert" hidden></p>
+      <button class="btn primary" type="submit" data-i18n="auth.login">Sign in</button>
+    </form>
+  </div>
+
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <path d="M4 10v4"/><path d="M8 6v12"/><path d="M12 3v18"/><path d="M16 7v10"/><path d="M20 10v4"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>RealTTS <span>Portable</span></h1>
+          <p data-i18n="brand.sub">Natural reading – local, offline, no account</p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <div id="gpuPill" class="pill" title="">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="gpuText">Checking hardware …</span>
+        </div>
+        <button id="themeToggle" class="icon-btn" type="button" aria-label="Toggle color theme" title="Toggle light/dark">
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a6.6 6.6 0 0 0 9.8 9.8z"/></svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
+        <button id="shutdownBtn" class="btn ghost small" type="button" title="Shut down server and application" data-i18n="header.shutdown">Quit</button>
+      </div>
+    </header>
+
+    <div id="errorBanner" class="banner" role="alert" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 2.6 17.1A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.9L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
+      <span id="errorText"></span>
+      <button id="dismissError" class="icon-btn small" type="button" aria-label="Hide error" title="Hide">×</button>
+    </div>
+
+    <div class="workspace">
+      <nav class="tab-bar" role="tablist" aria-label="Main navigation">
+        <button class="tab-btn active" type="button" role="tab" id="tabBtnRead" data-tab="read" aria-selected="true" aria-controls="tab-read">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/></svg>
+          <span data-i18n="nav.read">Read aloud</span>
+        </button>
+        <button class="tab-btn" type="button" role="tab" id="tabBtnVoices" data-tab="voices" aria-selected="false" aria-controls="tab-voices">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M12 18v3M4.2 7.5l2.6 1.5M17.2 15l2.6 1.5M4.2 16.5l2.6-1.5M17.2 9l2.6-1.5"/><circle cx="12" cy="12" r="3.2"/></svg>
+          <span data-i18n="nav.voices">Clone &amp; Design</span>
+        </button>
+        <button class="tab-btn" type="button" role="tab" id="tabBtnSettings" data-tab="settings" aria-selected="false" aria-controls="tab-settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.7 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.7h.05A1.7 1.7 0 0 0 10.08 3.14V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.3 9v.05a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.02z"/></svg>
+          <span data-i18n="nav.settings">Settings</span>
+        </button>
+      </nav>
+
+      <div class="tab-content">
+        <!-- ===================== READ TAB ===================== -->
+        <div class="tab-panel" id="tab-read" role="tabpanel" aria-labelledby="tabBtnRead">
+          <main class="layout">
+            <aside class="sidebar card" aria-label="Model library">
+              <div class="sidebar-head">
+                <h2 data-i18n="library.title">Model library</h2>
+                <p id="librarySummary" class="muted small">Loading models …</p>
+              </div>
+              <div class="search">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>
+                <input id="modelSearch" type="search" placeholder="Search models …" data-i18n-placeholder="library.search" aria-label="Search models" autocomplete="off">
+              </div>
+              <div class="chips" role="group" aria-label="Filter models">
+                <button class="chip active" type="button" data-filter="all" data-i18n="filter.all">All</button>
+                <button class="chip" type="button" data-filter="installed" data-i18n="filter.installed">Installed</button>
+                <button class="chip" type="button" data-filter="gpu" data-i18n="filter.gpu">GPU (Qwen/OmniVoice)</button>
+                <button class="chip" type="button" data-filter="piper" data-i18n="filter.piper">Piper (CPU)</button>
+                <button class="chip" type="button" data-filter="cloning" data-i18n="filter.cloning">Voice Cloning</button>
+              </div>
+              <div id="modelList" class="model-list" role="listbox" aria-label="Available models"></div>
+              <div class="list-meta">
+                <span id="visibleCount" class="small muted"></span>
+                <span class="small muted list-keys">↑↓ · /</span>
+              </div>
+
+              <div class="selected-model">
+                <button id="detailToggle" class="detail-toggle" type="button" aria-expanded="false" aria-controls="modelDetail">
+                  <span id="detailToggleLabel">Show details &amp; license</span>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+                <div id="modelDetail" class="model-detail" hidden>
+                  <p>Select a model on the left to see details and actions.</p>
+                </div>
+                <div id="taskBox" class="task-box" hidden>
+                  <div class="task-head">
+                    <span id="taskLabel" class="small"></span>
+                    <span id="taskPercent" class="small muted"></span>
+                  </div>
+                  <div class="progress" role="progressbar" aria-labelledby="taskLabel" aria-valuemin="0" aria-valuemax="100" id="taskProgress">
+                    <div id="taskBar" class="progress-bar"></div>
+                  </div>
+                  <button id="cancelBtn" class="btn ghost small danger" type="button" data-i18n="model.cancel">Cancel download</button>
+                </div>
+                <div class="model-actions">
+                  <button id="downloadBtn" class="btn primary" type="button" data-i18n="model.download">Download</button>
+                  <button id="activateBtn" class="btn" type="button" data-i18n="model.activate">Load as active</button>
+                  <button id="verifyBtn" class="btn ghost" type="button" data-i18n="model.verify">Verify</button>
+                  <button id="deleteBtn" class="btn ghost danger" type="button" data-i18n="model.delete">Delete</button>
+                </div>
+                <p id="verifyNote" class="small muted" hidden></p>
+              </div>
+            </aside>
+
+            <section class="reader" aria-label="Read aloud">
+              <div class="card now-card">
+                <div class="now-row">
+                  <div class="now-main">
+                    <span class="eyebrow" data-i18n="reader.active">Active model</span>
+                    <div class="now-title">
+                      <span id="activeModelName">No active model</span>
+                      <span id="engineBadge" class="badge" hidden></span>
+                    </div>
+                    <p class="state-line">
+                      <span id="stateDot" class="state-dot" data-state="idle" aria-hidden="true"></span>
+                      <span id="stateText" aria-live="polite">Ready</span>
+                    </p>
+                  </div>
+                  <div class="metrics" aria-label="Last playback metrics">
+                    <div class="metric"><span class="metric-label" data-i18n="metric.first">First tone</span><span class="metric-value" id="metricFirst">–</span></div>
+                    <div class="metric"><span class="metric-label" data-i18n="metric.total">Total</span><span class="metric-value" id="metricTotal">–</span></div>
+                    <div class="metric"><span class="metric-label" data-i18n="metric.audio">Audio</span><span class="metric-value" id="metricAudio">–</span></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card editor-card">
+                <label for="textInput" class="sr-only" data-i18n="editor.label">Text to read</label>
+                <textarea id="textInput" class="text-input" rows="8" placeholder="Type or paste the text you want to read aloud …" data-i18n-placeholder="editor.placeholder" spellcheck="false"></textarea>
+                <div class="editor-foot">
+                  <span id="charCount" class="small muted">0 characters</span>
+                  <span class="small muted key-hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd> <span data-i18n="editor.shortcutRead">= Read</span> · <kbd>Esc</kbd> <span data-i18n="editor.shortcutStop">= Stop</span></span>
+                </div>
+                <div class="transport">
+                  <button id="speakBtn" class="btn primary big" type="button">
+                    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.8v14.4a1 1 0 0 0 1.5.86l11.6-7.2a1 1 0 0 0 0-1.72L8.5 3.94A1 1 0 0 0 7 4.8z"/></svg>
+                    <span data-i18n="transport.read">Read aloud</span>
+                  </button>
+                  <button id="pauseBtn" class="btn big" type="button" disabled>
+                    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4.4" height="14" rx="1.2"/><rect x="13.6" y="5" width="4.4" height="14" rx="1.2"/></svg>
+                    <span id="pauseLabel" data-i18n="transport.pause">Pause</span>
+                  </button>
+                  <button id="stopBtn" class="btn big ghost danger" type="button" disabled>
+                    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" rx="2.4"/></svg>
+                    <span data-i18n="transport.stop">Stop</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="card options-card">
+                <div class="options-grid">
+                  <div class="field" id="languageField">
+                    <label for="languageSelect" data-i18n="options.language">Language</label>
+                    <select id="languageSelect" aria-label="Select language"></select>
+                  </div>
+                  <div class="option-stack">
+                    <div class="field" id="voiceField">
+                      <label for="voiceSelect" data-i18n="options.voice">Voice</label>
+                      <select id="voiceSelect" aria-label="Select voice"></select>
+                    </div>
+                    <div class="field" id="speedField">
+                      <label for="speedSlider"><span data-i18n="options.speed">Speaking speed</span> <output id="speedValue" for="speedSlider">1.00×</output></label>
+                      <input id="speedSlider" type="range" min="50" max="200" step="5" value="100" aria-label="Speaking speed">
+                    </div>
+                    <div class="field" id="volumeField">
+                      <label for="volumeSlider"><span data-i18n="options.volume">Volume</span> <output id="volumeValue" for="volumeSlider">80 %</output></label>
+                      <input id="volumeSlider" type="range" min="0" max="100" step="5" value="80" aria-label="Volume">
+                    </div>
+                  </div>
+                </div>
+                <div id="instructField" class="field instruct-field" hidden>
+                  <label for="instructInput"><span id="instructLabel">Voice style (optional)</span><span id="instructRequired" class="required" hidden>* required</span></label>
+                  <textarea id="instructInput" rows="2" maxlength="600" placeholder=""></textarea>
+                  <div id="instructExamples" class="examples" aria-label="Example instructions"></div>
+                  <p id="instructState" class="instruct-state small" aria-live="polite" hidden></p>
+                  <p id="instructHint" class="small muted"></p>
+                </div>
+              </div>
+            </section>
+          </main>
+        </div>
+
+        <!-- ===================== CLONE & DESIGN TAB ===================== -->
+        <div class="tab-panel" id="tab-voices" role="tabpanel" aria-labelledby="tabBtnVoices" hidden>
+          <div class="studio-wrap">
+            <section class="card studio-card" id="cloneField">
+              <div class="studio-head">
+                <div>
+                  <h2 data-i18n="clone.title">Voice cloning</h2>
+                  <p class="small muted" data-i18n="clone.desc">Upload a short, clean recording (1–60 s, WAV/FLAC/OGG). A transcript is optional for Qwen and required for OmniVoice.</p>
+                </div>
+                <div class="studio-actions">
+                  <button id="cloneImportBtn" class="btn small" type="button" data-i18n="clone.import">Import voice</button>
+                  <input id="cloneImportFile" type="file" accept=".json,application/json" hidden>
+                </div>
+              </div>
+              <div id="cloneList" class="clone-list"></div>
+              <form id="cloneForm" class="clone-form" autocomplete="off">
+                <div class="field">
+                  <label for="cloneName" data-i18n="clone.name">Voice name</label>
+                  <input id="cloneName" type="text" maxlength="40" placeholder="e.g. My narration voice" data-i18n-placeholder="clone.namePlaceholder" required>
+                </div>
+                <div class="field">
+                  <label for="cloneTranscript" data-i18n="clone.transcript">Transcript (required for OmniVoice)</label>
+                  <input id="cloneTranscript" type="text" maxlength="2000" placeholder="Exact spoken text of the recording" data-i18n-placeholder="clone.transcriptPlaceholder">
+                </div>
+                <div class="field">
+                  <label for="cloneFile" data-i18n="clone.file">Audio file</label>
+                  <input id="cloneFile" type="file" accept=".wav,.flac,.ogg,audio/wav,audio/flac,audio/ogg" required>
+                </div>
+                <button id="cloneUploadBtn" class="btn primary" type="submit" data-i18n="clone.upload">Upload reference voice</button>
+              </form>
+              <p id="cloneNote" class="small muted"></p>
+            </section>
+
+            <section class="card studio-card" id="designStudio">
+              <div class="studio-head">
+                <div>
+                  <h2 data-i18n="design.title">Voice design</h2>
+                  <p id="designModelNote" class="small muted"></p>
+                </div>
+              </div>
+
+              <div id="omniBuilder">
+                <div class="studio-subhead">
+                  <h3 data-i18n="design.startingPoints">Starting points</h3>
+                  <p class="small muted" data-i18n="design.startingHint">Pick a starting point and fine-tune the details below.</p>
+                </div>
+                <div id="designStarters" class="starter-grid"></div>
+
+                <div class="studio-grid">
+                  <div class="field">
+                    <label for="designGender" data-i18n="design.gender">Gender</label>
+                    <select id="designGender"></select>
+                  </div>
+                  <div class="field">
+                    <label for="designAge" data-i18n="design.age">Age</label>
+                    <select id="designAge"></select>
+                  </div>
+                  <div class="field">
+                    <label for="designPitch" data-i18n="design.pitch">Pitch</label>
+                    <select id="designPitch"></select>
+                  </div>
+                  <div class="field">
+                    <label for="designStyle" data-i18n="design.style">Style</label>
+                    <select id="designStyle"></select>
+                  </div>
+                  <div class="field">
+                    <label for="designAccent" data-i18n="design.accent">English accent</label>
+                    <select id="designAccent"></select>
+                  </div>
+                  <div class="field">
+                    <label for="designDialect" data-i18n="design.dialect">Chinese dialect</label>
+                    <select id="designDialect"></select>
+                  </div>
+                </div>
+                <p class="small muted"><span data-i18n="design.tags">Voice tags:</span> <code id="designTagsPreview">–</code></p>
+
+                <form id="profileForm" class="profile-form" autocomplete="off">
+                  <div class="field">
+                    <label for="profileName" data-i18n="design.profileName">Profile name</label>
+                    <input id="profileName" type="text" maxlength="40" placeholder="e.g. Warm narrator" data-i18n-placeholder="design.profileNamePlaceholder" required>
+                  </div>
+                  <div class="field">
+                    <label for="profileSpeed"><span data-i18n="design.defaultSpeed">Default speaking speed</span> <output id="profileSpeedValue" for="profileSpeed">1.00×</output></label>
+                    <input id="profileSpeed" type="range" min="50" max="200" step="5" value="100">
+                  </div>
+                  <button id="profileSaveBtn" class="btn primary" type="submit" data-i18n="design.saveProfile">Save as voice profile</button>
+                </form>
+              </div>
+
+              <div id="designProse" hidden>
+                <div class="field">
+                  <label for="designInstruction" data-i18n="design.description">Describe the voice</label>
+                  <textarea id="designInstruction" rows="3" maxlength="600" placeholder="e.g. A warm, friendly female voice, calm and clear." data-i18n-placeholder="design.descriptionPlaceholder"></textarea>
+                </div>
+                <form id="designForm" class="profile-form" autocomplete="off">
+                  <div class="field">
+                    <label for="designName" data-i18n="design.profileName">Profile name</label>
+                    <input id="designName" type="text" maxlength="40" placeholder="e.g. Warm narrator" data-i18n-placeholder="design.profileNamePlaceholder" required>
+                  </div>
+                  <button id="designSaveBtn" class="btn primary" type="submit" data-i18n="design.saveProfile">Save as voice profile</button>
+                </form>
+              </div>
+
+              <div class="saved-profiles">
+                <div class="studio-subhead">
+                  <h3 data-i18n="design.savedProfiles">Saved profiles</h3>
+                  <span id="designHint" class="small muted"></span>
+                </div>
+                <div id="designList" class="design-list"></div>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- ===================== SETTINGS TAB ===================== -->
+        <div class="tab-panel" id="tab-settings" role="tabpanel" aria-labelledby="tabBtnSettings" hidden>
+          <div class="studio-wrap">
+            <section class="card settings-card">
+              <h2 data-i18n="settings.title">Settings</h2>
+              <div class="field">
+                <label for="uiLangSelect" data-i18n="settings.language">Interface language</label>
+                <select id="uiLangSelect">
+                  <option value="en">English</option>
+                  <option value="de">Deutsch</option>
+                </select>
+              </div>
+              <div class="field">
+                <label class="toggle-label" for="prebufferToggle">
+                  <input id="prebufferToggle" type="checkbox" checked>
+                  <span data-i18n="settings.prebuffer">Playback buffer (OmniVoice)</span>
+                </label>
+                <p class="small muted" data-i18n="settings.prebufferHint">Delays playback start by about 4 s of audio so the next sentences are ready without pauses.</p>
+              </div>
+              <p class="small muted" data-i18n="settings.storageNote">Interface settings are stored in this browser. Generated voices (clones and profiles) are stored on the server in the portable folder.</p>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <footer class="footer">
+      <span id="statusText" class="status-text" aria-live="polite">Connecting to local server …</span>
+      <span class="muted small">v__APP_VERSION__ · <span data-i18n="footer.note">Single-user app · Audio in browser (client) · no telemetry</span></span>
+    </footer>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
