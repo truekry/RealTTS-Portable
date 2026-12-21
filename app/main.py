@@ -45,6 +45,74 @@ def _setup_logging() -> None:
     )
 
 
+def _instance_lock_path(root: Path | None = None) -> Path:
+    base = Path(root) if root is not None else APP_DIR.parent
+    return base / "cache" / "realtts.lock"
+
+
+class InstanceLock:
+    """Einzelinstanz-Sperre auf eine Datei im Portable-Ordner.
+
+    Das Betriebssystem gibt die Sperre beim Prozessende (auch bei Absturz) frei.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._handle = None
+
+    def acquire(self) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(self.path, "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return False
+        self._handle = handle
+        return True
+
+    def release(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            handle.close()
+
+
+def _bind_server(create_server, service, *, host: str, port: int, token: str, server_mode: bool):
+    """Webserver binden. Ein belegter fester Port ist ein Fehler, kein Ausweichport."""
+    try:
+        return create_server(service, host=host, port=port, token=token, server_mode=server_mode)
+    except OSError as exc:
+        if port == 0:
+            raise OSError(f"Der Webserver konnte an {host} nicht gebunden werden: {exc}") from exc
+        raise OSError(
+            f"Der Webserver konnte nicht an {host}:{port} gebunden werden: {exc} "
+            f"Port {port} ist belegt oder nicht verfügbar. Bitte das andere Programm beenden "
+            "oder in config\\config.yaml einen anderen 'port' eintragen."
+        ) from exc
+
+
 def _token_url(base_url: str, token: str) -> str:
     """Login-Adresse mit URL-kodiertem Token (Sonderzeichen wie &, #, ?, Leerzeichen, Umlaute)."""
     return f"{base_url}?token={urllib.parse.quote(str(token or ''), safe='')}"
@@ -88,6 +156,16 @@ def main() -> int:
 
     logging.info("%s %s startet (Python %s, %s)", APP_NAME, VERSION, sys.version.split()[0], sys.executable)
 
+    lock = InstanceLock(_instance_lock_path())
+    if not lock.acquire():
+        message = (
+            f"[{APP_NAME}] RealTTS Portable läuft bereits in diesem Ordner. "
+            "Bitte zuerst das andere Fenster (Start.bat) schließen, bevor eine zweite Instanz gestartet wird."
+        )
+        logging.warning("Start abgebrochen: %s", message)
+        print(f"\n{message}\n", file=sys.stderr, flush=True)
+        return 1
+
     # Import engine modules before the server/browser starts so the first model load does not
     # stall on DLL or bytecode imports (the HTTP server runs in separate threads).
     import importlib
@@ -109,6 +187,7 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         logging.exception("Startfehler")
         print(f"\n[{APP_NAME}] Startfehler: {exc}\nDetails stehen in logs\\app.log.", file=sys.stderr, flush=True)
+        lock.release()
         return 1
 
     # First Piper phonemize per espeak voice costs ~0.3 s and holds the GIL; warm up known voices
@@ -145,27 +224,14 @@ def main() -> int:
     server_mode = bool(config.server_mode)
     bind_host = (config.bind if server_mode else "127.0.0.1") or "127.0.0.1"
     try:
-        server = create_server(service, host=bind_host, port=config.port,
-                               token=config.access_token, server_mode=server_mode)
+        server = _bind_server(create_server, service, host=bind_host, port=config.port,
+                              token=config.access_token, server_mode=server_mode)
     except OSError as exc:
-        if config.port != 0:
-            logging.warning("Adresse %s:%s nicht verfügbar (%s) – wähle einen freien Port.",
-                            bind_host, config.port, exc)
-            try:
-                server = create_server(service, host=bind_host, port=0,
-                                       token=config.access_token, server_mode=server_mode)
-            except OSError as exc2:
-                logging.exception("Server konnte nicht gestartet werden")
-                print(f"\n[{APP_NAME}] Der Webserver konnte nicht an {bind_host} gebunden werden: {exc2}\n"
-                      "Bitte in config\\config.yaml 'bind' und 'port' prüfen.", file=sys.stderr, flush=True)
-                service.shutdown()
-                return 1
-        else:
-            logging.exception("Server konnte nicht gestartet werden")
-            print(f"\n[{APP_NAME}] Der Webserver konnte nicht an {bind_host} gebunden werden: {exc}\n"
-                  "Bitte in config\\config.yaml 'bind' und 'port' prüfen.", file=sys.stderr, flush=True)
-            service.shutdown()
-            return 1
+        logging.exception("Server konnte nicht gestartet werden")
+        print(f"\n[{APP_NAME}] {exc}", file=sys.stderr, flush=True)
+        service.shutdown()
+        lock.release()
+        return 1
 
     port = server.server_address[1]
     local_host = _local_host(bind_host) if server_mode else "127.0.0.1"
@@ -217,6 +283,7 @@ def main() -> int:
         service.shutdown()
         server.shutdown()
         server.server_close()
+        lock.release()
         logging.info("%s beendet.", APP_NAME)
     return 0
 

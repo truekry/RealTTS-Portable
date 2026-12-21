@@ -52,7 +52,7 @@ OmniVoice Q8_0 is the recommended default; BF16 offers higher precision, Q4_K_M 
 ## Quick start
 
 1. Extract or clone this folder to a writable location.
-2. Double-click `Start.bat`. A console window shows the local address (default `http://127.0.0.1:8765/`) and opens it in the default browser. Keep the console window open while using the app.
+2. Double-click `Start.bat`. A console window shows the local address (default `http://127.0.0.1:8765/`) and opens it in the default browser. Keep the console window open while using the app. Only one instance can run per portable folder: a second `Start.bat` reports that RealTTS is already running and exits instead of starting a second server; if the configured port is busy, the start fails with a message instead of silently choosing another port (only `port: 0` in `config/config.yaml` selects a free port automatically).
 3. In **Read aloud**, select a model in the Model Library, click **Download**, and then **Load as active**.
 4. Choose language and voice, enter text, and click **Read aloud**.
 5. Use the **Clone & Design** tab to add reference voices or create voice profiles, and **Settings** to switch the interface language or toggle the playback buffer.
@@ -67,13 +67,16 @@ Close RealTTS Portable, then double-click `Update.bat` (or run `Update.bat --che
 
 - Queries the latest commit on `main` of `https://github.com/truekry/RealTTS-Portable` and compares it with the local `.realtts-commit` marker via the GitHub compare API.
 - **Strictly newer only:** updates are installed only when GitHub `main` is a newer descendant of the local commit (`status: ahead`). If the remote is the same, older (`behind`), or history diverged, or the marker is missing/invalid, nothing is downloaded and no files are overwritten.
-- **Minimal download:** only files changed between the local commit and the remote commit that are part of the managed source scope (`app/`, `bin/`, `tests/`, `config/models.json`, `README.md`, `Start.bat`, `LICENSE`) are downloaded individually from `raw.githubusercontent.com`. Unchanged files are never downloaded, removed upstream files are deleted, and all downloads are staged before any file is replaced.
-- Preserves `config/config.yaml`, `config/settings.json`, `config/access_token.txt`, `voices/`, `models/`, `logs/`, `cache/`, `python_embeded/`, and `.git/`.
+- **Minimal download:** only files changed between the local commit and the remote commit that are part of the managed source scope (`app/`, `bin/`, `tests/`, `config/models.json`, `config/config.yaml`, `README.md`, `Start.bat`, `Update.bat`, `package_release.py`, `LICENSE`) are downloaded individually from `raw.githubusercontent.com`. Unchanged files are never downloaded, removed upstream files are deleted, and all downloads are staged before any file is replaced.
+- **Config preservation:** `config/config.yaml` is only installed when it does not exist locally; an existing `config.yaml` is always skipped so local settings are never overwritten by an update.
+- **Safe rollback:** if applying a file fails, all changed files are rolled back best-effort (files already matching their backup are skipped, newly created files are removed again, and the marker is restored). If a file cannot be restored (for example because it is locked), the remaining files are still processed and the backup folder under `cache/update-*/backup` is kept and named in the error message instead of being deleted.
+- **Self-update:** the updater also replaces `Update.bat` and adds `package_release.py`. `Update.bat` replaces itself while running: the current updater window finishes with the old lines, and the next `Update.bat` run uses the new version. If Windows blocks replacing the running batch file, the update reports an error and rolls back.
+- Preserves user data: `config/settings.json`, `config/access_token.txt`, `voices/`, `models/`, `logs/`, `cache/`, `python_embeded/`, and `.git/`.
 - Requires an internet connection; `--check` only reports the remote commit and the list of changed managed files and never modifies files.
 
 ### Creating a clean release package
 
-Do not zip the release folder directly: after the first start it contains local runtime data such as `config/access_token.txt`, `config/settings.json`, `logs/`, saved voices in `voices/`, and downloaded models in `models/`.
+Do not copy or zip the working/release folder directly; a clean release must be built with `package_release.py`. After the first start the folder contains local runtime data such as `config/access_token.txt`, `config/settings.json`, `logs/`, saved voices and profile JSON in `voices/`, and downloaded models in `models/`.
 
 Build a clean release folder from the Git-tracked files plus `python_embeded` (runtime data, secrets, settings, logs, cache, model and voice files are excluded; tracked `.gitkeep` files and `config/models.json` / `config/config.yaml` are kept; a fresh `.realtts-commit` from the current Git `HEAD` is written for the updater):
 
@@ -82,7 +85,9 @@ python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.1
 python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.1 --zip
 ```
 
-The target folder must not exist as a non-empty directory, and the source folder is never modified or deleted. If this folder has already been copied or shared with its runtime data, rotate the access token: delete `config/access_token.txt` (and clear any fixed `access-token` in `config/config.yaml`) so a new token is generated on the next start.
+- The packager refuses to build when tracked files have uncommitted changes (`git status --porcelain --untracked-files=no` is non-empty), so the release always matches its `.realtts-commit` marker. Commit or discard local edits first.
+- The target folder must not exist as a non-empty directory, and the source folder (including its runtime secrets, user data and models) is never modified or deleted. The new folder is assembled in a temporary sibling directory and only renamed into place after all copies and the marker succeed; with `--zip`, the archive is written to a temporary file and only then replaces an existing `<dest>.zip`. A failed run therefore leaves no partial destination and keeps any previous archive.
+- If this folder has already been copied or shared with its runtime data, rotate the access token: delete `config/access_token.txt` (and clear any fixed `access-token` in `config/config.yaml`) so a new token is generated on the next start.
 
 ### Server mode (LAN)
 
@@ -104,7 +109,7 @@ Other PCs open the address shown in the console (`http://<host>:8765/?token=…`
 - `config/settings.json` – runtime settings created on first start (active model, volume, speed, selections). Not part of the release.
 - `voices/` – uploaded reference voices and saved voice profiles on the server (not part of the release).
 - `models/` – downloaded model weights and `.part` files for resumable downloads (not part of the release).
-- `logs/`, `cache/` – runtime logs and caches (created on start).
+- `logs/`, `cache/` – runtime logs and caches (created on start); `cache/realtts.lock` is the single-instance lock held while the app runs.
 - `.realtts-commit` – commit marker of the last installed GitHub update (ignored by Git).
 - Browser `localStorage` – UI language and playback-buffer preference; the access token in server mode.
 

@@ -13,11 +13,13 @@
       ],
       "license": "Stimmdataset laut Modellkarte: CC0; Laufzeit piper-tts (piper1-gpl): GPL-3.0-or-later",
       "license_note": "Modellkarte der Stimme: Dataset-Lizenz CC0, trainiert auf Basis von hifi_tts_92; benötigt Piper 1.5 oder neuer.",
+      "license_note_en": "Voice model card: dataset license CC0, trained on the hifi_tts_92 basis; requires Piper 1.5 or newer.",
       "source": "https://huggingface.co/rhasspy/piper-voices",
       "revision": "496a42ec36e99a5b544de784a102fbbb35b9967d",
       "requires": {
         "gpu": false,
-        "notes": "CPU, kein NVIDIA-Treiber nötig."
+        "notes": "CPU, kein NVIDIA-Treiber nötig.",
+        "notes_en": "CPU, no NVIDIA driver required."
       },
       "capabilities": {
         "streaming": "sentence",
@@ -74,11 +76,13 @@
       ],
       "license": "Apache-2.0 (Qwen3-TTS-12Hz-0.6B-CustomVoice: Qwen; GGUF-Konvertierung: Serveurperso/Qwen3-TTS-GGUF; qwentts.cpp: MIT; realtimetts-qwen-native: MIT; RealtimeTTS: MIT)",
       "license_note": "Basismodell Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice (Apache-2.0); GGUF-Konvertierung Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 laut HF-Repo). Native Laufzeit qwentts.cpp / qwentts_cpp (MIT).",
+      "license_note_en": "Base model Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice (Apache-2.0); GGUF conversion Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 per HF repo). Native runtime qwentts.cpp / qwentts_cpp (MIT).",
       "source": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF",
       "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
       "requires": {
         "gpu": true,
-        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Download ca. 1,26 GB. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15."
+        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Download ca. 1,26 GB. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15.",
+        "notes_en": "NVIDIA GPU with compute capability 7.5 or newer, CUDA 12-capable driver, AVX2/FMA/F16C/BMI2 CPU. Download approx. 1.26 GB. Tested: NVIDIA GeForce RTX 2060 (6 GB), driver 581.15."
       },
       "capabilities": {
         "streaming": "chunked",
@@ -225,11 +229,13 @@
       ],
       "license": "Apache-2.0 (Qwen3-TTS-12Hz-1.7B-CustomVoice/-VoiceDesign/-Base: Qwen; GGUF-Konvertierung: Serveurperso/Qwen3-TTS-GGUF; qwentts.cpp: MIT; realtimetts-qwen-native: MIT; RealtimeTTS: MIT)",
       "license_note": "Basismodelle Qwen/Qwen3-TTS-12Hz-0.6B-* bzw. -1.7B-* (Apache-2.0); GGUF-Konvertierung Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 laut HF-Repo). Native Laufzeit qwentts.cpp / qwentts_cpp (MIT).",
+      "license_note_en": "Base models Qwen/Qwen3-TTS-12Hz-0.6B-* and -1.7B-* (Apache-2.0); GGUF conversion Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 per HF repo). Native runtime qwentts.cpp / qwentts_cpp (MIT).",
       "source": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF",
       "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
       "requires": {
         "gpu": true,
-        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Kein CUDA-Toolkit nötig. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15. Download ca. 1,47 GB (Talker 1,18 GB + gemeinsamer Q8_0-Tokenizer 0,29 GB). Gemessen auf RTX 2060 6 GB: ca. 2,55 GB VRAM, Laden ca. 3–5 s. Stimmstil-Anweisungen werden unterstützt."
+        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Kein CUDA-Toolkit nötig. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15. Download ca. 1,47 GB (Talker 1,18 GB + gemeinsamer Q8_0-Tokenizer 0,29 GB). Gemessen auf RTX 2060 6 GB: ca. 2,55 GB VRAM, Laden ca. 3–5 s. Stimmstil-Anweisungen werden unterstützt.",
+        "notes_en": "NVIDIA GPU with compute capability 7.5 or newer, CUDA 12-capable driver, AVX2/FMA/F16C/BMI2 CPU. No CUDA toolkit required. Tested: NVIDIA GeForce RTX 2060 (6 GB), driver 581.15. Download approx. 1.47 GB (talker 1.18 GB + shared Q8_0 tokenizer 0.29 GB). Measured on RTX 2060 6 GB: approx. 2.55 GB VRAM, load approx. 3-5 s. Style instructions are supported."
       },
       "capabilities": {
         "streaming": "chunked",
@@ -384,11 +390,13 @@
       ],
       "license": "Apache-2.0 (Qwen3-TTS-12Hz-1.7B-CustomVoice/-VoiceDesign/-Base: Qwen; GGUF-Konvertierung: Serveurperso/Qwen3-TTS-GGUF; qwentts.cpp: MIT; realtimetts-qwen-native: MIT; RealtimeTTS: MIT)",
       "license_note": "Basismodelle Qwen/Qwen3-TTS-12Hz-0.6B-* bzw. -1.7B-* (Apache-2.0); GGUF-Konvertierung Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 laut HF-Repo). Native Laufzeit qwentts.cpp / qwentts_cpp (MIT).",
+      "license_note_en": "Base models Qwen/Qwen3-TTS-12Hz-0.6B-* and -1.7B-* (Apache-2.0); GGUF conversion Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 per HF repo). Native runtime qwentts.cpp / qwentts_cpp (MIT).",
       "source": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF",
       "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
       "requires": {
         "gpu": true,
-        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Kein CUDA-Toolkit nötig. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15. Download ca. 2,33 GB (Talker 2,04 GB + gemeinsamer Q8_0-Tokenizer 0,29 GB). Gemessen auf RTX 2060 6 GB: ca. 3,37 GB VRAM, Laden ca. 4,4 s. Stimmstil-Anweisungen werden unterstützt."
+        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Kein CUDA-Toolkit nötig. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15. Download ca. 2,33 GB (Talker 2,04 GB + gemeinsamer Q8_0-Tokenizer 0,29 GB). Gemessen auf RTX 2060 6 GB: ca. 3,37 GB VRAM, Laden ca. 4,4 s. Stimmstil-Anweisungen werden unterstützt.",
+        "notes_en": "NVIDIA GPU with compute capability 7.5 or newer, CUDA 12-capable driver, AVX2/FMA/F16C/BMI2 CPU. No CUDA toolkit required. Tested: NVIDIA GeForce RTX 2060 (6 GB), driver 581.15. Download approx. 2.33 GB (talker 2.04 GB + shared Q8_0 tokenizer 0.29 GB). Measured on RTX 2060 6 GB: approx. 3.37 GB VRAM, load approx. 4.4 s. Style instructions are supported."
       },
       "capabilities": {
         "streaming": "chunked",
@@ -543,11 +551,13 @@
       ],
       "license": "Apache-2.0 (Qwen3-TTS-12Hz-1.7B-CustomVoice/-VoiceDesign/-Base: Qwen; GGUF-Konvertierung: Serveurperso/Qwen3-TTS-GGUF; qwentts.cpp: MIT; realtimetts-qwen-native: MIT; RealtimeTTS: MIT)",
       "license_note": "Basismodelle Qwen/Qwen3-TTS-12Hz-0.6B-* bzw. -1.7B-* (Apache-2.0); GGUF-Konvertierung Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 laut HF-Repo). Native Laufzeit qwentts.cpp / qwentts_cpp (MIT).",
+      "license_note_en": "Base models Qwen/Qwen3-TTS-12Hz-0.6B-* and -1.7B-* (Apache-2.0); GGUF conversion Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 per HF repo). Native runtime qwentts.cpp / qwentts_cpp (MIT).",
       "source": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF",
       "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
       "requires": {
         "gpu": true,
-        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Kein CUDA-Toolkit nötig. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15. Download ca. 1,47 GB (Talker 1,18 GB + gemeinsamer Q8_0-Tokenizer 0,29 GB). Gemessen auf RTX 2060 6 GB: ca. 2,55 GB VRAM, Laden ca. 3,2 s. Benötigt eine Stimmbeschreibung."
+        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Kein CUDA-Toolkit nötig. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15. Download ca. 1,47 GB (Talker 1,18 GB + gemeinsamer Q8_0-Tokenizer 0,29 GB). Gemessen auf RTX 2060 6 GB: ca. 2,55 GB VRAM, Laden ca. 3,2 s. Benötigt eine Stimmbeschreibung.",
+        "notes_en": "NVIDIA GPU with compute capability 7.5 or newer, CUDA 12-capable driver, AVX2/FMA/F16C/BMI2 CPU. No CUDA toolkit required. Tested: NVIDIA GeForce RTX 2060 (6 GB), driver 581.15. Download approx. 1.47 GB (talker 1.18 GB + shared Q8_0 tokenizer 0.29 GB). Measured on RTX 2060 6 GB: approx. 2.55 GB VRAM, load approx. 3.2 s. Requires a voice description."
       },
       "capabilities": {
         "streaming": "chunked",
@@ -665,11 +675,13 @@
       ],
       "license": "Apache-2.0 (Qwen3-TTS-12Hz-1.7B-CustomVoice/-VoiceDesign/-Base: Qwen; GGUF-Konvertierung: Serveurperso/Qwen3-TTS-GGUF; qwentts.cpp: MIT; realtimetts-qwen-native: MIT; RealtimeTTS: MIT)",
       "license_note": "Basismodelle Qwen/Qwen3-TTS-12Hz-0.6B-* bzw. -1.7B-* (Apache-2.0); GGUF-Konvertierung Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 laut HF-Repo). Native Laufzeit qwentts.cpp / qwentts_cpp (MIT).",
+      "license_note_en": "Base models Qwen/Qwen3-TTS-12Hz-0.6B-* and -1.7B-* (Apache-2.0); GGUF conversion Serveurperso/Qwen3-TTS-GGUF (Apache-2.0 per HF repo). Native runtime qwentts.cpp / qwentts_cpp (MIT).",
       "source": "https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF",
       "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
       "requires": {
         "gpu": true,
-        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Kein CUDA-Toolkit nötig. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15. Download ca. 1,51 GB (Talker 1,22 GB + gemeinsamer Q8_0-Tokenizer 0,29 GB). Gemessen auf RTX 2060 6 GB: ca. 2,98 GB VRAM, Laden ca. 6,6 s. Referenzstimme: 1–60 s, Mono/Stereo, 24 kHz oder andere Raten (werden auf 24 kHz umgerechnet)."
+        "notes": "NVIDIA-GPU mit Compute Capability 7.5 oder neuer, CUDA-12-fähiger Treiber, AVX2/FMA/F16C/BMI2-CPU. Kein CUDA-Toolkit nötig. Getestet: NVIDIA GeForce RTX 2060 (6 GB), Treiber 581.15. Download ca. 1,51 GB (Talker 1,22 GB + gemeinsamer Q8_0-Tokenizer 0,29 GB). Gemessen auf RTX 2060 6 GB: ca. 2,98 GB VRAM, Laden ca. 6,6 s. Referenzstimme: 1–60 s, Mono/Stereo, 24 kHz oder andere Raten (werden auf 24 kHz umgerechnet).",
+        "notes_en": "NVIDIA GPU with compute capability 7.5 or newer, CUDA 12-capable driver, AVX2/FMA/F16C/BMI2 CPU. No CUDA toolkit required. Tested: NVIDIA GeForce RTX 2060 (6 GB), driver 581.15. Download approx. 1.51 GB (talker 1.22 GB + shared Q8_0 tokenizer 0.29 GB). Measured on RTX 2060 6 GB: approx. 2.98 GB VRAM, load approx. 6.6 s. Reference voice: 1-60 s, mono/stereo, 24 kHz or other rates (resampled to 24 kHz)."
       },
       "capabilities": {
         "streaming": "chunked",
@@ -770,11 +782,13 @@
       ],
       "license": "Stimmdataset laut Modellkarte: CC0; Laufzeit piper-tts (piper1-gpl): GPL-3.0-or-later",
       "license_note": "Modellkarte: Dataset-Lizenz CC0 (Quelle: https://github.com/thorstenMueller/Thorsten-Voice); Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2).",
+      "license_note_en": "Model card: dataset license CC0 (source: https://github.com/thorstenMueller/Thorsten-Voice); no minimum version stated on the model card (tested with piper-tts 1.9.2).",
       "source": "https://huggingface.co/rhasspy/piper-voices",
       "revision": "496a42ec36e99a5b544de784a102fbbb35b9967d",
       "requires": {
         "gpu": false,
-        "notes": "CPU, kein NVIDIA-Treiber nötig. Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2)."
+        "notes": "CPU, kein NVIDIA-Treiber nötig. Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2).",
+        "notes_en": "CPU, no NVIDIA driver required. No minimum version stated on the model card (tested with piper-tts 1.9.2)."
       },
       "capabilities": {
         "streaming": "sentence",
@@ -822,11 +836,13 @@
       ],
       "license": "Stimmdataset laut Modellkarte: public domain; Laufzeit piper-tts (piper1-gpl): GPL-3.0-or-later",
       "license_note": "Modellkarte: Dataset-Lizenz public domain (Quelle: https://librivox.org); Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2).",
+      "license_note_en": "Model card: dataset license public domain (source: https://librivox.org); no minimum version stated on the model card (tested with piper-tts 1.9.2).",
       "source": "https://huggingface.co/rhasspy/piper-voices",
       "revision": "496a42ec36e99a5b544de784a102fbbb35b9967d",
       "requires": {
         "gpu": false,
-        "notes": "CPU, kein NVIDIA-Treiber nötig. Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2)."
+        "notes": "CPU, kein NVIDIA-Treiber nötig. Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2).",
+        "notes_en": "CPU, no NVIDIA driver required. No minimum version stated on the model card (tested with piper-tts 1.9.2)."
       },
       "capabilities": {
         "streaming": "sentence",
@@ -874,11 +890,13 @@
       ],
       "license": "Stimmdataset laut Modellkarte: CC0; Laufzeit piper-tts (piper1-gpl): GPL-3.0-or-later",
       "license_note": "Modellkarte: Dataset-Lizenz CC0 (Quelle: https://github.com/OHF-Voice/voice-datasets); Requires Piper 1.5 or higher.",
+      "license_note_en": "Model card: dataset license CC0 (source: https://github.com/OHF-Voice/voice-datasets); requires Piper 1.5 or higher.",
       "source": "https://huggingface.co/rhasspy/piper-voices",
       "revision": "496a42ec36e99a5b544de784a102fbbb35b9967d",
       "requires": {
         "gpu": false,
-        "notes": "CPU, kein NVIDIA-Treiber nötig. Requires Piper 1.5 or higher."
+        "notes": "CPU, kein NVIDIA-Treiber nötig. Requires Piper 1.5 or higher.",
+        "notes_en": "CPU, no NVIDIA driver required. Requires Piper 1.5 or higher."
       },
       "capabilities": {
         "streaming": "sentence",
@@ -926,11 +944,13 @@
       ],
       "license": "Stimmdataset laut Modellkarte: apache-2.0; Laufzeit piper-tts (piper1-gpl): GPL-3.0-or-later",
       "license_note": "Modellkarte: Dataset-Lizenz apache-2.0 (Quelle: https://huggingface.co/spaces/HirCoir/Piper-TTS-Spanish); Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2).",
+      "license_note_en": "Model card: dataset license apache-2.0 (source: https://huggingface.co/spaces/HirCoir/Piper-TTS-Spanish); no minimum version stated on the model card (tested with piper-tts 1.9.2).",
       "source": "https://huggingface.co/rhasspy/piper-voices",
       "revision": "496a42ec36e99a5b544de784a102fbbb35b9967d",
       "requires": {
         "gpu": false,
-        "notes": "CPU, kein NVIDIA-Treiber nötig. Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2)."
+        "notes": "CPU, kein NVIDIA-Treiber nötig. Keine Mindestversion auf der Modellkarte genannt (getestet mit piper-tts 1.9.2).",
+        "notes_en": "CPU, no NVIDIA driver required. No minimum version stated on the model card (tested with piper-tts 1.9.2)."
       },
       "capabilities": {
         "streaming": "sentence",
@@ -978,11 +998,13 @@
       ],
       "license": "Stimmdataset laut Modellkarte: CC-BY 4.0; Laufzeit piper-tts (piper1-gpl): GPL-3.0-or-later",
       "license_note": "Modellkarte: Dataset-Lizenz CC-BY 4.0 (Quelle: https://datashare.is.ed.ac.uk/handle/10283/2353); Requires Piper 1.5 or higher. Namensnennung/Attribution gemäß CC-BY erforderlich.",
+      "license_note_en": "Model card: dataset license CC-BY 4.0 (source: https://datashare.is.ed.ac.uk/handle/10283/2353); requires Piper 1.5 or higher. Attribution required under CC-BY.",
       "source": "https://huggingface.co/rhasspy/piper-voices",
       "revision": "496a42ec36e99a5b544de784a102fbbb35b9967d",
       "requires": {
         "gpu": false,
-        "notes": "CPU, kein NVIDIA-Treiber nötig. Requires Piper 1.5 or higher."
+        "notes": "CPU, kein NVIDIA-Treiber nötig. Requires Piper 1.5 or higher.",
+        "notes_en": "CPU, no NVIDIA driver required. Requires Piper 1.5 or higher."
       },
       "capabilities": {
         "streaming": "sentence",
@@ -1049,11 +1071,13 @@
       ],
       "license": "CC-BY-NC 4.0 (OmniVoice-Gewichte, nichtkommerziell); Laufzeit omnivoice.cpp (MIT); Audio-Codec Higgs Audio v2 (Apache-2.0)",
       "license_note": "Die GGUF-Konvertierung übernimmt die nichtkommerziellen Bedingungen (CC-BY-NC 4.0) der OmniVoice-Gewichte von k2-fsa/OmniVoice; der Upstream-Code ist Apache-2.0, die trainierten Gewichte sind wegen Auflagen der Trainingsdaten nichtkommerziell. Nur für private bzw. nichtkommerzielle Nutzung; vor Weitergabe selbst prüfen.",
+      "license_note_en": "The GGUF conversion carries the non-commercial terms (CC-BY-NC 4.0) of the OmniVoice weights from k2-fsa/OmniVoice; the upstream code is Apache-2.0, the trained weights are non-commercial due to training-data requirements. For private or non-commercial use only; check before redistributing.",
       "source": "https://huggingface.co/Serveurperso/OmniVoice-GGUF",
       "revision": "017094167b5c9ed565a5076ac9b3b93c5ecf5c73",
       "requires": {
         "gpu": false,
-        "notes": "Höchste Präzision (source faithful), empfohlen ab 4 GB VRAM. Download ca. 1,60 GB. Vulkan-fähige GPU empfohlen (NVIDIA/AMD/Intel), CPU-Ausweichweg vorhanden."
+        "notes": "Höchste Präzision (source faithful), empfohlen ab 4 GB VRAM. Download ca. 1,60 GB. Vulkan-fähige GPU empfohlen (NVIDIA/AMD/Intel), CPU-Ausweichweg vorhanden.",
+        "notes_en": "Highest precision (source-faithful), recommended from 4 GB VRAM. Download approx. 1.60 GB. Vulkan-capable GPU recommended (NVIDIA/AMD/Intel), CPU fallback available."
       },
       "capabilities": {
         "streaming": "chunked",
@@ -1241,11 +1265,13 @@
       ],
       "license": "CC-BY-NC 4.0 (OmniVoice-Gewichte, nichtkommerziell); Laufzeit omnivoice.cpp (MIT); Audio-Codec Higgs Audio v2 (Apache-2.0)",
       "license_note": "Die GGUF-Konvertierung übernimmt die nichtkommerziellen Bedingungen (CC-BY-NC 4.0) der OmniVoice-Gewichte von k2-fsa/OmniVoice; der Upstream-Code ist Apache-2.0, die trainierten Gewichte sind wegen Auflagen der Trainingsdaten nichtkommerziell. Nur für private bzw. nichtkommerzielle Nutzung; vor Weitergabe selbst prüfen.",
+      "license_note_en": "The GGUF conversion carries the non-commercial terms (CC-BY-NC 4.0) of the OmniVoice weights from k2-fsa/OmniVoice; the upstream code is Apache-2.0, the trained weights are non-commercial due to training-data requirements. For private or non-commercial use only; check before redistributing.",
       "source": "https://huggingface.co/Serveurperso/OmniVoice-GGUF",
       "revision": "017094167b5c9ed565a5076ac9b3b93c5ecf5c73",
       "requires": {
         "gpu": false,
-        "notes": "Empfohlener Standard (guter Kompromiss aus Qualität und Größe), ca. 945 MB Download, ca. 0,95 GB VRAM. Vulkan-fähige GPU empfohlen (NVIDIA/AMD/Intel), CPU-Ausweichweg vorhanden. Referenzstimmen benötigen ein Transkript (WAV/FLAC/OGG, 1–60 s)."
+        "notes": "Empfohlener Standard (guter Kompromiss aus Qualität und Größe), ca. 945 MB Download, ca. 0,95 GB VRAM. Vulkan-fähige GPU empfohlen (NVIDIA/AMD/Intel), CPU-Ausweichweg vorhanden. Referenzstimmen benötigen ein Transkript (WAV/FLAC/OGG, 1–60 s).",
+        "notes_en": "Recommended default (good balance of quality and size), approx. 945 MB download, approx. 0.95 GB VRAM. Vulkan-capable GPU recommended (NVIDIA/AMD/Intel), CPU fallback available. Reference voices require a transcript (WAV/FLAC/OGG, 1-60 s)."
       },
       "capabilities": {
         "streaming": "chunked",
@@ -1433,11 +1459,13 @@
       ],
       "license": "CC-BY-NC 4.0 (OmniVoice-Gewichte, nichtkommerziell); Laufzeit omnivoice.cpp (MIT); Audio-Codec Higgs Audio v2 (Apache-2.0)",
       "license_note": "Die GGUF-Konvertierung übernimmt die nichtkommerziellen Bedingungen (CC-BY-NC 4.0) der OmniVoice-Gewichte von k2-fsa/OmniVoice; der Upstream-Code ist Apache-2.0, die trainierten Gewichte sind wegen Auflagen der Trainingsdaten nichtkommerziell. Nur für private bzw. nichtkommerzielle Nutzung; vor Weitergabe selbst prüfen.",
+      "license_note_en": "The GGUF conversion carries the non-commercial terms (CC-BY-NC 4.0) of the OmniVoice weights from k2-fsa/OmniVoice; the upstream code is Apache-2.0, the trained weights are non-commercial due to training-data requirements. For private or non-commercial use only; check before redistributing.",
       "source": "https://huggingface.co/Serveurperso/OmniVoice-GGUF",
       "revision": "017094167b5c9ed565a5076ac9b3b93c5ecf5c73",
       "requires": {
         "gpu": false,
-        "notes": "Kleinste Variante für wenig VRAM, ca. 659 MB Download, ca. 0,66 GB VRAM. Geringere Genauigkeit als Q8_0/BF16. Vulkan-fähige GPU empfohlen, CPU-Ausweichweg vorhanden."
+        "notes": "Kleinste Variante für wenig VRAM, ca. 659 MB Download, ca. 0,66 GB VRAM. Geringere Genauigkeit als Q8_0/BF16. Vulkan-fähige GPU empfohlen, CPU-Ausweichweg vorhanden.",
+        "notes_en": "Smallest variant for low VRAM, approx. 659 MB download, approx. 0.66 GB VRAM. Lower accuracy than Q8_0/BF16. Vulkan-capable GPU recommended, CPU fallback available."
       },
       "capabilities": {
         "streaming": "chunked",
@@ -1625,11 +1653,13 @@
       ],
       "license": "CC-BY-NC 4.0 (OmniVoice-Gewichte, nichtkommerziell); Laufzeit omnivoice.cpp (MIT); Audio-Codec Higgs Audio v2 (Apache-2.0)",
       "license_note": "Die GGUF-Konvertierung übernimmt die nichtkommerziellen Bedingungen (CC-BY-NC 4.0) der OmniVoice-Gewichte von k2-fsa/OmniVoice; der Upstream-Code ist Apache-2.0, die trainierten Gewichte sind wegen Auflagen der Trainingsdaten nichtkommerziell. Nur für private bzw. nichtkommerzielle Nutzung; vor Weitergabe selbst prüfen.",
+      "license_note_en": "The GGUF conversion carries the non-commercial terms (CC-BY-NC 4.0) of the OmniVoice weights from k2-fsa/OmniVoice; the upstream code is Apache-2.0, the trained weights are non-commercial due to training-data requirements. For private or non-commercial use only; check before redistributing.",
       "source": "https://huggingface.co/Serveurperso/OmniVoice-GGUF",
       "revision": "017094167b5c9ed565a5076ac9b3b93c5ecf5c73",
       "requires": {
         "gpu": false,
-        "notes": "Referenz, Debug und Konvertierung – ca. 3,19 GB Download, ca. 3,2 GB VRAM; für den normalen Einsatz BF16 oder Q8_0 wählen. Vulkan-fähige GPU empfohlen."
+        "notes": "Referenz, Debug und Konvertierung – ca. 3,19 GB Download, ca. 3,2 GB VRAM; für den normalen Einsatz BF16 oder Q8_0 wählen. Vulkan-fähige GPU empfohlen.",
+        "notes_en": "Reference, debug and conversion: approx. 3.19 GB download, approx. 3.2 GB VRAM; choose BF16 or Q8_0 for normal use. Vulkan-capable GPU recommended."
       },
       "capabilities": {
         "streaming": "chunked",

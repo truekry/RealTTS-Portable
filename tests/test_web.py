@@ -30,7 +30,7 @@ from core import settings as settings_mod  # noqa: E402
 from engines.base import AudioChunk, Voice  # noqa: E402
 from version import VERSION  # noqa: E402
 from web.server import create_server  # noqa: E402
-from web.service import ApiError, AppService  # noqa: E402
+from web.service import BOOT_ID, ApiError, AppService  # noqa: E402
 
 
 def _isolated_voice_patches(root: Path) -> list:
@@ -169,6 +169,22 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("image/svg+xml", headers.get("Content-Type", ""))
         self.assertIn(b"<svg", icon)
+
+    def test_head_static_ok_and_api_rejected(self) -> None:
+        status, _headers, raw = self.request("HEAD", "/", token=None, content_type="")
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b"")
+        status, _headers, raw = self.request("HEAD", "/static/app.js", token=None, content_type="")
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b"")
+        before = self.service.snapshot()["state_version"]
+        status, _headers, raw = self.request("HEAD", "/api/state", token=self.token, content_type="")
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b"")
+        status, _headers, _raw = self.request("HEAD", "/api/audio/next?utterance=x&after=0&timeout=0",
+                                             token=self.token, content_type="")
+        self.assertEqual(status, 405)
+        self.assertEqual(self.service.snapshot()["state_version"], before + 1)
 
     def test_read_tab_places_speed_below_voice(self) -> None:
         status, _headers, raw = self.request("GET", "/", token=None, content_type="")
@@ -539,7 +555,7 @@ class _FakeEngine:
     def list_voices(self) -> list[Voice]:
         return [Voice(id="fake:de", label="Fake", language="de", language_name="german")]
 
-    def load(self, root) -> None:
+    def load(self, root, cancel=None) -> None:
         type(self).load_started.set()
         gate = type(self).load_gate
         if gate is not None:
@@ -740,6 +756,23 @@ class PlaybackApiTests(unittest.TestCase):
         self.assertTrue(payload.get("done"))
         self.assertTrue(payload.get("stale") or payload.get("cancelled"))
 
+    def test_head_audio_next_does_not_consume_chunk(self) -> None:
+        utterance_id = self.speak()
+        self.wait_for(lambda: self.service.state == "playing")
+        self.wait_for(lambda: (feed := self.service.playback._feed) is not None
+                      and feed.buffered_seconds() > 0)
+        path = f"/api/audio/next?utterance={utterance_id}&after=0&timeout=5"
+        status, _payload, _headers = _http_json(
+            self.base, "HEAD", path, token=self.token, content_type="",
+        )
+        self.assertEqual(status, 405)
+        status, payload, _headers = self.next_chunk(utterance_id, 0)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload.get("seq"), 1)
+        status, _payload, _headers = self.post("/api/stop", {})
+        self.assertEqual(status, 200)
+        self.wait_for(lambda: self.service.state == "idle")
+
 
 class ImportCloneOmniVoiceTests(unittest.TestCase):
     MODEL_ID = "omnivoice-bf16"
@@ -786,10 +819,10 @@ class ActivationRollbackTests(unittest.TestCase):
         fail_ids = {self.MODEL_B}
 
         class _LoadFailEngine(_FakeEngine):
-            def load(self, root) -> None:
+            def load(self, root, cancel=None) -> None:
                 if self.model.get("id") in fail_ids:
                     raise RuntimeError("Testfehler beim Laden")
-                super().load(root)
+                super().load(root, cancel=cancel)
 
         self._patches = _isolated_voice_patches(Path(self._tmp.name))
         self._patches += [
@@ -900,6 +933,151 @@ class ModelRepairTests(unittest.TestCase):
         self.service._on_download_finished(self.MODEL_ID)
         self.assertIn("SHA-256 geprüft", self.service.snapshot()["status_message"])
 
+    def test_repair_flag_must_be_json_boolean(self) -> None:
+        for bad in ("false", "true", 1, 0, None, [], {}):
+            status, payload, _headers = self.post(
+                "/api/models/download", {"model_id": self.MODEL_ID, "repair": bad},
+            )
+            self.assertEqual(status, 400, bad)
+            self.assertFalse(payload["ok"])
+        self.service.tasks.start_download.assert_not_called()
+        status, payload, _headers = self.post(
+            "/api/models/download", {"model_id": self.MODEL_ID, "repair": False},
+        )
+        self.assertEqual(status, 409, payload)
+        self.assertIn("installiert", payload["error"])
+        self.service.tasks.start_download.assert_not_called()
+
+
+class _GatedUnloadEngine(_FakeEngine):
+    unload_started = threading.Event()
+    unload_gate: threading.Event | None = None
+
+    def unload(self) -> None:
+        type(self).unload_started.set()
+        gate = type(self).unload_gate
+        if gate is not None:
+            gate.wait(5.0)
+
+
+class RepairUnloadWaitTests(unittest.TestCase):
+    MODEL_ID = "piper-de-kerstin-medium"
+
+    def setUp(self) -> None:
+        _GatedUnloadEngine.load_started = threading.Event()
+        _GatedUnloadEngine.load_gate = None
+        _GatedUnloadEngine.unload_started = threading.Event()
+        _GatedUnloadEngine.unload_gate = None
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        self._patches += [
+            mock.patch("web.service.create_engine", side_effect=lambda model: _GatedUnloadEngine(model)),
+            mock.patch("core.playback.create_engine", side_effect=lambda model: _GatedUnloadEngine(model)),
+        ]
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        self.service = AppService()
+        self.addCleanup(self.service.shutdown)
+        original_status = self.service.manager.status
+
+        def fake_status(model_id: str) -> dict:
+            result = dict(original_status(model_id))
+            if model_id == self.MODEL_ID:
+                result["installed"] = True
+            return result
+
+        self.service.manager.status = fake_status
+        self.service.active_model_id = self.MODEL_ID
+        self.service.tasks.start_download = mock.Mock(return_value=True)
+
+    def test_repair_waits_for_synchronous_unload_before_download(self) -> None:
+        self.service.playback.preload(self.MODEL_ID)
+        deadline = time.time() + 5.0
+        while time.time() < deadline and self.service.playback.loaded_model_id() != self.MODEL_ID:
+            time.sleep(0.02)
+        self.assertEqual(self.service.playback.loaded_model_id(), self.MODEL_ID)
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        _GatedUnloadEngine.unload_gate = gate
+        _GatedUnloadEngine.unload_started.clear()
+        results: list[dict] = []
+        errors: list[BaseException] = []
+
+        def request_repair() -> None:
+            try:
+                results.append(self.service.start_download(self.MODEL_ID, repair=True))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        thread = threading.Thread(target=request_repair)
+        thread.start()
+        self.assertTrue(_GatedUnloadEngine.unload_started.wait(2.0))
+        time.sleep(0.15)
+        self.service.tasks.start_download.assert_not_called()
+        gate.set()
+        thread.join(5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [{"ok": True}])
+        self.assertIsNone(self.service.playback.loaded_model_id())
+        self.service.tasks.start_download.assert_called_once_with(self.MODEL_ID)
+
+
+class DeletePartialFailureTests(unittest.TestCase):
+    MODEL_ID = "fake-model"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        self.service = AppService()
+        self.addCleanup(self.service.shutdown)
+
+    def test_partial_delete_failure_invalidates_status_and_verify_cache(self) -> None:
+        service = self.service
+        fake_model = {
+            "id": self.MODEL_ID, "name": "Fake", "engine": "piper", "languages": ["de"],
+            "capabilities": {}, "files": [{"path": "models/fake/a.bin", "size": 4, "sha256": "x"}],
+        }
+        installed = {"value": True}
+        original_status = service.manager.status
+
+        def fake_status(model_id: str) -> dict:
+            if model_id == self.MODEL_ID:
+                return {"installed": installed["value"], "have": 4 if installed["value"] else 0,
+                        "total": 4, "complete_files": 1 if installed["value"] else 0,
+                        "part_files": 0, "file_count": 1}
+            return original_status(model_id)
+
+        def failing_delete(model_id: str) -> None:
+            installed["value"] = False  # first file already removed before the lock error
+            raise OSError("Datei gesperrt")
+
+        service.manager.models = lambda: [fake_model]
+        service.manager.has = lambda model_id: model_id == self.MODEL_ID
+        service.manager.get = lambda model_id: fake_model
+        service.manager.status = fake_status
+        service.manager.total_bytes = lambda model: 4
+        service.manager.delete = failing_delete
+        service.active_model_id = None
+        service._voices_cache[self.MODEL_ID] = [Voice(id="v", label="V", language="de", language_name="german")]
+        service.verify_result = {"model_id": self.MODEL_ID, "ok": True, "messages": ["a.bin: OK"]}
+        before = service.snapshot()
+        self.assertTrue(before["models"][0]["installed"])
+        self.assertIsNotNone(before["verify_result"])
+        with self.assertRaises(ApiError) as ctx:
+            service.delete_model(self.MODEL_ID)
+        self.assertEqual(ctx.exception.status, 500)
+        after = service.snapshot()
+        self.assertFalse(after["models"][0]["installed"])
+        self.assertIsNone(after["verify_result"])
+        self.assertNotIn(self.MODEL_ID, service._voices_cache)
+
 
 class RegistryErrorTests(unittest.TestCase):
     MODEL_ID = "omnivoice-q8"
@@ -928,6 +1106,81 @@ class RegistryErrorTests(unittest.TestCase):
         self.assertIsNotNone(info)
         self.assertEqual(info["clones"], [])
         self.assertEqual(info["designs"], [])
+
+    def test_english_catalog_fields_boot_id_and_labels(self) -> None:
+        snap = self.service.snapshot()
+        self.assertRegex(snap["boot_id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(snap["boot_id"], BOOT_ID)
+        self.assertEqual(snap["boot_id"], self.service.snapshot()["boot_id"])
+        kirstin = next(m for m in snap["models"] if m["id"] == "piper-de-kerstin-medium")
+        self.assertTrue(kirstin["license_note_en"])
+        self.assertEqual(kirstin["requires"]["notes_en"], "CPU, no NVIDIA driver required.")
+        self.assertEqual(kirstin["language_labels"], ["Deutsch"])
+        self.assertEqual(kirstin["language_labels_en"], ["German"])
+        for model in snap["models"]:
+            self.assertTrue(model["license_note_en"], model["id"])
+            self.assertTrue(model["requires"].get("notes_en"), model["id"])
+            self.assertEqual(len(model["language_labels_en"]), len(model["languages"]), model["id"])
+        info = snap["active_model_info"]
+        self.assertIsNotNone(info)
+        de = next(item for item in info["languages"] if item["code"] == "de")
+        self.assertEqual(de["label"], "Deutsch")
+        self.assertEqual(de["label_en"], "German")
+        self.assertEqual(snap["language_labels"]["de"], "Deutsch")
+        self.assertEqual(snap["language_labels_en"]["de"], "German")
+        self.assertIsNone(snap["voice_library_error"])
+
+    def test_corrupt_registry_reports_error_recovers_and_warns_once(self) -> None:
+        clones.CLONES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        clones.CLONES_FILE.write_text("{ kaputt", encoding="utf-8")
+        self.service._invalidate_clones()
+        with mock.patch("web.service.logging.warning") as warn:
+            snap1 = self.service.snapshot()
+            snap2 = self.service.snapshot()
+            self.assertEqual(warn.call_count, 1)
+        self.assertTrue(snap1["voice_library_error"])
+        self.assertEqual(snap1["voice_library_error"], snap2["voice_library_error"])
+        self.assertTrue(snap1["active_model_info"]["clones"] == [])
+        audio = Path(self._tmp.name) / "voices" / "qwen" / "clones" / "fixed.wav"
+        audio.parent.mkdir(parents=True, exist_ok=True)
+        audio.write_bytes(b"RIFF0000WAVE")
+        clones.CLONES_FILE.write_text(json.dumps({
+            "clones": [{
+                "id": "clone-fixed", "name": "Fix", "ref_text": "",
+                "file": "voices/qwen/clones/fixed.wav",
+            }],
+        }), encoding="utf-8")
+        snap3 = self.service.snapshot()
+        self.assertIsNone(snap3["voice_library_error"])
+        self.assertEqual([c["name"] for c in snap3["active_model_info"]["clones"]], ["Fix"])
+
+    def test_voice_list_error_is_retried_and_recovers(self) -> None:
+        class _FlakyVoicesEngine(_FakeEngine):
+            broken = True
+            calls = 0
+
+            def list_voices(self) -> list[Voice]:
+                type(self).calls += 1
+                if type(self).broken:
+                    raise RuntimeError("Stimmen kaputt")
+                return super().list_voices()
+
+        self.service._voices_cache.clear()
+        self.service._voices_errors.clear()
+        with mock.patch("web.service.create_engine", side_effect=lambda model: _FlakyVoicesEngine(model)):
+            with mock.patch("web.service.logging.warning") as warn:
+                snap1 = self.service.snapshot()
+                snap2 = self.service.snapshot()
+                self.assertEqual(warn.call_count, 1)
+            self.assertIn("Stimmen kaputt", snap1["voice_library_error"])
+            self.assertEqual(snap1["active_model_info"]["voices"], [])
+            self.assertIn("Stimmen kaputt", snap2["voice_library_error"])
+            calls_while_broken = _FlakyVoicesEngine.calls
+            _FlakyVoicesEngine.broken = False
+            snap3 = self.service.snapshot()
+            self.assertIsNone(snap3["voice_library_error"])
+            self.assertTrue(snap3["active_model_info"]["voices"])
+            self.assertGreater(_FlakyVoicesEngine.calls, calls_while_broken)
 
 
 class _MultiLangEngine(_FakeEngine):

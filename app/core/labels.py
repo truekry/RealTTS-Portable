@@ -50,3 +50,7 @@ LANGUAGE_LABELS_EN = {
 
 def language_label(code: str) -> str:
     return LANGUAGE_LABELS.get(code, code)
+
+
+def language_label_en(code: str) -> str:
+    return LANGUAGE_LABELS_EN.get(code, code)

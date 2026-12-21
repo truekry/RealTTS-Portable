@@ -23,7 +23,7 @@ APP_DIR = Path(__file__).resolve().parents[1] / "app"
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from core import audio, clones, designs, paths, segmentation  # noqa: E402
+from core import audio, clones, designs, hardware, paths, segmentation  # noqa: E402
 from core.clones import CloneError  # noqa: E402
 from core.config import load_config  # noqa: E402
 from core.playback import AudioFeed, PlaybackCallbacks, PlaybackController, encode_chunk_response  # noqa: E402
@@ -398,17 +398,44 @@ class DownloadTests(_TempModelsTestCase):
         self.assertEqual(self.dest.read_bytes(), payload)
         self.assertTrue(manager.verify("selftest")[0])
 
-    def test_same_size_corrupt_counts_toward_free_space(self) -> None:
+    def test_low_disk_repair_succeeds_with_reclaimable_corrupt_file(self) -> None:
+        payload = b"x" * 1000
+        self.dest.parent.mkdir(parents=True, exist_ok=True)
+        self.dest.write_bytes(b"y" * 1000)
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload)
+            fake = shutil.disk_usage(paths.ROOT)._replace(free=manager_module._MIN_FREE_MARGIN + 500)
+            with mock.patch("model_manager.manager.shutil.disk_usage", return_value=fake):
+                manager.download("selftest")
+            self.assertEqual(server.handler.state["requests"], 1)
+        self.assertEqual(self.dest.read_bytes(), payload)
+        self.assertFalse(self.part.exists())
+        self.assertTrue(manager.verify("selftest")[0])
+
+    def test_low_disk_without_reclaimable_space_still_fails(self) -> None:
         payload = b"x" * 1000
         self.dest.parent.mkdir(parents=True, exist_ok=True)
         self.dest.write_bytes(b"y" * 1000)
         manager = self._manager("http://127.0.0.1:9/blob.bin", payload)
-        fake = shutil.disk_usage(paths.ROOT)._replace(free=manager_module._MIN_FREE_MARGIN + 500)
+        fake = shutil.disk_usage(paths.ROOT)._replace(free=manager_module._MIN_FREE_MARGIN - 1)
         with mock.patch("model_manager.manager.shutil.disk_usage", return_value=fake):
             with self.assertRaises(DownloadError) as ctx:
                 manager.download("selftest")
         self.assertIn("Speicherplatz", str(ctx.exception))
         self.assertEqual(self.dest.read_bytes(), b"y" * 1000)
+
+    def test_valid_destination_removes_stale_part(self) -> None:
+        payload = os.urandom(300_000)
+        self.dest.parent.mkdir(parents=True, exist_ok=True)
+        self.dest.write_bytes(payload)
+        self.part.write_bytes(b"stale" * 100)
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload)
+            manager.download("selftest")
+            self.assertEqual(server.handler.state["requests"], 0)
+        self.assertEqual(self.dest.read_bytes(), payload)
+        self.assertFalse(self.part.exists())
+        self.assertTrue(manager.verify("selftest")[0])
 
     def test_resume_from_part_with_range(self) -> None:
         payload = os.urandom(300_000)
@@ -534,6 +561,24 @@ class SharedFilesDeleteTests(_TempModelsTestCase):
         self.assertFalse((self.dir / "b.bin").exists())
         self.assertFalse((self.dir / "tokenizer.bin").exists())
 
+    def test_delete_keeps_shared_file_of_partially_downloaded_model(self) -> None:
+        manager = self._manager()
+        (self.dir / "b.bin").unlink()
+        self.assertFalse(manager.status("b")["installed"])
+        manager.delete("a")
+        self.assertFalse((self.dir / "a.bin").exists())
+        self.assertTrue((self.dir / "tokenizer.bin").exists(), "Tokenizer des Teil-Downloads muss erhalten bleiben")
+
+    def test_delete_keeps_shared_part_of_partially_downloaded_model(self) -> None:
+        manager = self._manager()
+        (self.dir / "b.bin").unlink()
+        (self.dir / "tokenizer.bin").unlink()
+        (self.dir / "tokenizer.bin.part").write_bytes(b"12")
+        self.assertFalse(manager.status("b")["installed"])
+        manager.delete("a")
+        self.assertFalse((self.dir / "a.bin").exists())
+        self.assertTrue((self.dir / "tokenizer.bin.part").exists(), "Teil-Download des Tokenizers muss erhalten bleiben")
+
 
 class CloneRegistryTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -634,6 +679,31 @@ class CloneRegistryTests(unittest.TestCase):
                     clones.delete_clone("clone-12345678")
                 self.assertEqual(clones.CLONES_FILE.read_text(encoding="utf-8"), broken)
 
+    def test_entry_without_name_is_ignored_and_public_clone_is_safe(self) -> None:
+        valid = clones.add_clone("Gueltig", "", "a.wav", _wav_bytes(1.2))
+        self.created.append(valid["id"])
+        data = json.loads(clones.CLONES_FILE.read_text(encoding="utf-8"))
+        data["clones"].append({"id": "clone-ohne-name", "file": valid["file"]})
+        data["clones"].append({"id": "clone-leer-name", "name": "   ", "file": valid["file"]})
+        clones.CLONES_FILE.write_text(json.dumps(data), encoding="utf-8")
+        listed = clones.list_clones()
+        self.assertEqual([c["id"] for c in listed], [valid["id"]])
+        public = [clones.public_clone(c) for c in listed]
+        self.assertEqual(public[0]["name"], "Gueltig")
+        fallback = clones.public_clone({"id": "clone-ohne-name", "file": valid["file"]})
+        self.assertEqual(fallback["name"], "clone-ohne-name")
+
+    def test_failed_registry_save_removes_orphan_audio(self) -> None:
+        existing = clones.add_clone("Bestehend", "", "a.wav", _wav_bytes(1.2))
+        self.created.append(existing["id"])
+        before = clones.CLONES_FILE.read_text(encoding="utf-8")
+        with mock.patch.object(clones, "_save_registry", side_effect=OSError("Datenträger voll")):
+            with self.assertRaises(OSError):
+                clones.add_clone("Neu", "", "b.wav", _wav_bytes(1.2))
+        self.assertEqual(clones.CLONES_FILE.read_text(encoding="utf-8"), before)
+        files = sorted(path.name for path in clones.CLONES_DIR.iterdir())
+        self.assertEqual(files, [Path(existing["abs_path"]).name])
+
     def test_validation_rules(self) -> None:
         wav = _wav_bytes(1.0)
         for name, transcript, filename, data, fragment in [
@@ -731,6 +801,17 @@ class DesignRegistryTests(unittest.TestCase):
                 with self.assertRaises(DesignError) as ctx:
                     designs.add_design(name, instruction)
                 self.assertIn(fragment, str(ctx.exception))
+
+
+class HardwareTests(unittest.TestCase):
+    def test_missing_nvidia_message_keeps_omnivoice_neutral(self) -> None:
+        with mock.patch("core.hardware.subprocess.run", side_effect=FileNotFoundError()):
+            gpu = hardware.detect_gpu()
+        self.assertFalse(gpu.available)
+        self.assertIn("NVIDIA", gpu.summary())
+        self.assertIn("Piper", gpu.summary())
+        self.assertIn("OmniVoice", gpu.summary())
+        self.assertIn("Vulkan", gpu.error)
 
 
 # --------------------------------------------------------------------------- config
@@ -1133,6 +1214,11 @@ class _FakeEngine:
     engine_id = "fake"
     load_started = threading.Event()
     load_gate: threading.Event | None = None
+    raise_on_cancel = False
+    last_load_cancel: threading.Event | None = None
+    unload_started = threading.Event()
+    unload_gate: threading.Event | None = None
+    unloaded = threading.Event()
     chunk_count = 4
     delay = 0.0
 
@@ -1142,11 +1228,14 @@ class _FakeEngine:
     def list_voices(self) -> list[Voice]:
         return [Voice(id="fake:de", label="Fake", language="de", language_name="german")]
 
-    def load(self, root) -> None:
+    def load(self, root, cancel=None) -> None:
+        type(self).last_load_cancel = cancel
         type(self).load_started.set()
         gate = type(self).load_gate
         if gate is not None:
             gate.wait(5.0)
+        if type(self).raise_on_cancel and cancel is not None and cancel.is_set():
+            raise RuntimeError("Modellladen abgebrochen")
 
     def synthesize_stream(self, text: str, voice: Voice, cancel: threading.Event, instruct: str = ""):
         for _ in range(type(self).chunk_count):
@@ -1160,7 +1249,11 @@ class _FakeEngine:
         pass
 
     def unload(self) -> None:
-        pass
+        type(self).unload_started.set()
+        gate = type(self).unload_gate
+        if gate is not None:
+            gate.wait(5.0)
+        type(self).unloaded.set()
 
 
 class TaskControllerTests(unittest.TestCase):
@@ -1194,6 +1287,11 @@ class PlaybackControllerTests(unittest.TestCase):
     def setUp(self) -> None:
         _FakeEngine.load_started = threading.Event()
         _FakeEngine.load_gate = None
+        _FakeEngine.raise_on_cancel = False
+        _FakeEngine.last_load_cancel = None
+        _FakeEngine.unload_started = threading.Event()
+        _FakeEngine.unload_gate = None
+        _FakeEngine.unloaded = threading.Event()
         _FakeEngine.chunk_count = 4
         _FakeEngine.delay = 0.0
         self._tmp = tempfile.TemporaryDirectory()
@@ -1218,6 +1316,7 @@ class PlaybackControllerTests(unittest.TestCase):
             on_status=lambda message: events.setdefault("status", []).append(message),
             on_utterance_finished=lambda cancelled: events.setdefault("finished", []).append(cancelled),
             on_metrics=lambda metrics: events.setdefault("metrics", []).append(metrics),
+            on_model_load_failed=lambda model_id, message: events.setdefault("load_failed", []).append((model_id, message)),
         )
         return PlaybackController([dict(self.MODEL)], callbacks)
 
@@ -1320,6 +1419,82 @@ class PlaybackControllerTests(unittest.TestCase):
             self.assertIsNone(controller.loaded_model_id())
             self.assertEqual(controller.state(), "idle")
         finally:
+            controller.shutdown()
+
+    def test_unload_wait_blocks_until_engine_unloaded(self) -> None:
+        gate = threading.Event()
+        _FakeEngine.unload_gate = gate
+        events: dict = {}
+        controller = self._controller(events)
+        try:
+            controller.preload("fake")
+            self.assertTrue(_FakeEngine.load_started.wait(2.0))
+            deadline = time.perf_counter() + 2.0
+            while controller.loaded_model_id() != "fake" and time.perf_counter() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(controller.loaded_model_id(), "fake")
+            outcome: dict = {}
+            worker = threading.Thread(
+                target=lambda: outcome.setdefault("done", controller.unload(wait=True)), daemon=True,
+            )
+            worker.start()
+            self.assertTrue(_FakeEngine.unload_started.wait(2.0))
+            time.sleep(0.15)
+            self.assertTrue(worker.is_alive(), "unload(wait=True) muss bis zum Ende des Entladens warten")
+            self.assertNotIn("done", outcome)
+            gate.set()
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive())
+            self.assertIs(outcome.get("done"), True)
+            self.assertIsNone(controller.loaded_model_id())
+            self.assertTrue(_FakeEngine.unloaded.is_set())
+        finally:
+            gate.set()
+            controller.shutdown()
+
+    def test_stop_during_load_that_raises_cancel_is_not_error(self) -> None:
+        gate = threading.Event()
+        _FakeEngine.load_gate = gate
+        _FakeEngine.raise_on_cancel = True
+        events: dict = {}
+        controller = self._controller(events)
+        try:
+            controller.speak("fake", "Hallo Welt.", "fake:de", 1.0, utterance_id="u-load-cancel")
+            self.assertTrue(_FakeEngine.load_started.wait(2.0))
+            self.assertIs(_FakeEngine.last_load_cancel, controller._cancel)
+            controller.stop()
+            gate.set()
+            self._wait_finished(events)
+            self.assertEqual(events["finished"], [True])
+            self.assertEqual(events.get("errors", []), [])
+            self.assertEqual(controller.state(), "idle")
+            result = controller.audio_next("u-load-cancel", 0, 0.1)
+            self.assertTrue(result.get("done"))
+            self.assertTrue(result.get("stale") or result.get("cancelled"))
+        finally:
+            gate.set()
+            controller.shutdown()
+
+    def test_cancel_during_preload_load_is_not_error(self) -> None:
+        gate = threading.Event()
+        _FakeEngine.load_gate = gate
+        _FakeEngine.raise_on_cancel = True
+        events: dict = {}
+        controller = self._controller(events)
+        worker = threading.Thread(target=controller._do_preload, args=("fake",), daemon=True)
+        try:
+            worker.start()
+            self.assertTrue(_FakeEngine.load_started.wait(2.0))
+            controller.stop()
+            gate.set()
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(controller.state(), "idle")
+            self.assertEqual(events.get("errors", []), [])
+            self.assertEqual(events.get("load_failed", []), [])
+            self.assertIsNone(controller.loaded_model_id())
+        finally:
+            gate.set()
             controller.shutdown()
 
     def test_preload_clears_stale_cancel(self) -> None:

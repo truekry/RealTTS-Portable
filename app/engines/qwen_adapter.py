@@ -17,11 +17,12 @@ from pathlib import Path
 from typing import Iterator
 
 from core import clones
-from .base import AudioChunk, EngineError, TTSEngine, Voice
+from .base import LOAD_CANCELLED_MESSAGE, AudioChunk, EngineError, LoadCancelled, TTSEngine, Voice
 
 _DONE = object()
 _QUEUE_INTERVAL = 0.05
 _MAX_INSTRUCT_CHARS = 600
+_PRODUCER_JOIN_TIMEOUT = 5.0
 
 
 class QwenAdapter(TTSEngine):
@@ -36,6 +37,7 @@ class QwenAdapter(TTSEngine):
         self._engine = None
         self._speaker_map: dict[str, str] = {}
         self._active_voice_key: tuple | None = None
+        self._producer: threading.Thread | None = None
 
     # -- voices ----------------------------------------------------------------
     def list_voices(self) -> list[Voice]:
@@ -78,9 +80,11 @@ class QwenAdapter(TTSEngine):
         raise EngineError(f"Unbekannter Qwen-Modelltyp: {self._mode!r}")
 
     # -- loading -----------------------------------------------------------------
-    def load(self, root: Path) -> None:
+    def load(self, root: Path, cancel: threading.Event | None = None) -> None:
         if self._engine is not None:
             return
+        if cancel is not None and cancel.is_set():
+            raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
         from core.hardware import detect_gpu
 
         gpu = detect_gpu()
@@ -96,11 +100,15 @@ class QwenAdapter(TTSEngine):
         codec_path = root / codec["path"]
         if not talker_path.is_file() or not codec_path.is_file():
             raise EngineError("Qwen-Modelldateien fehlen. Bitte das Modell im Modellmanager herunterladen.")
+        if cancel is not None and cancel.is_set():
+            raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
 
         try:
             from RealtimeTTS import QwenEngine, QwenVoice
         except Exception as exc:
             raise EngineError(f"RealtimeTTS QwenEngine konnte nicht importiert werden: {exc}") from exc
+        if cancel is not None and cancel.is_set():
+            raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
 
         initial_voice = None
         if self._mode == "custom_voice":
@@ -128,12 +136,17 @@ class QwenAdapter(TTSEngine):
         except Exception as exc:
             raise EngineError(self._translate_error(exc, gpu, phase="Laden")) from exc
 
+        if cancel is not None and cancel.is_set():
+            # A native load cannot be interrupted mid-call, but a stopped load must not keep VRAM.
+            self._shutdown_engine(engine)
+            raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
+
         speaker_map = {name.lower(): name for name in (engine.speaker_names or [])}
         if self._mode == "custom_voice":
             catalog_speakers = [s["id"].lower() for s in self._qwen.get("speakers", [])]
             missing = [s for s in catalog_speakers if s not in speaker_map]
             if missing:
-                engine.shutdown()
+                self._shutdown_engine(engine)
                 raise EngineError("Das geladene Qwen-Modell kennt die Katalog-Stimmen nicht: " + ", ".join(missing))
             self._speaker_map = speaker_map
             self._active_voice_key = ("cv", "vivian" if "vivian" in speaker_map else next(iter(speaker_map), ""), "english", "")
@@ -141,6 +154,9 @@ class QwenAdapter(TTSEngine):
             self._active_voice_key = ("vd", "english", "A clear, natural voice at a moderate pace.")
         else:
             self._active_voice_key = None
+        if cancel is not None and cancel.is_set():
+            self._shutdown_engine(engine)
+            raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
         self._engine = engine
         logging.info(
             "Qwen geladen in %.2f s (%s, Modus %s, Typ %s, Steuerung: %s)",
@@ -226,9 +242,11 @@ class QwenAdapter(TTSEngine):
         engine = self._engine
         if engine is None:
             raise EngineError("Qwen-Modell ist nicht geladen.")
+        self._wait_previous_producer()
         self._select_voice(voice, instruct)
 
-        # Remove stale chunks from a previously cancelled utterance.
+        # Remove stale chunks from a previously cancelled utterance. Safe to drain here
+        # because no previous producer may still be alive (checked above).
         while True:
             try:
                 engine.queue.get_nowait()
@@ -246,8 +264,11 @@ class QwenAdapter(TTSEngine):
                 errors.append(exc)
             finally:
                 engine.queue.put(_DONE)
+                if self._producer is threading.current_thread():
+                    self._producer = None
 
         producer = threading.Thread(target=produce, name="qwen-synthesis", daemon=True)
+        self._producer = producer
         producer.start()
         try:
             while True:
@@ -267,18 +288,40 @@ class QwenAdapter(TTSEngine):
         finally:
             if cancel.is_set() or producer.is_alive():
                 engine.stop()
-            producer.join(timeout=5.0)
+            producer.join(timeout=_PRODUCER_JOIN_TIMEOUT)
             if producer.is_alive():
-                logging.warning("Qwen-Synthesethread hat nach Stop nicht innerhalb von 5 s geendet.")
+                logging.warning(
+                    "Qwen-Synthesethread hat nach Stop nicht innerhalb von %g s geendet; "
+                    "die nächste Synthese wartet, bis sie beendet ist.",
+                    _PRODUCER_JOIN_TIMEOUT,
+                )
+            elif self._producer is producer:
+                self._producer = None
+
+    def _wait_previous_producer(self) -> None:
+        previous = self._producer
+        if previous is None:
+            return
+        if previous.is_alive():
+            raise EngineError(
+                "Die vorherige Qwen-Synthese läuft nach dem Stopp noch. "
+                "Bitte kurz warten und dann erneut vorlesen."
+            )
+        self._producer = None
+
+    @staticmethod
+    def _shutdown_engine(engine) -> None:
+        try:
+            engine.shutdown()
+        except Exception:
+            logging.exception("QwenEngine.shutdown fehlgeschlagen")
 
     def unload(self) -> None:
         engine, self._engine = self._engine, None
         self._active_voice_key = None
+        self._producer = None
         if engine is not None:
-            try:
-                engine.shutdown()
-            except Exception:
-                logging.exception("QwenEngine.shutdown fehlgeschlagen")
+            self._shutdown_engine(engine)
 
     @staticmethod
     def _translate_error(exc: BaseException, gpu, phase: str) -> str:

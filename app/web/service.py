@@ -13,7 +13,7 @@ from core import clones, designs
 from core.clones import CloneError
 from core.designs import DesignError
 from core.hardware import detect_gpu
-from core.labels import LANGUAGE_LABELS, LANGUAGE_LABELS_EN, language_label
+from core.labels import LANGUAGE_LABELS, LANGUAGE_LABELS_EN, language_label, language_label_en
 from core.paths import ensure_dirs
 from core.playback import PlaybackCallbacks, PlaybackController, encode_chunk_response
 from core.settings import Settings
@@ -23,6 +23,9 @@ from engines.base import Voice
 from engines.registry import create_engine
 from model_manager.manager import ModelManager
 from version import VERSION
+
+# Per-interpreter-process id: lets an open browser tab detect a server restart.
+BOOT_ID = uuid.uuid4().hex
 
 
 class ApiError(Exception):
@@ -57,6 +60,8 @@ def _is_cloning_model(model: dict) -> bool:
 
 
 class AppService:
+    WARN_INTERVAL_SECONDS = 60.0
+
     def __init__(self) -> None:
         ensure_dirs()
         self.manager = ModelManager()
@@ -78,8 +83,12 @@ class AppService:
         self.task: dict | None = None
         self._task_active = False
         self._voices_cache: dict[str, list[Voice]] = {}
+        self._voices_errors: dict[str, str] = {}
         self._clones_cache: list[dict] | None = None
         self._designs_cache: list[dict] | None = None
+        self._clones_error: str | None = None
+        self._designs_error: str | None = None
+        self._warn_times: dict[tuple, float] = {}
         self._status_cache: dict[str, dict] | None = None
         self._activation_previous: str | None = None
         self._loading_for_speak = False
@@ -185,12 +194,23 @@ class AppService:
         self._voices_cache.clear()
         self._designs_cache = None
 
+    def _warn_rate_limited_locked(self, key: tuple, message: str, *args) -> None:
+        now = time.monotonic()
+        last = self._warn_times.get(key)
+        if last is None or now - last >= self.WARN_INTERVAL_SECONDS:
+            self._warn_times[key] = now
+            logging.warning(message, *args)
+
     def _clones_public_locked(self) -> list[dict]:
         if self._clones_cache is None:
             try:
                 self._clones_cache = [clones.public_clone(c) for c in clones.list_clones()]
+                self._clones_error = None
             except CloneError as exc:
-                logging.warning("Stimmenklone konnten nicht gelesen werden: %s", exc)
+                self._clones_error = str(exc)
+                self._warn_rate_limited_locked(
+                    ("clones", self._clones_error), "Stimmenklone konnten nicht gelesen werden: %s", exc,
+                )
                 return []
         return self._clones_cache
 
@@ -198,10 +218,23 @@ class AppService:
         if self._designs_cache is None:
             try:
                 self._designs_cache = [designs.public_design(d) for d in designs.list_designs()]
+                self._designs_error = None
             except DesignError as exc:
-                logging.warning("Gespeicherte Stimmen konnten nicht gelesen werden: %s", exc)
+                self._designs_error = str(exc)
+                self._warn_rate_limited_locked(
+                    ("designs", self._designs_error), "Gespeicherte Stimmen konnten nicht gelesen werden: %s", exc,
+                )
                 return []
         return self._designs_cache
+
+    def _voice_library_error_locked(self) -> str | None:
+        self._clones_public_locked()
+        self._designs_public_locked()
+        if self._clones_error:
+            return self._clones_error
+        if self._designs_error:
+            return self._designs_error
+        return next((msg for msg in self._voices_errors.values() if msg), None)
 
     def _on_task_progress(self, model_id: str, done: int, total: int, label: str) -> None:
         with self._lock:
@@ -262,10 +295,15 @@ class AppService:
         model = self.manager.get(model_id)
         if model_id not in self._voices_cache:
             try:
-                self._voices_cache[model_id] = create_engine(model).list_voices()
+                voices = create_engine(model).list_voices()
             except Exception as exc:  # noqa: BLE001
-                logging.warning("Stimmenliste für %s nicht lesbar: %s", model_id, exc)
-                self._voices_cache[model_id] = []
+                self._voices_errors[model_id] = str(exc)
+                self._warn_rate_limited_locked(
+                    ("voices", model_id, str(exc)), "Stimmenliste für %s nicht lesbar: %s", model_id, exc,
+                )
+                return []
+            self._voices_cache[model_id] = voices
+            self._voices_errors.pop(model_id, None)
         return self._voices_cache[model_id]
 
     def _statuses_locked(self) -> dict[str, dict]:
@@ -330,7 +368,7 @@ class AppService:
                 for v in voices
             ],
             "languages": [
-                {"code": str(code), "label": language_label(str(code))}
+                {"code": str(code), "label": language_label(str(code)), "label_en": language_label_en(str(code))}
                 for code in model.get("languages", [])
             ],
             "instruction": instruction,
@@ -340,9 +378,10 @@ class AppService:
         }
 
     # -- snapshot --------------------------------------------------------------------
-    def snapshot(self) -> dict:
+    def snapshot(self, *, advance_version: bool = True) -> dict:
         with self._lock:
-            self._state_version += 1
+            if advance_version:
+                self._state_version += 1
             active_info = self._active_info_locked()
             selection = self._selection_locked(self.active_model_id)
             models = []
@@ -350,6 +389,8 @@ class AppService:
             active_setting = self.active_model_id
             for model in self.manager.models():
                 status = statuses[model["id"]]
+                requires = dict(model.get("requires", {}))
+                requires.setdefault("notes_en", "")
                 models.append({
                     "id": model["id"],
                     "name": model["name"],
@@ -360,11 +401,13 @@ class AppService:
                     "mode": _model_mode(model),
                     "languages": list(model.get("languages", [])),
                     "language_labels": [language_label(str(c)) for c in model.get("languages", [])],
+                    "language_labels_en": [language_label_en(str(c)) for c in model.get("languages", [])],
                     "license": model.get("license", ""),
                     "license_note": model.get("license_note", ""),
+                    "license_note_en": model.get("license_note_en", ""),
                     "source": model.get("source", ""),
                     "revision": str(model.get("revision", "")),
-                    "requires": model.get("requires", {}),
+                    "requires": requires,
                     "capabilities": model.get("capabilities", {}),
                     "size": self.manager.total_bytes(model),
                     "installed": bool(status["installed"]),
@@ -377,6 +420,7 @@ class AppService:
             can_stop = self.state == "playing" or (self.state == "loading" and self._loading_for_speak)
             return {
                 "version": VERSION,
+                "boot_id": BOOT_ID,
                 "state_version": self._state_version,
                 "hardware": {
                     "gpu": {
@@ -409,6 +453,7 @@ class AppService:
                 "task_active": self._task_active or self.tasks.running_kind() is not None,
                 "verify_result": dict(self.verify_result) if self.verify_result else None,
                 "models": models,
+                "voice_library_error": self._voice_library_error_locked(),
                 "language_labels": LANGUAGE_LABELS,
                 "language_labels_en": LANGUAGE_LABELS_EN,
             }
@@ -594,8 +639,16 @@ class AppService:
                 raise ApiError("Modellreparatur ist während Wiedergabe oder Laden nicht möglich.", 409)
             if self.tasks.running_kind() is not None:
                 raise ApiError("Es läuft bereits ein Download oder eine Integritätsprüfung. Bitte abwarten oder abbrechen.", 409)
-            if repair and installed and self.playback.loaded_model_id() == model_id:
-                self.playback.unload()
+            needs_unload = bool(repair and installed and self.playback.loaded_model_id() == model_id)
+        if needs_unload:
+            # Wait without holding the service lock: the worker's unload callback needs it.
+            if self.playback.unload(wait=True) is False:
+                raise ApiError("Das geladene Modell konnte nicht vor der Reparatur entladen werden. Bitte erneut versuchen.", 409)
+        with self._lock:
+            if repair and self.state != "idle":
+                raise ApiError("Modellreparatur ist während Wiedergabe oder Laden nicht möglich.", 409)
+            if self.tasks.running_kind() is not None:
+                raise ApiError("Es läuft bereits ein Download oder eine Integritätsprüfung. Bitte abwarten oder abbrechen.", 409)
             self.error_message = ""
             self.verify_result = None
             self.task = {
@@ -685,10 +738,13 @@ class AppService:
                 self.manager.delete(model_id)
             except OSError as exc:
                 raise ApiError(f"Modell konnte nicht gelöscht werden: {exc}", 500) from exc
-            self._voices_cache.pop(model_id, None)
-            self._invalidate_status()
-            if self.verify_result and self.verify_result.get("model_id") == model_id:
-                self.verify_result = None
+            finally:
+                # A partial delete still changed files on disk; drop stale caches.
+                self._voices_cache.pop(model_id, None)
+                self._voices_errors.pop(model_id, None)
+                self._invalidate_status()
+                if self.verify_result and self.verify_result.get("model_id") == model_id:
+                    self.verify_result = None
             self.error_message = ""
             self.status_message = f"Modell „{model['name']}“ gelöscht."
             return {"ok": True}

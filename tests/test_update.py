@@ -73,6 +73,8 @@ class UpdaterTests(unittest.TestCase):
         _write(self.root / ".gitignore", "python_embeded/\n")
         _write(self.root / "README.md", "# Alt\n")
         _write(self.root / "Start.bat", "@echo off\r\necho alt\r\n")
+        _write(self.root / "Update.bat", "@echo off\r\necho alt-Update\r\n")
+        _write(self.root / "package_release.py", "# alt packager\n")
         _write(self.root / "LICENSE", "MIT (alt)\n")
 
     def tearDown(self) -> None:
@@ -170,6 +172,8 @@ class UpdaterTests(unittest.TestCase):
             {"filename": "config/models.json", "status": "modified", "previous_filename": ""},
             {"filename": "extra/not_managed.txt", "status": "modified", "previous_filename": ""},
             {"filename": "README.md", "status": "modified", "previous_filename": ""},
+            {"filename": "Update.bat", "status": "modified", "previous_filename": ""},
+            {"filename": "package_release.py", "status": "modified", "previous_filename": ""},
             {"filename": "app/__pycache__/x.pyc", "status": "modified", "previous_filename": ""},
         ]
         downloaded: list[str] = []
@@ -191,8 +195,13 @@ class UpdaterTests(unittest.TestCase):
         self.assertIn("Start.bat", out)
         self.assertEqual(
             set(downloaded),
-            {"app/main.py", "app/new_file.py", "bin/runtime.txt", "config/models.json", "README.md"},
+            {
+                "app/main.py", "app/new_file.py", "bin/runtime.txt", "config/models.json",
+                "README.md", "Update.bat", "package_release.py",
+            },
         )
+        self.assertEqual((self.root / "Update.bat").read_text(encoding="utf-8"), "NEU: Update.bat")
+        self.assertEqual((self.root / "package_release.py").read_text(encoding="utf-8"), "NEU: package_release.py")
         self.assertEqual((self.root / "app/new_file.py").read_text(encoding="utf-8"), "NEU: app/new_file.py")
         self.assertFalse((self.root / "app/old_stale.py").exists())
         self.assertFalse((self.root / "tests/old_stale.py").exists())
@@ -255,6 +264,36 @@ class UpdaterTests(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", return_value=_Resp(json.dumps(payload).encode())):
             comp = update.compare_commits(local, SHA)
         self.assertEqual(len(comp["files"]), 299)
+
+    def test_compare_commits_requires_files_list_for_changes(self) -> None:
+        local = "a" * 40
+        malformed = [
+            {"status": "ahead", "ahead_by": 1, "behind_by": 0},
+            {"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": None},
+            {"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": {"filename": "app/main.py"}},
+            {"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": "app/main.py"},
+            {"status": "diverged", "ahead_by": 1, "behind_by": 1, "files": None},
+            {"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": [{"status": "modified"}]},
+            {"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": ["app/main.py"]},
+        ]
+        for payload in malformed:
+            with self.subTest(payload=payload):
+                with mock.patch("urllib.request.urlopen", return_value=_Resp(json.dumps(payload).encode())):
+                    with self.assertRaises(update.UpdateError):
+                        update.compare_commits(local, SHA)
+        identical = {"status": "identical", "ahead_by": 0, "behind_by": 0}
+        with mock.patch("urllib.request.urlopen", return_value=_Resp(json.dumps(identical).encode())):
+            comp = update.compare_commits(local, SHA)
+        self.assertEqual(comp["status"], "identical")
+        self.assertEqual(comp["files"], [])
+
+    def test_plan_includes_update_bat_and_package_release(self) -> None:
+        downloads, removals = update.plan_file_changes(self.root, [
+            {"filename": "Update.bat", "status": "modified", "previous_filename": ""},
+            {"filename": "package_release.py", "status": "modified", "previous_filename": ""},
+        ])
+        self.assertEqual(downloads, ["Update.bat", "package_release.py"])
+        self.assertEqual(removals, [])
 
     def test_plan_file_changes_renames_and_safety(self) -> None:
         downloads, removals = update.plan_file_changes(self.root, [
@@ -322,6 +361,76 @@ class UpdaterTests(unittest.TestCase):
         self.assertFalse((self.root / "app/new_file.py").exists())
         self.assertEqual((self.root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
         self.assertEqual(list((self.root / "cache").glob("update-*")), [])
+
+    def _fake_download(self, rel: str, sha: str, dest: Path) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text("NEU: " + rel, encoding="utf-8")
+
+    def test_apply_file_changes_locked_target_rollback_continues(self) -> None:
+        local = "a" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+        real_replace = update._replace_file
+        calls: list[Path] = []
+
+        def locked_readme(src: Path, dst: Path) -> None:
+            calls.append(dst)
+            if dst == self.root / "README.md":
+                raise OSError("Datei ist gesperrt")
+            real_replace(src, dst)
+
+        files = [
+            {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
+            {"filename": "app/new_file.py", "status": "added", "previous_filename": ""},
+            {"filename": "app/old_stale.py", "status": "removed", "previous_filename": ""},
+            {"filename": "README.md", "status": "modified", "previous_filename": ""},
+        ]
+        with mock.patch.object(update, "_replace_file", side_effect=locked_readme):
+            with self.assertRaises(update.UpdateError):
+                update.apply_file_changes(self.root, files, SHA, downloader=self._fake_download)
+        # README bleibt während Installation und Rollback gesperrt, ist aber unverändert
+        # und wird beim Wiederherstellen übersprungen; alles andere wird zurückgerollt.
+        self.assertEqual(calls.count(self.root / "README.md"), 1)
+        self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), "# Alt\n")
+        self.assertEqual((self.root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+        self.assertEqual((self.root / "app/old_stale.py").read_text(encoding="utf-8"), "stale\n")
+        self.assertFalse((self.root / "app/new_file.py").exists())
+        self.assertEqual((self.root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
+        # Vollständig wiederhergestellt -> Staging darf aufgeräumt werden.
+        self.assertEqual(list((self.root / "cache").glob("update-*")), [])
+
+    def test_apply_file_changes_restore_failure_keeps_backup(self) -> None:
+        local = "a" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+        real_replace = update._replace_file
+
+        def flaky_lock(src: Path, dst: Path) -> None:
+            if dst == self.root / "app/main.py":
+                raise OSError("Datei ist gesperrt")
+            if dst == self.root / "README.md" and dst.read_text(encoding="utf-8").startswith("NEU:"):
+                # README wurde ersetzt und ist während des Rollbacks gesperrt.
+                raise OSError("Datei ist gesperrt")
+            real_replace(src, dst)
+
+        files = [
+            {"filename": "README.md", "status": "modified", "previous_filename": ""},
+            {"filename": "app/new_file.py", "status": "added", "previous_filename": ""},
+            {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
+            {"filename": "app/old_stale.py", "status": "removed", "previous_filename": ""},
+        ]
+        with mock.patch.object(update, "_replace_file", side_effect=flaky_lock):
+            with self.assertRaises(update.UpdateError) as ctx:
+                update.apply_file_changes(self.root, files, SHA, downloader=self._fake_download)
+        self.assertIn("Wiederherstellung unvollständig", str(ctx.exception))
+        # Gesperrte README kann nicht wiederhergestellt werden -> Sicherung bleibt erhalten.
+        backups = list((self.root / "cache").glob("update-*/backup"))
+        self.assertEqual(len(backups), 1, backups)
+        self.assertEqual((backups[0] / "README.md").read_text(encoding="utf-8"), "# Alt\n")
+        self.assertEqual((backups[0] / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+        # Alle anderen Schritte laufen trotzdem durch.
+        self.assertEqual((self.root / "app/old_stale.py").read_text(encoding="utf-8"), "stale\n")
+        self.assertEqual((self.root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+        self.assertFalse((self.root / "app/new_file.py").exists())
+        self.assertEqual((self.root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
 
     def test_main_network_error_has_no_traceback(self) -> None:
         err = update.UpdateError("GitHub-Abfrage fehlgeschlagen. Bitte Internetverbindung prüfen.")

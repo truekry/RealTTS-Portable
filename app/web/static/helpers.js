@@ -109,5 +109,260 @@
     return inLang[0];
   }
 
-  return { decodePcmBase64, isTextFile, formatBytes, formatSeconds, highlightRange, nextVoiceForLanguage };
+  // ---------- version guard (server boot_id) ----------
+  // Returns { accept, stateVersion, bootId }: a new server process (boot_id change) resets
+  // the client's highest seen state_version so open tabs recover after a restart.
+  function nextStateVersion(currentVersion, currentBootId, snap) {
+    const version = Number(snap && snap.state_version);
+    const rawBoot = snap && snap.boot_id;
+    const bootId = rawBoot !== undefined && rawBoot !== null && rawBoot !== "" ? String(rawBoot) : null;
+    let stateVersion = Number(currentVersion) || 0;
+    let nextBoot = currentBootId !== undefined && currentBootId !== null && currentBootId !== ""
+      ? String(currentBootId) : null;
+    if (bootId !== null && bootId !== nextBoot) {
+      nextBoot = bootId;
+      stateVersion = 0;
+    }
+    if (Number.isFinite(version) && version > 0) {
+      if (stateVersion && version < stateVersion) {
+        return { accept: false, stateVersion, bootId: nextBoot };
+      }
+      stateVersion = Math.max(stateVersion, version);
+    }
+    return { accept: true, stateVersion, bootId: nextBoot };
+  }
+
+  // ---------- finish POST retry ----------
+  // Calls send() up to delays.length + 1 times, waiting delays[i-1] before retry i.
+  // Success requires an accepted===true response (or boolean true); accepted===false stops early.
+  async function retryFinish(send, delays, wait) {
+    const retries = Array.isArray(delays) ? delays : [];
+    const sleep = typeof wait === "function" ? wait : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    for (let attempt = 0; attempt <= retries.length; attempt += 1) {
+      if (attempt > 0) await sleep(Number(retries[attempt - 1]) || 0);
+      try {
+        const result = await send(attempt);
+        if (result === true || (result && result.accepted === true)) return true;
+        if (result && result.accepted === false) return false;
+      } catch (err) { /* retry */ }
+    }
+    return false;
+  }
+
+  // ---------- English translations of German server messages ----------
+  const DE_EN_VERBS = { gespeichert: "saved", aktualisiert: "updated", gelöscht: "deleted", importiert: "imported" };
+  const DE_EN_EXACT = {
+    "Bereit.": "Ready.",
+    "Wiedergabe pausiert.": "Playback paused.",
+    "Wiedergabe fortgesetzt.": "Playback resumed.",
+    "Wiedergabe gestoppt.": "Playback stopped.",
+    "Fertig vorgelesen.": "Finished reading.",
+    "Modell entladen (Arbeitsspeicher/VRAM freigegeben).": "Model unloaded (memory/VRAM freed).",
+    "Download wird vorbereitet …": "Preparing download …",
+    "Download wird abgebrochen …": "Cancelling download …",
+    "Download abgebrochen. Bereits geladene Daten bleiben erhalten und werden beim nächsten Start fortgesetzt.":
+      "Download cancelled. Already loaded data is kept and continues on the next start.",
+    "Integritätsprüfung läuft …": "Integrity check running …",
+    "Integritätsprüfung läuft (SHA-256) …": "Integrity check running (SHA-256) …",
+    "Referenzstimme gelöscht.": "Reference voice deleted.",
+    "Gespeicherte Stimme gelöscht.": "Saved voice deleted.",
+    "Kein Client hat Audiodaten abgerufen – Wiedergabe wurde beendet.":
+      "No client fetched audio data – playback was stopped.",
+    "Verbindung zum Server verloren – läuft die Anwendung noch?":
+      "Connection to the server lost – is the application still running?",
+    "Der Server hat keine Wiedergabe-Kennung geliefert.": "The server did not return a playback ID.",
+    "Bitte zuerst einen Text zum Vorlesen eingeben.": "Please enter some text to read aloud first.",
+    "Bitte eine Stimmbeschreibung eingeben, z. B. „Eine warme, freundliche weibliche Stimme, ruhig und klar.“":
+      "Please enter a voice description, e.g. “A warm, friendly female voice, calm and clear.”",
+    "Keine Referenzstimme vorhanden. Bitte zuerst im Bereich Stimmklonung eine Audiodatei hochladen.":
+      "No reference voice available. Please upload an audio file in the Voice cloning section first.",
+    "Der lokale Server ist nicht erreichbar. Läuft RealTTS Portable noch?":
+      "The local server is not reachable. Is RealTTS Portable still running?",
+    "Es läuft bereits eine Wiedergabe oder ein Modell wird geladen.":
+      "Playback is already running or a model is loading.",
+    "Das aktive Modell ist nicht installiert. Bitte zuerst ein Modell herunterladen und aktivieren.":
+      "The active model is not installed. Please download and activate a model first.",
+    "Für das aktive Modell sind keine Stimmen verfügbar.": "No voices are available for the active model.",
+    "Die gewählte Stimme ist für das aktive Modell nicht verfügbar. Bitte erneut auswählen.":
+      "The selected voice is not available for the active model. Please select again.",
+    "Die gewählte Stimme ist für das aktive Modell nicht verfügbar.":
+      "The selected voice is not available for the active model.",
+    "Es läuft keine Wiedergabe, die pausiert werden kann.": "No playback is running that can be paused.",
+    "Es läuft keine pausierte Wiedergabe.": "No paused playback is running.",
+    "Es läuft keine Wiedergabe, die gestoppt werden kann.": "No playback is running that can be stopped.",
+    "Stimme und Sprache können nicht während der Wiedergabe oder des Ladens gewechselt werden.":
+      "Voice and language cannot be changed during playback or loading.",
+    "Kein aktives Modell.": "No active model.",
+    "Diese Sprache wird vom aktiven Modell nicht unterstützt.":
+      "This language is not supported by the active model.",
+    "Für die gewählte Sprache ist keine Stimme verfügbar.": "No voice is available for the selected language.",
+    "Modellreparatur ist während Wiedergabe oder Laden nicht möglich.":
+      "Model repair is not possible during playback or loading.",
+    "Unbekanntes Modell.": "Unknown model.",
+    "Dieses Modell ist bereits installiert.": "This model is already installed.",
+    "Es läuft bereits ein Download oder eine Integritätsprüfung. Bitte abwarten oder abbrechen.":
+      "A download or integrity check is already running. Please wait or cancel it.",
+    "Es läuft bereits ein Download oder eine Integritätsprüfung.":
+      "A download or integrity check is already running.",
+    "Es ist kein Download aktiv.": "No download is active.",
+    "Modellwechsel ist während Wiedergabe oder Laden nicht möglich.":
+      "Switching models is not possible during playback or loading.",
+    "Bitte warten, bis Download oder Integritätsprüfung beendet sind.":
+      "Please wait until the download or integrity check has finished.",
+    "Das Modell ist noch nicht vollständig installiert. Bitte zuerst herunterladen.":
+      "The model is not fully installed yet. Please download it first.",
+    "Das Modell ist nicht installiert und kann nicht geprüft werden.":
+      "The model is not installed and cannot be verified.",
+    "Das Modell ist nicht installiert.": "The model is not installed.",
+    "Das aktive Modell kann nicht gelöscht werden. Bitte zuerst ein anderes Modell aktivieren.":
+      "The active model cannot be deleted. Please activate another model first.",
+    "Löschen ist während Wiedergabe oder Laden nicht möglich.":
+      "Deleting is not possible during playback or loading.",
+    "Bitte warten, bis Wiedergabe oder Laden beendet sind.":
+      "Please wait until playback or loading has finished.",
+    "Die Stimm-Anweisung ist zu lang (höchstens 600 Zeichen).":
+      "The voice instruction is too long (max. 600 characters).",
+    "Stimmstil-Anweisungen unterstützt nur Qwen3-TTS 1.7B CustomVoice.":
+      "Voice style instructions are only supported by Qwen3-TTS 1.7B CustomVoice.",
+    "Stimmstil-Anweisungen unterstützt nur Qwen3-TTS 1.7B CustomVoice. Bitte das Feld leeren.":
+      "Voice style instructions are only supported by Qwen3-TTS 1.7B CustomVoice. Please clear the field.",
+    "Die Audiodatei konnte nicht dekodiert werden.": "The audio file could not be decoded.",
+    "Für OmniVoice ist das Transkript der Referenzaufnahme erforderlich (der genaue gesprochene Text der Audiodatei).":
+      "For OmniVoice the transcript of the reference recording is required (the exact spoken text of the audio file).",
+    "Keine Audioausgabe verfügbar.": "No audio output available.",
+    // reference voice upload / clone validation
+    "Bitte einen Namen für die Referenzstimme angeben.": "Please enter a name for the reference voice.",
+    "Der Name der Referenzstimme darf höchstens 40 Zeichen lang sein.":
+      "The reference voice name may be at most 40 characters long.",
+    "Das Transkript darf höchstens 2000 Zeichen lang sein.": "The transcript may be at most 2000 characters long.",
+    "Die hochgeladene Audiodatei ist leer.": "The uploaded audio file is empty.",
+    "Die Audiodatei ist zu groß (erlaubt sind höchstens 25 MB).": "The audio file is too large (max. 25 MB).",
+    "Nur WAV-, FLAC- und OGG-Audiodateien werden unterstützt (kein MP3).":
+      "Only WAV, FLAC and OGG audio files are supported (no MP3).",
+    "Die Audiodatei enthält keine gültigen Audiodaten.": "The audio file does not contain valid audio data.",
+    "Bitte eine Mono- oder Stereo-Aufnahme verwenden.": "Please use a mono or stereo recording.",
+    "Die Referenzaufnahme ist zu kurz (mindestens 1 Sekunde nötig).":
+      "The reference recording is too short (at least 1 second required).",
+    "Die Referenzaufnahme ist zu lang (höchstens 60 Sekunden).":
+      "The reference recording is too long (max. 60 seconds).",
+    "Diese Referenzstimme existiert nicht (mehr).": "This reference voice no longer exists.",
+    "Ungültiges Sprechtempo.": "Invalid speaking speed.",
+    "Die Audiodatei der Referenzstimme ist ungültig.": "The reference voice's audio file is invalid.",
+    "Die Audiodatei der Referenzstimme fehlt.": "The reference voice's audio file is missing.",
+    "Die Audiodatei der Referenzstimme ist zu groß für den Export.":
+      "The reference voice's audio file is too large to export.",
+    "Ungültige Stimmendatei (JSON-Objekt erwartet).": "Invalid voice file (JSON object expected).",
+    "Ungültige Stimmendatei (Format „realtts-clone“ erwartet).":
+      "Invalid voice file (“realtts-clone” format expected).",
+    "Nicht unterstützte Version der Stimmendatei.": "Unsupported voice file version.",
+    "Die Stimmendatei enthält keine Audiodaten.": "The voice file contains no audio data.",
+    "Die Audiodaten in der Stimmendatei konnten nicht dekodiert werden.":
+      "The audio data in the voice file could not be decoded.",
+    "Die Stimmendatei ist beschädigt (Prüfsumme stimmt nicht).":
+      "The voice file is corrupted (checksum mismatch).",
+    "Ungültiges Sprechtempo in der Stimmendatei.": "Invalid speaking speed in the voice file.",
+    "Referenzstimmen können nur mit dem aktiven Voice-Cloning-Modell (Qwen3-TTS 1.7B Base oder OmniVoice) hochgeladen werden. Bitte dieses Modell zuerst herunterladen und aktivieren.":
+      "Reference voices can only be uploaded with the active voice-cloning model (Qwen3-TTS 1.7B Base or OmniVoice). Please download and activate that model first.",
+    "Referenzstimmen können nur mit dem aktiven Voice-Cloning-Modell (OmniVoice oder Qwen3-TTS 1.7B Base) importiert werden. Bitte dieses Modell zuerst aktivieren.":
+      "Reference voices can only be imported with the active voice-cloning model (OmniVoice or Qwen3-TTS 1.7B Base). Please activate that model first.",
+    "Stimmen können nur mit dem aktiven VoiceDesign-Modell (OmniVoice oder Qwen3-TTS 1.7B VoiceDesign) gespeichert werden. Bitte dieses Modell zuerst herunterladen und aktivieren.":
+      "Voices can only be saved with the active VoiceDesign model (OmniVoice or Qwen3-TTS 1.7B VoiceDesign). Please download and activate that model first.",
+    // saved voice profiles (designs)
+    "Bitte einen Namen für die gespeicherte Stimme angeben.": "Please enter a name for the saved voice.",
+    "Der Name darf höchstens 40 Zeichen lang sein.": "The name may be at most 40 characters long.",
+    "Die Stimmbeschreibung darf höchstens 600 Zeichen lang sein.":
+      "The voice description may be at most 600 characters long.",
+    "Eine gespeicherte Stimme mit diesem Namen existiert bereits.":
+      "A saved voice with this name already exists.",
+    "Diese gespeicherte Stimme existiert nicht (mehr).": "This saved voice no longer exists.",
+    "Bitte zuerst eine Stimmbeschreibung eingeben, bevor du sie speicherst.":
+      "Please enter a voice description first before saving.",
+    "Die Referenzstimmen-Liste hat ein ungültiges Format.": "The reference voice list has an invalid format.",
+    "Die Liste gespeicherter Stimmen hat ein ungültiges Format.": "The saved voice list has an invalid format.",
+  };
+  const DE_EN_PATTERNS = [
+    [/^Synthese wird vorbereitet\s*(?:…|\.\.\.|\.)?$/, "Preparing synthesis …"],
+    [/^Wiedergabe wird gestoppt\s*(?:…|\.\.\.|\.)?$/, "Stopping playback …"],
+    [/^Lade Modell „(.+?)“\s*(?:…|\.\.\.|\.)?\s*\(einmalig, bitte warten\)$/, "Loading model “$1” … (one-time, please wait)"],
+    [/^Modell „(.+?)“ geladen in (.+) \(bleibt warm, bis das Modell wechselt\)\.$/,
+      "Model “$1” loaded in $2 (stays warm until the model changes)."],
+    [/^Modell „(.+?)“ geladen\.$/, "Model “$1” loaded."],
+    [/^Modell „(.+?)“ installiert und per SHA-256 geprüft\.$/, "Model “$1” installed and verified (SHA-256)."],
+    [/^Modell „(.+?)“ gelöscht\.$/, "Model “$1” deleted."],
+    [/^Modell konnte nicht gelöscht werden: (.+)$/, "Model could not be deleted: $1"],
+    [/^Download gestartet: (.+)$/, "Download started: $1"],
+    [/^Reparatur gestartet: (.+)$/, "Repair started: $1"],
+    [/^Download fehlgeschlagen: (.+)$/, (m, rest) => `Download failed: ${translateMessage(rest)}`],
+    [/^Integritätsprüfung „(.+?)“: alle Dateien in Ordnung \(SHA-256 stimmt\)\.$/,
+      "Integrity check “$1”: all files OK (SHA-256 matches)."],
+    [/^Integritätsprüfung „(.+?)“ läuft\s*(?:…|\.\.\.|\.)?$/, "Integrity check for “$1” running …"],
+    [/^Integritätsprüfung „(.+?)“ fehlgeschlagen: (.+)$/,
+      (m, name, rest) => `Integrity check “${name}” failed: ${translateVerifyMessage(rest)}`],
+    [/^Vorlesen mit (.+?) …$/, "Reading with $1 …"],
+    [/^Referenzstimme „(.+?)“ gespeichert \((.+)\)\.$/, "Reference voice “$1” saved ($2)."],
+    [/^Referenzstimme „(.+?)“ (gespeichert|aktualisiert|gelöscht|importiert)\.$/,
+      (m, name, verb) => `Reference voice “${name}” ${DE_EN_VERBS[verb]}.`],
+    [/^Stimme „(.+?)“ (gespeichert|aktualisiert)\.$/,
+      (m, name, verb) => `Voice “${name}” ${DE_EN_VERBS[verb]}.`],
+    [/^Die Audiodatei konnte nicht gelesen werden: (.*)$/, "The audio file could not be read: $1"],
+    [/^Ungültiger Wert für (.+)\.$/, "Invalid value for $1."],
+    [/^Die Referenzstimmen-Liste konnte nicht gelesen werden: (.*)$/,
+      "The reference voice list could not be read: $1"],
+    [/^Die Referenzstimmen-Liste ist beschädigt \(ungültiges JSON\): (.*)$/,
+      "The reference voice list is corrupted (invalid JSON): $1"],
+    [/^Die Liste gespeicherter Stimmen konnte nicht gelesen werden: (.*)$/,
+      "The saved voice list could not be read: $1"],
+    [/^Die Liste gespeicherter Stimmen ist beschädigt \(ungültiges JSON\): (.*)$/,
+      "The saved voice list is corrupted (invalid JSON): $1"],
+    [/^Nicht genügend Speicherplatz für „(.+?)“: benötigt werden noch (.+?) \(inkl\. Reserve\), frei sind (.+?) auf dem Laufwerk von (.+?)\.$/,
+      "Not enough disk space for “$1”: still needed $2 (including reserve), free $3 on the drive of $4."],
+    [/^Integritätsprüfung fehlgeschlagen für (.+?): Die heruntergeladene Datei ist beschädigt \(SHA-256 stimmt nicht\) und wurde entfernt\. Bitte erneut herunterladen\.$/,
+      "Integrity check failed for $1: The downloaded file is corrupted (SHA-256 mismatch) and was removed. Please download again."],
+    [/^Download von (.+?) fehlgeschlagen: (.+)$/, "Download of $1 failed: $2"],
+    [/^Netzwerkfehler beim Herunterladen von (.+?): (.*?)\. Bitte Internetverbindung prüfen und den Download erneut starten \(er wird fortgesetzt\)\.$/,
+      "Network error while downloading $1: $2. Please check the internet connection and restart the download (it will resume)."],
+    [/^Download von (.+?) wurde unterbrochen: (.*?)\. Bitte erneut starten \(der Download wird fortgesetzt\)\.$/,
+      "Download of $1 was interrupted: $2. Please restart (the download will resume)."],
+    [/^Download von (.+?) unvollständig \((.+?) von (.+?)\)\. Bitte erneut starten; der Download wird fortgesetzt\.$/,
+      "Download of $1 incomplete ($2 of $3). Please restart; the download will resume."],
+    [/^Schreibfehler beim Herunterladen von (.+?): (.*?)\. Möglicherweise ist der Datenträger voll oder nicht beschreibbar\.$/,
+      "Write error while downloading $1: $2. The disk may be full or not writable."],
+    [/^Downloadfehler: Die Datei (.+?) ist größer als im Katalog angegeben\.$/,
+      "Download error: The file $1 is larger than specified in the catalog."],
+    [/^Unerwarteter Fehler beim Download: (.+)$/, "Unexpected error during download: $1"],
+    [/^Anfrage fehlgeschlagen \(HTTP (\d+)\)\.$/, "Request failed (HTTP $1)."],
+    [/^Unerwarteter Fehler: (.*)$/, "Unexpected error: $1"],
+  ];
+  // Verify detail strings look like "<file>: Datei fehlt" / "<file>: OK" joined by "; ".
+  function translateVerifyMessage(message, lang) {
+    const text = message === null || message === undefined ? "" : String(message);
+    if (!text || lang === "de") return text;
+    return text.split("; ").map((part) => {
+      const match = /^([^:]+): (.*)$/.exec(part);
+      if (!match) return translateOneVerifyDetail(part);
+      return `${match[1]}: ${translateOneVerifyDetail(match[2])}`;
+    }).join("; ");
+  }
+  function translateOneVerifyDetail(detail) {
+    if (detail === "OK") return "OK";
+    if (detail === "Datei fehlt") return "file missing";
+    if (detail === "SHA-256 stimmt nicht (Datei beschädigt)") return "SHA-256 mismatch (file corrupted)";
+    const size = /^falsche Größe \((.*) statt (.*)\)$/.exec(detail);
+    if (size) return `wrong size (${size[1]} instead of ${size[2]})`;
+    return detail;
+  }
+  function translateMessage(message, lang) {
+    const text = message === null || message === undefined ? "" : String(message);
+    if (!text || lang === "de") return text;
+    if (Object.prototype.hasOwnProperty.call(DE_EN_EXACT, text)) return DE_EN_EXACT[text];
+    for (const [pattern, replacement] of DE_EN_PATTERNS) {
+      if (pattern.test(text)) return text.replace(pattern, replacement);
+    }
+    return text;
+  }
+
+  return {
+    decodePcmBase64, isTextFile, formatBytes, formatSeconds, highlightRange, nextVoiceForLanguage,
+    translateMessage, translateVerifyMessage, nextStateVersion, retryFinish,
+  };
 });

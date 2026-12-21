@@ -10,6 +10,10 @@ const {
   formatSeconds,
   highlightRange,
   nextVoiceForLanguage,
+  translateMessage,
+  translateVerifyMessage,
+  nextStateVersion,
+  retryFinish,
 } = require("../app/web/static/helpers.js");
 
 function pcmBase64(int16Values) {
@@ -185,4 +189,117 @@ test("nextVoiceForLanguage returns null when the language has no voices", () => 
   const voices = [{ id: "qwen:vivian:de", language: "de", speaker: "Vivian" }];
   assert.equal(nextVoiceForLanguage(voices, "qwen:vivian:de", "fr"), null);
   assert.equal(nextVoiceForLanguage(null, "x", "en"), null);
+});
+
+test("translateMessage translates German validation errors and leaves German mode untouched", () => {
+  assert.equal(translateMessage("Die Referenzaufnahme ist zu kurz (mindestens 1 Sekunde nötig).", "en"),
+    "The reference recording is too short (at least 1 second required).");
+  assert.equal(translateMessage("Die Audiodatei ist zu groß (erlaubt sind höchstens 25 MB).", "en"),
+    "The audio file is too large (max. 25 MB).");
+  assert.equal(translateMessage("Bitte einen Namen für die gespeicherte Stimme angeben.", "en"),
+    "Please enter a name for the saved voice.");
+  assert.equal(translateMessage("Eine gespeicherte Stimme mit diesem Namen existiert bereits.", "en"),
+    "A saved voice with this name already exists.");
+  assert.equal(translateMessage("Die Audiodatei konnte nicht gelesen werden: kaputt", "en"),
+    "The audio file could not be read: kaputt");
+  assert.equal(translateMessage("Für OmniVoice ist das Transkript der Referenzaufnahme erforderlich (der genaue gesprochene Text der Audiodatei).", "en"),
+    "For OmniVoice the transcript of the reference recording is required (the exact spoken text of the audio file).");
+  assert.equal(translateMessage("Ungültiges Sprechtempo.", "en"), "Invalid speaking speed.");
+  // German UI keeps the original text.
+  assert.equal(translateMessage("Die Referenzaufnahme ist zu kurz (mindestens 1 Sekunde nötig).", "de"),
+    "Die Referenzaufnahme ist zu kurz (mindestens 1 Sekunde nötig).");
+  // Unknown German text passes through unchanged.
+  assert.equal(translateMessage("Unbekannter Text.", "en"), "Unbekannter Text.");
+});
+
+test("translateMessage translates manager download and verify messages", () => {
+  assert.equal(
+    translateMessage("Nicht genügend Speicherplatz für „Test“: benötigt werden noch 2,0 GB (inkl. Reserve), frei sind 1,0 GB auf dem Laufwerk von C:\\RealTTS.", "en"),
+    "Not enough disk space for “Test”: still needed 2,0 GB (including reserve), free 1,0 GB on the drive of C:\\RealTTS.",
+  );
+  assert.equal(
+    translateMessage("Integritätsprüfung fehlgeschlagen für talker.gguf: Die heruntergeladene Datei ist beschädigt (SHA-256 stimmt nicht) und wurde entfernt. Bitte erneut herunterladen.", "en"),
+    "Integrity check failed for talker.gguf: The downloaded file is corrupted (SHA-256 mismatch) and was removed. Please download again.",
+  );
+  assert.equal(
+    translateMessage("Integritätsprüfung „Test“ fehlgeschlagen: talker.gguf: Datei fehlt; codec.gguf: OK", "en"),
+    "Integrity check “Test” failed: talker.gguf: file missing; codec.gguf: OK",
+  );
+  assert.equal(
+    translateMessage("Integritätsprüfung „Test“: alle Dateien in Ordnung (SHA-256 stimmt).", "en"),
+    "Integrity check “Test”: all files OK (SHA-256 matches).",
+  );
+  assert.equal(
+    translateMessage("Download fehlgeschlagen: Download von talker.gguf fehlgeschlagen: HTTP 404 Not Found (https://x)", "en"),
+    "Download failed: Download of talker.gguf failed: HTTP 404 Not Found (https://x)",
+  );
+});
+
+test("translateVerifyMessage translates verify detail lines", () => {
+  assert.equal(translateVerifyMessage("talker.gguf: Datei fehlt", "en"), "talker.gguf: file missing");
+  assert.equal(translateVerifyMessage("talker.gguf: falsche Größe (1 KB statt 2 KB)", "en"),
+    "talker.gguf: wrong size (1 KB instead of 2 KB)");
+  assert.equal(translateVerifyMessage("talker.gguf: SHA-256 stimmt nicht (Datei beschädigt)", "en"),
+    "talker.gguf: SHA-256 mismatch (file corrupted)");
+  assert.equal(translateVerifyMessage("talker.gguf: OK", "en"), "talker.gguf: OK");
+  assert.equal(
+    translateVerifyMessage("a.bin: Datei fehlt; b.bin: falsche Größe (1 B statt 2 B); c.bin: OK", "en"),
+    "a.bin: file missing; b.bin: wrong size (1 B instead of 2 B); c.bin: OK",
+  );
+  assert.equal(translateVerifyMessage("talker.gguf: Datei fehlt", "de"), "talker.gguf: Datei fehlt");
+});
+
+test("nextStateVersion rejects stale snapshots and resets on a new server boot_id", () => {
+  let state = { stateVersion: 0, bootId: null };
+  const apply = (snap) => {
+    const d = nextStateVersion(state.stateVersion, state.bootId, snap);
+    if (d.accept) state = { stateVersion: d.stateVersion, bootId: d.bootId };
+    return d.accept;
+  };
+  assert.equal(apply({ boot_id: "boot-a", state_version: 5 }), true);
+  assert.equal(state.stateVersion, 5);
+  assert.equal(state.bootId, "boot-a");
+  assert.equal(apply({ boot_id: "boot-a", state_version: 4 }), false);
+  assert.equal(state.stateVersion, 5);
+  assert.equal(apply({ boot_id: "boot-a", state_version: 6 }), true);
+  assert.equal(state.stateVersion, 6);
+  // Server restart: lower version with a new boot_id is accepted and resets the guard.
+  assert.equal(apply({ boot_id: "boot-b", state_version: 1 }), true);
+  assert.equal(state.stateVersion, 1);
+  assert.equal(state.bootId, "boot-b");
+  assert.equal(apply({ boot_id: "boot-b", state_version: 2 }), true);
+  assert.equal(state.stateVersion, 2);
+  // Older servers without boot_id keep the previous monotonic behavior.
+  assert.equal(apply({ state_version: 99 }), true);
+  assert.equal(state.stateVersion, 99);
+  assert.equal(apply({ state_version: 1 }), false);
+});
+
+test("retryFinish retries a failed finish request until accepted", async () => {
+  let calls = 0;
+  const waits = [];
+  const ok = await retryFinish(() => {
+    calls += 1;
+    if (calls === 1) throw new Error("network");
+    return { ok: true, accepted: true };
+  }, [400, 1200], async (ms) => { waits.push(ms); });
+  assert.equal(ok, true);
+  assert.equal(calls, 2);
+  assert.deepEqual(waits, [400]);
+
+  let rejectedCalls = 0;
+  const notAccepted = await retryFinish(() => {
+    rejectedCalls += 1;
+    return { ok: true, accepted: false };
+  }, [10, 20], async () => {});
+  assert.equal(notAccepted, false);
+  assert.equal(rejectedCalls, 1);
+
+  let failingCalls = 0;
+  const failed = await retryFinish(() => {
+    failingCalls += 1;
+    throw new Error("offline");
+  }, [10, 20], async () => {});
+  assert.equal(failed, false);
+  assert.equal(failingCalls, 3);
 });

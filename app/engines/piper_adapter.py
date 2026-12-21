@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Iterator
 
-from .base import AudioChunk, EngineError, TTSEngine, Voice
+from .base import LOAD_CANCELLED_MESSAGE, AudioChunk, EngineError, LoadCancelled, TTSEngine, Voice
 
 _SAMPLE_TEXT = "Hallo."
 
@@ -52,9 +52,11 @@ class PiperAdapter(TTSEngine):
             for v in self.model.get("voices", [])
         ]
 
-    def load(self, root: Path) -> None:
+    def load(self, root: Path, cancel: threading.Event | None = None) -> None:
         if self._voice is not None:
             return
+        if cancel is not None and cancel.is_set():
+            raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
         onnx_files = [f for f in self.model.get("files", []) if f["path"].endswith(".onnx")]
         if not onnx_files:
             raise EngineError("Modellkatalog enthält keine Piper-Modelldatei (.onnx).")
@@ -66,6 +68,8 @@ class PiperAdapter(TTSEngine):
             from piper_tts import PiperVoice, SynthesisConfig
         except Exception as exc:
             raise EngineError(f"Piper-Bibliothek (piper-tts) konnte nicht importiert werden: {exc}") from exc
+        if cancel is not None and cancel.is_set():
+            raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
         started = time.perf_counter()
         try:
             voice = PiperVoice.load(
@@ -76,15 +80,26 @@ class PiperAdapter(TTSEngine):
         except Exception as exc:
             raise EngineError(f"Piper-Modell konnte nicht geladen werden: {exc}") from exc
         loaded = time.perf_counter()
+        if cancel is not None and cancel.is_set():
+            raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
 
         self._sample_rate = int(voice.config.sample_rate)
         self._voice = voice
         # Move espeak-ng / ONNX first-call overhead into model loading.
+        cancelled = False
         try:
             for _chunk in voice.synthesize(_SAMPLE_TEXT, syn_config=SynthesisConfig()):
-                pass
+                if cancel is not None and cancel.is_set():
+                    cancelled = True
+                    break
         except Exception:
-            logging.warning("Piper-Aufwärmtest fehlgeschlagen; erster Satz wird entsprechend langsamer.", exc_info=True)
+            if cancel is not None and cancel.is_set():
+                cancelled = True
+            else:
+                logging.warning("Piper-Aufwärmtest fehlgeschlagen; erster Satz wird entsprechend langsamer.", exc_info=True)
+        if cancelled:
+            self._voice = None
+            raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
         logging.info(
             "Piper-Modell geladen in %.3f s (ONNX %.3f s, Vorwärmen %.3f s)",
             time.perf_counter() - started,

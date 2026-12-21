@@ -69,6 +69,13 @@ class ModelManager:
     def _part_path(dest: Path) -> Path:
         return dest.with_name(dest.name + ".part")
 
+    @staticmethod
+    def _file_size(path: Path) -> int | None:
+        try:
+            return path.stat().st_size if path.is_file() else None
+        except OSError:
+            return None
+
     @classmethod
     def part_file(cls, relative_path: str) -> Path:
         return cls._part_path(resolve_relative(relative_path))
@@ -86,13 +93,14 @@ class ModelManager:
             total += size
             dest = resolve_relative(entry["path"])
             part = self._part_path(dest)
-            if dest.is_file() and dest.stat().st_size == size:
+            if self._file_size(dest) == size:
                 have += size
                 complete_files += 1
             else:
                 installed = False
-                if part.is_file():
-                    have += min(part.stat().st_size, size)
+                part_size = self._file_size(part)
+                if part_size is not None:
+                    have += min(part_size, size)
                     part_files += 1
         return {
             "installed": installed,
@@ -132,18 +140,26 @@ class ModelManager:
 
     def delete(self, model_id: str) -> None:
         model = self.get(model_id)
-        # Files shared with another installed model (e.g. the Qwen tokenizer) must stay.
-        shared_paths = {
-            entry["path"]
-            for other in self._models
-            if other["id"] != model_id and self.status(other["id"])["installed"]
-            for entry in other.get("files", [])
-        }
+        deleted = getattr(self, "_deleted_models", None)
+        if deleted is None:
+            deleted = set()
+            self._deleted_models = deleted
+        # Files shared with another model that still has them complete or partially
+        # downloaded (e.g. the Qwen tokenizer) must stay.
+        shared_paths: set[str] = set()
+        for other in self._models:
+            if other["id"] == model_id or other["id"] in deleted:
+                continue
+            for entry in other.get("files", []):
+                dest = resolve_relative(entry["path"])
+                if (self._file_size(dest) == int(entry["size"])
+                        or self._file_size(self._part_path(dest)) is not None):
+                    shared_paths.add(entry["path"])
         for entry in model["files"]:
             dest = resolve_relative(entry["path"])
-            self._part_path(dest).unlink(missing_ok=True)
             if entry["path"] in shared_paths:
                 continue
+            self._part_path(dest).unlink(missing_ok=True)
             dest.unlink(missing_ok=True)
             parent = dest.parent
             try:
@@ -152,6 +168,7 @@ class ModelManager:
                     parent = parent.parent
             except OSError:
                 pass
+        deleted.add(model_id)
         logging.info("Modell %s gelöscht", model_id)
 
     # -- download -----------------------------------------------------------
@@ -170,21 +187,27 @@ class ModelManager:
         # counted in the free-space check instead of being skipped as installed.
         already_valid: set[int] = set()
         needed = 0
+        reclaimable = 0
         for index, entry in enumerate(model["files"]):
             dest = resolve_relative(entry["path"])
             size = int(entry["size"])
-            if (dest.is_file() and dest.stat().st_size == size
+            dest_size = self._file_size(dest)
+            if (dest_size == size
                     and self._sha256(dest, cancel) == str(entry["sha256"]).lower()):
                 already_valid.add(index)
                 continue
-            part = self._part_path(dest)
-            have = min(part.stat().st_size, size) if part.is_file() else 0
+            if dest_size is not None:
+                # Invalid existing files are unlinked before downloading; count their space as free.
+                reclaimable += dest_size
+            part_size = self._file_size(self._part_path(dest))
+            have = min(part_size, size) if part_size is not None else 0
             needed += max(0, size - have)
         free = shutil.disk_usage(ROOT).free
-        if free < needed + _MIN_FREE_MARGIN:
+        required = needed + _MIN_FREE_MARGIN - reclaimable
+        if free < required:
             raise DownloadError(
                 f"Nicht genügend Speicherplatz für „{model['name']}“: benötigt werden noch "
-                f"{format_bytes(needed + _MIN_FREE_MARGIN)} (inkl. Reserve), frei sind "
+                f"{format_bytes(max(0, required))} (inkl. Reserve), frei sind "
                 f"{format_bytes(free)} auf dem Laufwerk von {ROOT}."
             )
 
@@ -196,6 +219,10 @@ class ModelManager:
             part = self._part_path(dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
             if index in already_valid:
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError as exc:
+                    logging.debug("Veraltete Teildatei %s konnte nicht entfernt werden: %s", part.name, exc)
                 base += size
                 report(base, total, f"{dest.name} ist bereits vorhanden und geprüft")
                 continue
@@ -213,6 +240,9 @@ class ModelManager:
             os.replace(part, dest)
             base += size
             report(base, total, f"{dest.name} installiert und geprüft")
+        deleted = getattr(self, "_deleted_models", None)
+        if deleted is not None:
+            deleted.discard(model_id)
         logging.info("Modell %s vollständig heruntergeladen und geprüft", model_id)
 
     def _download_file(

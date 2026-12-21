@@ -13,6 +13,13 @@ class EngineError(RuntimeError):
     """User-facing engine failure with a clear message."""
 
 
+LOAD_CANCELLED_MESSAGE = "Modell-Laden abgebrochen: Stopp angefordert."
+
+
+class LoadCancelled(EngineError):
+    """Raised when load() stops because its cancel event was set."""
+
+
 @dataclass(frozen=True)
 class Voice:
     id: str
@@ -42,8 +49,12 @@ class TTSEngine(ABC):
         """Available voices; must work without loading the model."""
 
     @abstractmethod
-    def load(self, root: Path) -> None:
-        """Load the model (blocking; called from the worker thread only)."""
+    def load(self, root: Path, cancel: threading.Event | None = None) -> None:
+        """Load the model (blocking; called from the worker thread only).
+
+        ``cancel`` may be set while loading; adapters check it at interruptible points,
+        clean up and raise ``LoadCancelled`` so the caller can treat the load as stopped.
+        """
 
     @abstractmethod
     def synthesize_stream(

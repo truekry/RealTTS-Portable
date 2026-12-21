@@ -24,6 +24,15 @@ _STATIC_FILES = {
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
 
+def _repair_flag(data: dict) -> bool:
+    if "repair" not in data:
+        return False
+    value = data["repair"]
+    if not isinstance(value, bool):
+        raise ApiError("Ungültiger Wert für repair (true oder false erwartet).", 400)
+    return value
+
+
 _POST_ROUTES = {
     "/api/speak": lambda s, d: s.speak(d.get("text"), d.get("voice_id"), d.get("instruct"), d.get("speed"), d.get("volume")),
     "/api/pause": lambda s, d: s.pause_playback(),
@@ -33,7 +42,7 @@ _POST_ROUTES = {
     "/api/selection": lambda s, d: s.set_selection(d.get("voice_id"), d.get("language"), d.get("instruct")),
     "/api/audio/finished": lambda s, d: s.audio_finished(str(d.get("utterance_id") or "")),
     "/api/models/download": lambda s, d: s.start_download(
-        str(d.get("model_id") or ""), repair=bool(d.get("repair"))
+        str(d.get("model_id") or ""), repair=_repair_flag(d)
     ),
     "/api/models/cancel": lambda s, d: s.cancel_download(),
     "/api/models/activate": lambda s, d: s.activate_model(str(d.get("model_id") or "")),
@@ -246,6 +255,27 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._error(500, "Interner Serverfehler. Details stehen in logs/app.log.")
 
     def do_HEAD(self) -> None:  # noqa: N802
+        # Reject API routes with side effects (notably /api/audio/next pops a chunk).
+        # /api/state may be probed without advancing the snapshot version.
+        path = urlparse(self.path).path
+        if path == "/api/state":
+            try:
+                if not self._host_allowed():
+                    self._error(403, "Dieser Host ist im lokalen Modus nicht erlaubt.")
+                    return
+                if not self._token_ok():
+                    self._error(403, "Ungültiges oder fehlendes App-Token. Bitte die Seite neu laden.")
+                    return
+                self._send_json(200, self.app.service.snapshot(advance_version=False))
+            except ApiError as exc:
+                self._error(exc.status, exc.message)
+            except Exception:  # noqa: BLE001
+                logging.exception("Fehler bei HEAD %s", path)
+                self._error(500, "Interner Serverfehler. Details stehen in logs/app.log.")
+            return
+        if path == "/api" or path.startswith("/api/"):
+            self._error(405, "HEAD wird für API-Endpunkte nicht unterstützt.")
+            return
         self.do_GET()
 
     # -- POST ----------------------------------------------------------------------

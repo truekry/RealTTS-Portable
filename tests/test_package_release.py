@@ -8,6 +8,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "package_release.py"
@@ -91,10 +92,79 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("RealTTS-Portable/.realtts-commit", names)
         self.assertIn("RealTTS-Portable/python_embeded/python.exe", names)
         self.assertNotIn("RealTTS-Portable/config/access_token.txt", names)
+        # Keine temporären Arbeitsordner/Archive zurücklassen.
+        leftovers = [p.name for p in dest.parent.iterdir() if p.name not in (dest.name, dest.name + ".zip")]
+        self.assertEqual(leftovers, [])
 
     def test_refuses_source_as_dest(self) -> None:
         with self.assertRaises(package_release.PackageError):
             package_release.build_package(self.repo, self.repo)
+
+    def test_refuses_dirty_tracked_worktree(self) -> None:
+        _write(self.repo / "app/main.py", "print('uncommitted')\n")
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest)
+        self.assertIn("uncommittete Änderungen", str(ctx.exception))
+        self.assertIn("app/main.py", str(ctx.exception))
+        self.assertFalse(dest.exists())
+
+    def test_untracked_runtime_files_do_not_block_packaging(self) -> None:
+        # setUp legt nur nicht versionierte Laufzeitdaten an; Paketieren muss klappen.
+        dest = self.base / "out" / "RealTTS-Portable"
+        package_release.build_package(self.repo, dest)
+        self.assertFalse((dest / "config/access_token.txt").exists())
+        self.assertTrue((dest / ".realtts-commit").is_file())
+
+    def test_copy_failure_leaves_no_partial_dest_and_keeps_old_zip(self) -> None:
+        out = self.base / "out"
+        dest = out / "RealTTS-Portable"
+        out.mkdir(parents=True, exist_ok=True)
+        old_zip = out / (dest.name + ".zip")
+        old_zip.write_bytes(b"alter zip")
+
+        real_copy = package_release.shutil.copy2
+        calls = []
+
+        def failing_copy(src, dst, *args, **kwargs):
+            calls.append(dst)
+            if len(calls) == 2:
+                raise OSError("Datentr\u00e4ger voll")
+            return real_copy(src, dst, *args, **kwargs)
+
+        with mock.patch.object(package_release.shutil, "copy2", side_effect=failing_copy):
+            with self.assertRaises(OSError):
+                package_release.build_package(self.repo, dest, make_zip=True)
+        self.assertFalse(dest.exists())
+        self.assertEqual(old_zip.read_bytes(), b"alter zip")
+        self.assertEqual([p.name for p in out.iterdir()], [old_zip.name])
+
+    def test_zip_failure_keeps_old_zip_and_leaves_no_dest(self) -> None:
+        out = self.base / "out"
+        dest = out / "RealTTS-Portable"
+        out.mkdir(parents=True, exist_ok=True)
+        old_zip = out / (dest.name + ".zip")
+        old_zip.write_bytes(b"alter zip")
+
+        class FailingZip:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def write(self, *args, **kwargs):
+                raise OSError("Zip-Schreibfehler")
+
+        with mock.patch.object(package_release.zipfile, "ZipFile", FailingZip):
+            with self.assertRaises(OSError):
+                package_release.build_package(self.repo, dest, make_zip=True)
+        self.assertFalse(dest.exists())
+        self.assertEqual(old_zip.read_bytes(), b"alter zip")
+        self.assertEqual([p.name for p in out.iterdir()], [old_zip.name])
 
 
 if __name__ == "__main__":

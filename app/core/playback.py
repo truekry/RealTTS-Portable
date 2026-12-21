@@ -48,8 +48,6 @@ class PlaybackCallbacks:
 class AudioFeed:
     """Bounded queue of 24 kHz PCM chunks for one utterance, consumed by the browser."""
 
-    PAUSED_GRACE_SECONDS = 300.0
-
     def __init__(self, utterance_id: str, max_buffer_seconds: float = 2.5,
                  consumer_timeout: float = 30.0, is_paused=None,
                  paused_grace: float | None = 300.0) -> None:
@@ -212,6 +210,7 @@ class PlaybackController:
     CLIENT_FINISH_GRACE_SECONDS = 45.0
     # Maximum time a paused utterance may wait without the client fetching/reporting finished.
     PAUSED_GRACE_SECONDS = 300.0
+    UNLOAD_TIMEOUT_SECONDS = 30.0
     METRICS_MAX_BYTES = 2 * 1024 * 1024
 
     def __init__(self, models: list[dict], callbacks: PlaybackCallbacks | None = None) -> None:
@@ -251,8 +250,12 @@ class PlaybackController:
         self._cancel.clear()
         self._commands.put(("preload", model_id))
 
-    def unload(self) -> None:
-        self._commands.put(("unload",))
+    def unload(self, wait: bool = False) -> bool:
+        done = threading.Event()
+        self._commands.put(("unload", done))
+        if not wait:
+            return True
+        return done.wait(self.UNLOAD_TIMEOUT_SECONDS)
 
     def pause(self) -> None:
         with self._cond:
@@ -346,7 +349,12 @@ class PlaybackController:
             elif kind == "preload":
                 self._do_preload(command[1])
             elif kind == "unload":
-                self._do_unload(announce=True)
+                done = command[1] if len(command) > 1 else None
+                try:
+                    self._do_unload(announce=True)
+                finally:
+                    if done is not None:
+                        done.set()
         self._do_unload()
 
     def _do_unload(self, announce: bool = False) -> None:
@@ -361,7 +369,7 @@ class PlaybackController:
             if announce:
                 self.callbacks.on_status("Modell entladen (Arbeitsspeicher/VRAM freigegeben).")
 
-    def _ensure_loaded(self, model_id: str) -> float:
+    def _ensure_loaded(self, model_id: str, cancel: threading.Event | None = None) -> float:
         if self._adapter is not None and self._loaded_model_id == model_id:
             return 0.0
         if model_id not in self._models:
@@ -371,8 +379,9 @@ class PlaybackController:
         self.callbacks.on_status(f"Lade Modell „{model['name']}“ … (einmalig, bitte warten)")
         started = time.perf_counter()
         adapter = create_engine(model)
+        cancel = self._cancel if cancel is None else cancel
         try:
-            adapter.load(ROOT)
+            adapter.load(ROOT, cancel=cancel)
         except Exception:
             try:
                 adapter.unload()
@@ -394,11 +403,12 @@ class PlaybackController:
             return
         self._emit_state("loading")
         try:
-            self._ensure_loaded(model_id)
+            self._ensure_loaded(model_id, cancel=self._cancel)
         except Exception as exc:  # noqa: BLE001
-            message = _friendly(exc)
-            self.callbacks.on_model_load_failed(model_id, message)
-            self.callbacks.on_error(message)
+            if not self._cancel.is_set():
+                message = _friendly(exc)
+                self.callbacks.on_model_load_failed(model_id, message)
+                self.callbacks.on_error(message)
         finally:
             self._emit_state("idle")
 
@@ -489,9 +499,12 @@ class PlaybackController:
 
         self._emit_state("loading")
         try:
-            load_seconds = self._ensure_loaded(model_id)
+            load_seconds = self._ensure_loaded(model_id, cancel=self._cancel)
         except Exception as exc:  # noqa: BLE001
-            self._fail(_friendly(exc), feed)
+            if self._cancel.is_set():
+                self._finish_cancelled(feed)
+            else:
+                self._fail(_friendly(exc), feed)
             return
         if self._cancel.is_set():
             self._finish_cancelled(feed)

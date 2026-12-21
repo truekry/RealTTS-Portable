@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import http.server
+import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -19,11 +21,12 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from core import clones, designs  # noqa: E402
-from engines.base import Voice  # noqa: E402
+from engines.base import LoadCancelled, Voice  # noqa: E402
 from engines.omnivoice_adapter import (  # noqa: E402
     OmniVoiceAdapter,
     _GpuCrash,
     _RunError,
+    _ServerUnavailable,
     _is_native_crash,
 )
 from model_manager.manager import ModelManager  # noqa: E402
@@ -191,6 +194,7 @@ class OmniVoiceHelperTests(unittest.TestCase):
         self.assertTrue(_is_native_crash(0xC0000005))
         self.assertTrue(_is_native_crash(0xC0000005 - (1 << 32)))
         self.assertFalse(_is_native_crash(1))
+        self.assertFalse(_is_native_crash(None))
         self.assertTrue(issubclass(_GpuCrash, _RunError))
 
 
@@ -250,6 +254,28 @@ class OmniVoiceCliTests(unittest.TestCase):
         self.assertGreater(len(chunks), 0)
         self.assertEqual(sum(len(c.pcm) for c in chunks), 6000)
         self.assertIn("Exit-Code 3", str(ctx.exception))
+
+    def test_cli_exit_zero_without_output_raises(self) -> None:
+        with self.assertRaises(_RunError) as ctx:
+            list(self.adapter._run_once(
+                [sys.executable, "-c", "pass"], "Hallo.", threading.Event(), False
+            ))
+        self.assertIn("ohne gültige WAV-Ausgabe", str(ctx.exception))
+
+    def test_cli_exit_zero_with_empty_wav_raises(self) -> None:
+        script = (
+            "import sys; header = b'RIFF' + (36).to_bytes(4, 'little') + b'WAVE' + "
+            "b'fmt ' + (16).to_bytes(4, 'little') + (1).to_bytes(2, 'little') + "
+            "(1).to_bytes(2, 'little') + (24000).to_bytes(4, 'little') + "
+            "(48000).to_bytes(4, 'little') + (2).to_bytes(2, 'little') + "
+            "(16).to_bytes(2, 'little') + b'data' + (0).to_bytes(4, 'little'); "
+            "sys.stdout.buffer.write(header); sys.stdout.buffer.flush()"
+        )
+        with self.assertRaises(_RunError) as ctx:
+            list(self.adapter._run_once(
+                [sys.executable, "-c", script], "Hallo.", threading.Event(), False
+            ))
+        self.assertIn("ohne Audiodaten", str(ctx.exception))
 
     def test_cli_timeout_terminates_hung_process(self) -> None:
         created: list[subprocess.Popen] = []
@@ -334,8 +360,10 @@ class _FakeResidentServer:
 class _FakeServerProc:
     """Minimal Popen stand-in; terminate() aborts the fake server's request."""
 
-    def __init__(self, server: _FakeResidentServer | None = None) -> None:
+    def __init__(self, server: _FakeResidentServer | None = None,
+                 on_terminate=None) -> None:
         self.server = server
+        self.on_terminate = on_terminate
         self.terminated = threading.Event()
         self._dead = False
 
@@ -347,12 +375,74 @@ class _FakeServerProc:
         self.terminated.set()
         if self.server is not None:
             self.server.abort.set()
+        if self.on_terminate is not None:
+            self.on_terminate()
 
     def kill(self) -> None:
         self.terminate()
 
     def wait(self, timeout=None):
         return 0 if self._dead else None
+
+
+def _fake_omni_model(root: Path) -> dict:
+    """Minimal catalog entry with dummy runtime files under ``root`` (no weights)."""
+    for name in ("omnivoice.exe", "base.gguf", "tokenizer.gguf", "tts-server.exe"):
+        (root / name).write_bytes(b"fake")
+    return {
+        "id": "omnivoice-fake", "name": "Fake", "engine": "omnivoice",
+        "omnivoice": {
+            "binary": "omnivoice.exe",
+            "base": "base.gguf",
+            "tokenizer": "tokenizer.gguf",
+            "server_binary": "tts-server.exe",
+            "languages": [{"code": "de", "name": "German"}],
+            "voices": [{"id": "narrator_female", "label": "Narrator",
+                        "instruct": "female, middle-aged, low pitch", "seed": 4242}],
+        },
+    }
+
+
+def _wav_bytes(payload: bytes = b"\x01\x02" * 50) -> bytes:
+    header = (
+        b"RIFF" + (36 + len(payload)).to_bytes(4, "little") + b"WAVE"
+        + b"fmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little")
+        + (1).to_bytes(2, "little") + (24000).to_bytes(4, "little")
+        + (48000).to_bytes(4, "little") + (2).to_bytes(2, "little")
+        + (16).to_bytes(2, "little") + b"data" + len(payload).to_bytes(4, "little")
+    )
+    return header + payload
+
+
+class _StuckProcess:
+    """Fake CLI process whose stdout ends but which never reports an exit code."""
+
+    def __init__(self, output: bytes) -> None:
+        out_r, out_w = os.pipe()
+        err_r, err_w = os.pipe()
+        try:
+            os.write(out_w, output)
+        finally:
+            os.close(out_w)
+            os.close(err_w)
+        self.stdout = os.fdopen(out_r, "rb", buffering=0)
+        self.stderr = os.fdopen(err_r, "rb", buffering=0)
+        self.stdin = io.BytesIO()
+        self.returncode = None
+        self.terminated = False
+        self.killed = False
+
+    def poll(self):
+        return None
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.killed = True
+
+    def wait(self, timeout=None):
+        raise subprocess.TimeoutExpired("stuck", timeout)
 
 
 class OmniVoiceResidentCancelTests(unittest.TestCase):
@@ -410,7 +500,7 @@ class OmniVoiceResidentCancelTests(unittest.TestCase):
         self.adapter._server_dirty = True
         with mock.patch.object(self.adapter, "_start_server", return_value=True) as start:
             self.adapter._ensure_server()
-            start.assert_called_once_with(root)
+            start.assert_called_once_with(root, cancel=None, warmup=False)
         self.assertFalse(self.adapter._server_dirty)
         self.assertTrue(self.adapter._server_active)
 
@@ -431,17 +521,250 @@ class OmniVoiceResidentCancelTests(unittest.TestCase):
         adapter._server_active = True
         adapter._server_dirty = True
         voice = next(v for v in adapter.list_voices() if v.id == "preset:narrator_female:de")
-        calls: list[Path] = []
+        calls: list[tuple[Path, bool]] = []
 
-        def fake_start(root: Path) -> bool:
-            calls.append(root)
+        def fake_start(root: Path, cancel=None, warmup: bool = True) -> bool:
+            calls.append((root, warmup))
             return False  # restart failed -> CLI fallback
 
         with mock.patch.object(adapter, "_start_server", side_effect=fake_start), \
                 mock.patch.object(adapter, "_run_once", return_value=iter(())):
             list(adapter.synthesize_stream("Hallo.", voice, threading.Event()))
-        self.assertEqual(calls, [self.store.root])
+        self.assertEqual(calls, [(self.store.root, False)])
         self.assertFalse(adapter._server_active)
+
+
+class _CancelDuringWarmupHttp:
+    def __init__(self, model_id: str) -> None:
+        self.model_id = model_id
+        self.warmup_started = threading.Event()
+        self.release = threading.Event()
+
+    def __call__(self, method: str, path: str, payload, timeout: float) -> bytes:
+        if method == "GET" and path == "/v1/models":
+            return json.dumps({"data": [{"id": self.model_id}]}).encode("utf-8")
+        if method == "GET" and path == "/v1/audio/voices":
+            return b"{}"
+        if method == "POST" and path == "/v1/audio/speech":
+            self.warmup_started.set()
+            self.release.wait(5.0)
+            raise _ServerUnavailable("abgebrochen")
+        raise AssertionError(f"Unerwarteter HTTP-Aufruf: {method} {path}")
+
+
+class OmniVoiceLoadAndRestartCancelTests(unittest.TestCase):
+    def _model_root(self) -> tuple[tempfile.TemporaryDirectory, Path, dict]:
+        tmp = tempfile.TemporaryDirectory(prefix="realtts-omni-fake-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        return tmp, root, _fake_omni_model(root)
+
+    def test_load_preset_cancel_raises_before_setup(self) -> None:
+        _tmp, root, model = self._model_root()
+        adapter = OmniVoiceAdapter(model)
+        cancel = threading.Event()
+        cancel.set()
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen") as popen:
+            with self.assertRaises(LoadCancelled) as ctx:
+                adapter.load(root, cancel=cancel)
+        popen.assert_not_called()
+        self.assertFalse(adapter._loaded)
+        self.assertFalse((root / "logs").exists())
+        self.assertIn("abgebrochen", str(ctx.exception).lower())
+
+    def test_load_cancel_during_server_readiness_cleans_up(self) -> None:
+        _tmp, root, model = self._model_root()
+        adapter = OmniVoiceAdapter(model)
+        cancel = threading.Event()
+        created: dict = {}
+
+        def fake_popen(*args, **kwargs):
+            proc = _FakeServerProc()
+            created["proc"] = proc
+            created["log"] = kwargs["stdout"]
+            return proc
+
+        def fake_http(method, path, payload, timeout):
+            cancel.set()
+            raise _ServerUnavailable("noch nicht bereit")
+
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen", side_effect=fake_popen), \
+                mock.patch.object(adapter, "_http", side_effect=fake_http), \
+                mock.patch("engines.omnivoice_adapter._SERVER_READY_TIMEOUT", 5.0):
+            with self.assertRaises(LoadCancelled):
+                adapter.load(root, cancel=cancel)
+        self.assertTrue(created["proc"].terminated.is_set())
+        self.assertTrue(created["log"].closed)
+        self.assertFalse(adapter._loaded)
+        self.assertIsNone(adapter._server_proc)
+        self.assertIsNone(adapter._server_log)
+        self.assertIsNone(adapter._root)
+        self.assertFalse(adapter._server_active)
+        self.assertFalse(adapter._server_dirty)
+
+    def test_load_cancel_during_warmup_aborts_server(self) -> None:
+        _tmp, root, model = self._model_root()
+        adapter = OmniVoiceAdapter(model)
+        cancel = threading.Event()
+        http = _CancelDuringWarmupHttp(Path(model["omnivoice"]["base"]).name)
+        created: dict = {}
+
+        def fake_popen(*args, **kwargs):
+            proc = _FakeServerProc(on_terminate=http.release.set)
+            created["proc"] = proc
+            created["log"] = kwargs["stdout"]
+            return proc
+
+        outcome: list[object] = []
+
+        def run_load() -> None:
+            try:
+                adapter.load(root, cancel=cancel)
+                outcome.append("loaded")
+            except BaseException as exc:  # noqa: BLE001 - forwarded to the test
+                outcome.append(exc)
+
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen", side_effect=fake_popen), \
+                mock.patch.object(adapter, "_http", side_effect=http):
+            worker = threading.Thread(target=run_load, daemon=True)
+            worker.start()
+            self.assertTrue(http.warmup_started.wait(3.0), "Warm-up wurde nicht erreicht")
+            cancel.set()
+            worker.join(3.0)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(outcome), 1)
+        self.assertIsInstance(outcome[0], LoadCancelled)
+        self.assertTrue(created["proc"].terminated.is_set())
+        self.assertTrue(created["log"].closed)
+        self.assertFalse(adapter._loaded)
+        self.assertIsNone(adapter._server_proc)
+        self.assertIsNone(adapter._server_log)
+        self.assertFalse(adapter._server_active)
+        self.assertFalse(adapter._server_dirty)
+
+    def test_restart_after_cancel_checks_cancel_and_skips_warmup(self) -> None:
+        _tmp, root, model = self._model_root()
+        adapter = OmniVoiceAdapter(model)
+        adapter._binary = root / "omnivoice.exe"
+        adapter._base = root / "base.gguf"
+        adapter._tokenizer = root / "tokenizer.gguf"
+        adapter._server_binary = root / "tts-server.exe"
+        adapter._root = root
+        adapter._loaded = True
+        adapter._server_active = True
+        adapter._server_dirty = True
+        cancel = threading.Event()
+        calls: list[tuple[str, str]] = []
+        created: dict = {}
+
+        def fake_popen(*args, **kwargs):
+            proc = _FakeServerProc()
+            created["proc"] = proc
+            created["log"] = kwargs["stdout"]
+            return proc
+
+        def fake_http(method, path, payload, timeout):
+            calls.append((method, path))
+            cancel.set()
+            raise _ServerUnavailable("noch nicht bereit")
+
+        started = time.monotonic()
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen", side_effect=fake_popen), \
+                mock.patch.object(adapter, "_http", side_effect=fake_http), \
+                mock.patch("engines.omnivoice_adapter._SERVER_READY_TIMEOUT", 10.0):
+            adapter._ensure_server(cancel)
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertEqual(calls, [("GET", "/v1/models")])
+        self.assertTrue(created["proc"].terminated.is_set())
+        self.assertTrue(created["log"].closed)
+        self.assertIsNone(adapter._server_proc)
+        self.assertIsNone(adapter._server_log)
+        self.assertTrue(adapter._server_dirty, "Neustart muss für den nächsten Satz vorgemerkt bleiben")
+        self.assertTrue(adapter._server_active)
+
+    def test_restart_without_cancel_skips_warmup(self) -> None:
+        _tmp, root, model = self._model_root()
+        adapter = OmniVoiceAdapter(model)
+        self.addCleanup(adapter._stop_server)
+        adapter._binary = root / "omnivoice.exe"
+        adapter._base = root / "base.gguf"
+        adapter._tokenizer = root / "tokenizer.gguf"
+        adapter._server_binary = root / "tts-server.exe"
+        adapter._root = root
+        adapter._loaded = True
+        adapter._server_active = True
+        adapter._server_dirty = True
+        created: dict = {}
+
+        def fake_popen(*args, **kwargs):
+            proc = _FakeServerProc()
+            created["proc"] = proc
+            created["log"] = kwargs["stdout"]
+            return proc
+
+        def fake_http(method, path, payload, timeout):
+            if method == "GET" and path == "/v1/models":
+                return json.dumps({"data": [{"id": "base.gguf"}]}).encode("utf-8")
+            if method == "GET" and path == "/v1/audio/voices":
+                return b"{}"
+            raise AssertionError("Warm-up darf beim Neustart nicht laufen")
+
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen", side_effect=fake_popen), \
+                mock.patch.object(adapter, "_http", side_effect=fake_http):
+            adapter._ensure_server(threading.Event())
+        self.assertTrue(adapter._server_active)
+        self.assertFalse(adapter._server_dirty)
+        self.assertIs(adapter._server_proc, created["proc"])
+        self.assertFalse(created["proc"].terminated.is_set())
+        self.assertFalse(created["log"].closed)
+
+    def test_restart_preset_cancel_does_not_start_process(self) -> None:
+        _tmp, root, model = self._model_root()
+        adapter = OmniVoiceAdapter(model)
+        adapter._root = root
+        adapter._loaded = True
+        adapter._server_active = True
+        adapter._server_dirty = True
+        cancel = threading.Event()
+        cancel.set()
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen") as popen, \
+                mock.patch.object(adapter, "_start_server") as start:
+            adapter._ensure_server(cancel)
+        popen.assert_not_called()
+        start.assert_not_called()
+        self.assertTrue(adapter._server_dirty)
+
+
+class OmniVoiceErrorPathTests(unittest.TestCase):
+    def test_popen_failure_closes_server_log_handle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="realtts-omni-fake-") as temp:
+            root = Path(temp)
+            adapter = OmniVoiceAdapter(_fake_omni_model(root))
+            adapter._binary = root / "omnivoice.exe"
+            adapter._base = root / "base.gguf"
+            adapter._tokenizer = root / "tokenizer.gguf"
+            adapter._server_binary = root / "tts-server.exe"
+            adapter._root = root
+            adapter._loaded = True
+            with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                            side_effect=OSError("Start fehlgeschlagen")) as popen:
+                started = adapter._start_server(root)
+            self.assertFalse(started)
+            handle = popen.call_args.kwargs["stdout"]
+            self.assertTrue(handle.closed)
+            self.assertIsNone(adapter._server_proc)
+            self.assertIsNone(adapter._server_log)
+
+    def test_run_once_missing_exit_code_raises_run_error(self) -> None:
+        adapter = OmniVoiceAdapter(_model())
+        adapter._binary = Path(sys.executable)
+        proc = _StuckProcess(_wav_bytes())
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen", return_value=proc):
+            with self.assertRaises(_RunError) as ctx:
+                list(adapter._run_once(["fake"], "Hallo.", threading.Event(), False))
+        self.assertIn("Exit-Code", str(ctx.exception))
+        self.assertTrue(proc.terminated)
+        self.assertEqual(adapter._procs, [])
 
 
 if __name__ == "__main__":

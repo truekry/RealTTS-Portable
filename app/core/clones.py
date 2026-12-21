@@ -32,7 +32,10 @@ class CloneError(ValueError):
 def _load_registry() -> list[dict]:
     return registry.load_entries(
         CLONES_FILE, "clones", error_cls=CloneError,
-        accept=lambda e: bool(e.get("id") and e.get("file")),
+        accept=lambda e: bool(
+            e.get("id") and e.get("file")
+            and isinstance(e.get("name"), str) and e.get("name").strip()
+        ),
         label="Die Referenzstimmen-Liste",
     )
 
@@ -118,7 +121,14 @@ def add_clone(name: str, transcript: str, filename: str, data: bytes) -> dict:
             "added": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
         entries.append(entry)
-        _save_registry(entries)
+        try:
+            _save_registry(entries)
+        except Exception:
+            try:
+                final_path.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                logging.warning("Referenzdatei von %s konnte nicht bereinigt werden: %s", clone_id, cleanup_error)
+            raise
         logging.info("Referenzstimme %s (%s, %.1f s) gespeichert", clone_id, display_name, duration)
         item = dict(entry)
         item["abs_path"] = str(final_path)
@@ -254,7 +264,7 @@ def public_clone(entry: dict) -> dict:
     """UI-friendly representation (no absolute host paths)."""
     return {
         "id": entry["id"],
-        "name": entry["name"],
+        "name": entry.get("name") or entry.get("id", ""),
         "ref_text": entry.get("ref_text", ""),
         "duration_s": entry.get("duration_s"),
         "sample_rate": entry.get("sample_rate"),

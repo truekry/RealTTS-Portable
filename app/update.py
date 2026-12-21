@@ -9,6 +9,7 @@ Aufruf über Update.bat oder: python app/update.py [--check] [--yes]
 from __future__ import annotations
 
 import argparse
+import filecmp
 import json
 import os
 import re
@@ -35,7 +36,10 @@ _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 MANAGED_DIRS = ("app", "bin", "tests")
 MANAGED_PREFIXES = tuple(name + "/" for name in MANAGED_DIRS)
 # Dateien außerhalb der verwalteten Ordner, die aktualisiert werden dürfen.
-MANAGED_FILES = frozenset({"config/models.json", "config/config.yaml", "README.md", "Start.bat", "LICENSE"})
+MANAGED_FILES = frozenset({
+    "config/models.json", "config/config.yaml", "README.md", "Start.bat", "LICENSE",
+    "Update.bat", "package_release.py",
+})
 
 
 class UpdateError(Exception):
@@ -139,11 +143,18 @@ def compare_commits(base: str, head: str) -> dict:
         status = str(payload["status"])
         ahead_by = int(payload.get("ahead_by", 0))
         behind_by = int(payload.get("behind_by", 0))
-        raw_files = payload.get("files") or []
     except (KeyError, TypeError, ValueError) as exc:
         raise UpdateError("Unerwartete Antwort von GitHub (Vergleichsdaten fehlen).") from exc
     if status not in ("ahead", "behind", "diverged", "identical"):
         raise UpdateError(f"Unerwarteter Vergleichsstatus von GitHub: {status!r}")
+    raw_files = payload.get("files")
+    if raw_files is None and status == "identical":
+        raw_files = []
+    if not isinstance(raw_files, list):
+        raise UpdateError(
+            "Unerwartete Antwort von GitHub (Dateiliste im Vergleich fehlt oder ist ungültig). "
+            "Es wurde nichts aktualisiert."
+        )
     if len(raw_files) >= 300:
         raise UpdateError(
             "Der Vergleich umfasst 300 oder mehr geänderte Dateien; GitHub liefert höchstens 300 "
@@ -151,12 +162,16 @@ def compare_commits(base: str, head: str) -> dict:
         )
     files: list[dict] = []
     for item in raw_files:
-        if isinstance(item, dict) and isinstance(item.get("filename"), str):
-            files.append({
-                "filename": item["filename"],
-                "status": str(item.get("status") or ""),
-                "previous_filename": str(item.get("previous_filename") or ""),
-            })
+        if not isinstance(item, dict) or not isinstance(item.get("filename"), str) or not item["filename"]:
+            raise UpdateError(
+                "Unerwartete Antwort von GitHub (ungültiger Dateieintrag im Vergleich). "
+                "Es wurde nichts aktualisiert."
+            )
+        files.append({
+            "filename": item["filename"],
+            "status": str(item.get("status") or ""),
+            "previous_filename": str(item.get("previous_filename") or ""),
+        })
     return {"status": status, "ahead_by": ahead_by, "behind_by": behind_by, "files": files}
 
 
@@ -233,6 +248,7 @@ def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None)
         return 0, 0, 0
     staging = root / "cache" / f"update-{os.getpid()}"
     backup_dir = staging / "backup"
+    keep_staging = False
     try:
         if staging.exists():
             shutil.rmtree(staging)
@@ -287,11 +303,13 @@ def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None)
                 installed += 1
             _write_marker(root, sha)
         except BaseException as exc:
-            try:
-                _restore_backups(root, backup_dir, backed_up, created, marker_existed)
-            except OSError as rollback_exc:
+            rollback_errors = _restore_backups(root, backup_dir, backed_up, created, marker_existed)
+            if rollback_errors:
+                keep_staging = True
                 raise UpdateError(
-                    f"Update fehlgeschlagen und Wiederherstellung unvollständig: {exc}; {rollback_exc}"
+                    f"Update fehlgeschlagen und Wiederherstellung unvollständig: {exc}; "
+                    + "; ".join(rollback_errors)
+                    + f". Sicherungskopie bleibt liegen: {backup_dir}"
                 ) from exc
             raise
         return installed, removed, total_bytes
@@ -300,7 +318,8 @@ def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None)
     except (OSError, shutil.Error) as exc:
         raise UpdateError(f"Update fehlgeschlagen: {exc}") from exc
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        if not keep_staging:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def _backup_file(src: Path, dst: Path) -> None:
@@ -308,21 +327,53 @@ def _backup_file(src: Path, dst: Path) -> None:
     shutil.copyfile(src, dst)
 
 
-def _restore_backups(root: Path, backup_dir: Path, backed_up: list[str], created: list[str], marker_existed: bool) -> None:
-    """Gesicherte Dateien zurückkopieren und neu angelegte Dateien wieder entfernen."""
+def _same_content(left: Path, right: Path) -> bool:
+    try:
+        if not left.is_file() or not right.is_file():
+            return False
+        if left.stat().st_size != right.stat().st_size:
+            return False
+        return filecmp.cmp(left, right, shallow=False)
+    except OSError:
+        return False
+
+
+def _restore_backups(root: Path, backup_dir: Path, backed_up: list[str], created: list[str], marker_existed: bool) -> list[str]:
+    """Gesicherte Dateien bestmöglich zurückkopieren und neu angelegte Dateien entfernen.
+
+    Liefert eine Liste der Fehler; leer bedeutet vollständige Wiederherstellung.
+    Ziele, deren Inhalt bereits der Sicherung entspricht (z. B. nie ersetzte oder
+    gesperrte Dateien), werden nicht erneut geschrieben.
+    """
+    errors: list[str] = []
     for rel in backed_up:
         target = root.joinpath(*rel.split("/"))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _replace_file(backup_dir.joinpath(*rel.split("/")), target)
+        source = backup_dir.joinpath(*rel.split("/"))
+        try:
+            if _same_content(source, target):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _replace_file(source, target)
+        except OSError as exc:
+            errors.append(f"{rel}: {exc}")
     for rel in created:
         target = root.joinpath(*rel.split("/"))
-        if target.is_file() or target.is_symlink():
-            target.unlink()
+        try:
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+        except OSError as exc:
+            errors.append(f"{rel}: {exc}")
     marker = root / MARKER_NAME
-    if marker_existed:
-        _replace_file(backup_dir / MARKER_NAME, marker)
-    else:
-        marker.unlink(missing_ok=True)
+    try:
+        if marker_existed:
+            source = backup_dir / MARKER_NAME
+            if not _same_content(source, marker):
+                _replace_file(source, marker)
+        else:
+            marker.unlink(missing_ok=True)
+    except OSError as exc:
+        errors.append(f"{MARKER_NAME}: {exc}")
+    return errors
 
 
 def _is_managed(rel: str) -> bool:
