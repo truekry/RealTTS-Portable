@@ -1,6 +1,7 @@
 # RealTTS Portable
 
-**Version 1.0** · Portable Windows text-to-speech application with a browser interface and client-side audio playback.
+**Version 1.0** · Portable Windows text-to-speech application with a browser interface and client-side audio playback.<br>
+License: MIT (see [`LICENSE`](LICENSE)) for the original RealTTS Portable source code; third-party components and models keep their own licenses.
 
 RealTTS Portable bundles a Python runtime, native TTS engines, and a local web UI in one folder. It runs offline after the models are downloaded, needs no account, and sends no telemetry. Audio is always played in the browser of the client PC that has the web interface open (Web Audio API), so the server itself does not need an audio output device.
 
@@ -147,7 +148,9 @@ This project was created with the help of AI, specifically **DeepSeek**. AI was 
 
 ## Licensing notes and disclaimer
 
-This repository contains components with different licenses. There is no single license that covers all bundled third-party components or model weights:
+The original source code of RealTTS Portable is licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
+
+Bundled third-party components, runtime binaries, and model weights remain under their own licenses and are not covered by the MIT License:
 
 - Qwen3-TTS base models and GGUF conversions: Apache-2.0 (see model repositories).
 - OmniVoice weights and GGUF conversions: **CC-BY-NC 4.0 (non-commercial)**. The upstream code is Apache-2.0, but the trained weights carry non-commercial terms; review them before commercial use or redistribution.
