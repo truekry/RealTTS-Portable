@@ -6,6 +6,8 @@ import contextlib
 import io
 import json
 import shutil
+import ssl
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -515,6 +517,55 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("Fehler: GitHub-Abfrage fehlgeschlagen", out)
         self.assertNotIn("Traceback", out)
+
+
+class UpdaterTlsFallbackTests(unittest.TestCase):
+    def test_cert_error_detection(self) -> None:
+        err = urllib.error.URLError(ssl.SSLCertVerificationError(
+            "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get issuer certificate"
+        ))
+        self.assertTrue(update._is_cert_error(err))
+        self.assertFalse(update._is_cert_error(urllib.error.URLError("offline")))
+
+    def test_open_url_uses_curl_bytes_on_cert_error(self) -> None:
+        cert_err = urllib.error.URLError(ssl.SSLCertVerificationError("certificate verify failed"))
+        request = urllib.request.Request("https://api.github.com/test")
+        with mock.patch("urllib.request.urlopen", side_effect=cert_err), \
+                mock.patch.object(update, "_curl_fetch", return_value=b'{"ok": true}') as curl_fetch:
+            response = update._open_url(request, 5.0)
+            self.assertEqual(response.read(), b'{"ok": true}')
+            curl_fetch.assert_called_once_with(request, 5.0)
+
+    def test_curl_fetch_retries_insecure_only_for_tls_error(self) -> None:
+        good = subprocess.CompletedProcess(["curl"], 0, b'{"ok": true}', b"")
+        cert_fail = subprocess.CompletedProcess(
+            ["curl"], 60, b"", b"curl: (60) SSL certificate problem: unable to get local issuer certificate"
+        )
+        with mock.patch.object(update.shutil, "which", return_value="curl.exe"), \
+                mock.patch.object(update.subprocess, "run", side_effect=[cert_fail, good]) as run:
+            result = update._curl_fetch(urllib.request.Request("https://example.test/"), 5.0)
+        self.assertEqual(result, b'{"ok": true}')
+        self.assertEqual(run.call_count, 2)
+        self.assertNotIn("-k", run.call_args_list[0].args[0])
+        self.assertIn("-k", run.call_args_list[1].args[0])
+
+    def test_open_url_falls_back_to_unverified_if_curl_missing(self) -> None:
+        cert_err = urllib.error.URLError(ssl.SSLCertVerificationError("unable to get issuer certificate"))
+        body = io.BytesIO(b"ok")
+        contexts: list = []
+
+        def fake_urlopen(request, timeout=None, context=None):
+            if context is None:
+                raise cert_err
+            contexts.append(context)
+            return body
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+                mock.patch.object(update, "_curl_fetch", side_effect=OSError("curl nicht gefunden")):
+            response = update._open_url(urllib.request.Request("https://example.test/"), 5.0)
+        self.assertEqual(response.read(), b"ok")
+        self.assertEqual(len(contexts), 1)
+        self.assertEqual(contexts[0].verify_mode, ssl.CERT_NONE)
 
 
 if __name__ == "__main__":

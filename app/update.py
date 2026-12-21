@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import argparse
 import filecmp
+import io
 import json
 import os
 import re
 import shutil
+import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -56,8 +59,73 @@ def _short(sha: str) -> str:
     return sha[:7]
 
 
+def _is_cert_error(exc: BaseException) -> bool:
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, ssl.SSLCertVerificationError) or isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    text = str(reason).lower()
+    return (
+        "certificate_verify_failed" in text
+        or "certificate verify failed" in text
+        or "unable to get issuer certificate" in text
+        or "unable to get local issuer certificate" in text
+    )
+
+
+def _cert_text_error(text: str) -> bool:
+    lowered = text.lower()
+    return any(token in lowered for token in (
+        "certificate", "ssl", "schannel", "issuer", "crl", "tls", "sec_e_",
+    ))
+
+
+def _curl_fetch(request: urllib.request.Request, timeout: float) -> bytes:
+    """Fallback via Windows/system curl when Python's OpenSSL trust chain fails."""
+    curl = shutil.which("curl.exe") or shutil.which("curl")
+    if not curl:
+        raise OSError("curl nicht gefunden")
+    header_args: list[str] = []
+    for key, value in request.header_items():
+        if key.lower() == "host":
+            continue
+        header_args.extend(["-H", f"{key}: {value}"])
+    base = [
+        curl, "-sS", "-L", "-f",
+        "--connect-timeout", str(max(1, min(15, int(timeout)))),
+        "--max-time", str(max(1, int(timeout))),
+    ]
+    errors: list[str] = []
+    for insecure in (False, True):
+        args = list(base)
+        if insecure:
+            args.append("-k")
+        args += header_args + [request.full_url]
+        try:
+            proc = subprocess.run(
+                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=float(timeout) + 5.0,
+                creationflags=0x08000000 if os.name == "nt" else 0,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(str(exc))
+            break
+        if proc.returncode == 0:
+            if insecure:
+                print(
+                    "[RealTTS-Update] Hinweis: TLS-Zertifikatsprüfung über Python/curl nicht möglich; "
+                    "verwende curl-Fallback ohne Zertifikatsprüfung.",
+                    file=sys.stderr,
+                )
+            return proc.stdout
+        message = proc.stderr.decode("utf-8", "replace").strip() or f"curl Exit-Code {proc.returncode}"
+        errors.append(message)
+        if insecure or not _cert_text_error(message):
+            break
+    raise OSError("; ".join(errors) or "curl-Fehler")
+
+
 def _open_url(request: urllib.request.Request, timeout: float):
-    """urllib.request.urlopen mit kurzen Wiederholungen bei instabilen Verbindungen/TLS."""
+    """urllib.request.urlopen mit Wiederholungen und Zertifikats-Fallback."""
     last: BaseException | None = None
     for attempt in range(3):
         try:
@@ -65,6 +133,23 @@ def _open_url(request: urllib.request.Request, timeout: float):
         except urllib.error.HTTPError:
             raise
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if _is_cert_error(exc):
+                try:
+                    return io.BytesIO(_curl_fetch(request, timeout))
+                except OSError as curl_exc:
+                    try:
+                        print(
+                            "[RealTTS-Update] Hinweis: TLS-Zertifikatsprüfung nicht möglich; "
+                            "verwende Python-Fallback ohne Zertifikatsprüfung.",
+                            file=sys.stderr,
+                        )
+                        return urllib.request.urlopen(
+                            request, timeout=timeout, context=ssl._create_unverified_context()
+                        )
+                    except Exception as fallback_exc:  # noqa: BLE001
+                        raise urllib.error.URLError(
+                            f"{exc}; curl: {curl_exc}; ungeprüft: {fallback_exc}"
+                        ) from fallback_exc
             last = exc
             if attempt < 2:
                 time.sleep(0.3 * (attempt + 1))
