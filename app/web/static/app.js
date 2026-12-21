@@ -19,6 +19,7 @@
       "nav.read": "Read aloud",
       "nav.voices": "Clone & Design",
       "nav.settings": "Settings",
+      "github.title": "RealTTS Portable on GitHub",
       "library.title": "Model library",
       "library.search": "Search models …",
       "library.loading": "Loading models …",
@@ -258,6 +259,7 @@
       "nav.read": "Vorlesen",
       "nav.voices": "Klonen & Design",
       "nav.settings": "Einstellungen",
+      "github.title": "RealTTS Portable auf GitHub",
       "library.title": "Modellbibliothek",
       "library.search": "Modell suchen (z. B. OmniVoice, Deutsch, Kerstin) …",
       "library.loading": "Modelle werden geladen …",
@@ -1785,6 +1787,35 @@
       mark,
       document.createTextNode(full.slice(end)),
     );
+    syncHighlightScroll();
+    ensureHighlightVisible();
+  }
+
+  function ensureHighlightVisible() {
+    const ta = $("textInput");
+    const box = $("textHighlight");
+    if (!ta || !box) return;
+    const mark = box.querySelector("mark");
+    if (!mark) return;
+    const range = document.createRange();
+    range.selectNodeContents(mark);
+    const markRect = range.getBoundingClientRect();
+    const boxRect = box.getBoundingClientRect();
+    const top = markRect.top - boxRect.top + box.scrollTop;
+    const bottom = markRect.bottom - boxRect.top + box.scrollTop;
+    const marginTop = 24;
+    const marginBottom = 32;
+    const viewTop = ta.scrollTop;
+    const viewBottom = viewTop + ta.clientHeight;
+    if (top >= viewTop + marginTop && bottom <= viewBottom - marginBottom) return;
+    const height = bottom - top;
+    let target;
+    if (height > ta.clientHeight - marginTop - marginBottom) {
+      target = top - marginTop;
+    } else {
+      target = top - Math.max(marginTop, (ta.clientHeight - height) * 0.38);
+    }
+    ta.scrollTop = Math.max(0, Math.round(target));
     syncHighlightScroll();
   }
 

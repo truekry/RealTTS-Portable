@@ -674,6 +674,8 @@ input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: var(--focu
   display: flex; flex-direction: column; gap: 6px;
   width: 196px; flex: none;
   position: sticky; top: 14px;
+  height: calc(100vh - 104px);
+  min-height: 340px;
   padding: 10px;
   border-radius: var(--radius);
   background: var(--surface);
@@ -681,6 +683,20 @@ input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: var(--focu
   box-shadow: var(--shadow);
   backdrop-filter: blur(14px);
 }
+.github-link {
+  margin-top: auto;
+  display: flex; align-items: center; gap: 10px;
+  width: 100%; min-height: 42px;
+  padding: 9px 11px;
+  border-radius: 11px;
+  border: 1px solid transparent;
+  color: var(--muted);
+  font-weight: 650; font-size: 13.5px;
+  text-decoration: none;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.github-link svg { width: 19px; height: 19px; flex: none; }
+.github-link:hover { color: var(--text); background: var(--surface-2); border-color: var(--border); }
 .tab-btn {
   display: flex; align-items: center; gap: 10px;
   width: 100%; min-height: 42px;
@@ -726,8 +742,9 @@ input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: var(--focu
 .settings-card .field select { max-width: 260px; }
 @media (max-width: 1040px) {
   .workspace { flex-direction: column; }
-  .tab-bar { flex-direction: row; width: 100%; position: static; flex-wrap: wrap; }
+  .tab-bar { flex-direction: row; width: 100%; height: auto; min-height: 0; position: static; flex-wrap: wrap; }
   .tab-btn { width: auto; flex: 1 1 140px; justify-content: center; }
+  .github-link { margin-top: 0; margin-left: auto; width: auto; }
   .profile-form { grid-template-columns: 1fr; }
 }
 
