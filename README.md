@@ -1,9 +1,17 @@
 # RealTTS Portable
 
-**Version 1.0** · Portable Windows text-to-speech application with a browser interface and client-side audio playback.<br>
+**Version 1.1** · Portable Windows text-to-speech application with a browser interface and client-side audio playback.<br>
 License: MIT (see [`LICENSE`](LICENSE)) for the original RealTTS Portable source code; third-party components and models keep their own licenses.
 
 RealTTS Portable bundles a Python runtime, native TTS engines, and a local web UI in one folder. It runs offline after the models are downloaded, needs no account, and sends no telemetry. Audio is always played in the browser of the client PC that has the web interface open (Web Audio API), so the server itself does not need an audio output device.
+
+## What's new in 1.1
+
+- Drag & drop of text files into the text editor.
+- Highlighting of the sentence currently being read, with automatic scrolling to keep it visible.
+- Separate `Update.bat` updater that fetches only newer changed files from GitHub `main`.
+- GitHub link with the current version number at the bottom of the sidebar.
+- Clarified layout of language/voice and volume/speed controls.
 
 ## Features
 

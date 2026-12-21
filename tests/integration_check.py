@@ -1,4 +1,4 @@
-"""Integration check 1.0: real engines, real audio chunks, real HTTP API (browser pull flow).
+"""Integration check 1.1: real engines, real audio chunks, real HTTP API (browser pull flow).
 
 The server no longer plays audio: the client (here: this test, paced like browser playback)
 pulls 24 kHz mono s16le PCM chunks via GET /api/audio/next (long-poll), reports the natural end
@@ -427,7 +427,7 @@ def main() -> int:
         check(snap is not None, "Server und Wiedergabe-Worker gestartet")
         snap = api.state()
         print(f"Version {snap['version']} | GPU: {snap['hardware']['gpu']['summary']} | Modelle: {len(snap['models'])}", flush=True)
-        check(snap["version"] == VERSION == "1.0", "API reports version 1.0")
+        check(snap["version"] == VERSION == "1.1", "API reports version 1.1")
         check(snap["audio_available"], f"Audioausgabe (Browser/Client) verfügbar ({snap['audio_error']!r})")
         check(snap["hardware"]["gpu"]["available"], "NVIDIA-GPU erkannt")
         check(len(snap["models"]) >= 15, f"Katalog enthält {len(snap['models'])} Modelle (>= 15)")

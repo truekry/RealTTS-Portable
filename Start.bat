@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title RealTTS Portable 1.0
+title RealTTS Portable 1.1
 
 if not exist "%~dp0python_embeded\python.exe" (
   echo [RealTTS] Fehler: python_embeded\python.exe fehlt.

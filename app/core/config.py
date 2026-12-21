@@ -10,7 +10,7 @@ from pathlib import Path
 from .paths import ACCESS_TOKEN_FILE, CONFIG_YAML_FILE
 
 DEFAULT_YAML_TEXT = """\
-# RealTTS Portable 1.0 - Konfiguration
+# RealTTS Portable 1.1 - Konfiguration
 #
 # server-mode: false
 #   Die Weboberfläche ist nur auf diesem PC erreichbar (127.0.0.1). Der Browser öffnet
