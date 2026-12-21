@@ -46,7 +46,7 @@ class PlaybackCallbacks:
 class AudioFeed:
     """Bounded queue of 24 kHz PCM chunks for one utterance, consumed by the browser."""
 
-    def __init__(self, utterance_id: str, max_buffer_seconds: float = 2.5,
+    def __init__(self, utterance_id: str, max_buffer_seconds: float = 30.0,
                  consumer_timeout: float = 30.0, is_paused=None,
                  paused_grace: float | None = 300.0) -> None:
         self.utterance_id = utterance_id
@@ -201,7 +201,7 @@ class AudioFeed:
 
 
 class PlaybackController:
-    MAX_BUFFER_SECONDS = 2.5
+    MAX_BUFFER_SECONDS = 30.0
     CONSUMER_TIMEOUT_SECONDS = 30.0
     # Extra time (beyond the audio duration) the worker waits for the client's "finished"
     # message before assuming the browser tab is gone and ending the utterance.
@@ -255,21 +255,35 @@ class PlaybackController:
             return True
         return done.wait(self.UNLOAD_TIMEOUT_SECONDS)
 
+    def _control_adapter(self, method: str) -> None:
+        adapter = self._adapter
+        fn = getattr(adapter, method, None) if adapter is not None else None
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001 - optional engine pause support
+                logging.debug("Adapter.%s fehlgeschlagen", method, exc_info=True)
+
     def pause(self) -> None:
         with self._cond:
             self._pause_flag = True
             self._cond.notify_all()
+        self._control_adapter("pause")
 
     def resume(self) -> None:
         with self._cond:
             self._pause_flag = False
             self._cond.notify_all()
+        self._control_adapter("resume")
 
     def stop(self) -> None:
         self._cancel.set()
         with self._cond:
+            was_paused = self._pause_flag
             self._pause_flag = False
             self._cond.notify_all()
+        if was_paused:
+            self._control_adapter("resume")
         with self._feed_lock:
             feed = self._feed
         if feed is not None:
@@ -317,8 +331,11 @@ class PlaybackController:
     def shutdown(self) -> None:
         self._cancel.set()
         with self._cond:
+            was_paused = self._pause_flag
             self._pause_flag = False
             self._cond.notify_all()
+        if was_paused:
+            self._control_adapter("resume")
         with self._feed_lock:
             feed = self._feed
         if feed is not None:
@@ -451,6 +468,18 @@ class PlaybackController:
                     return True
         return self._cancel.is_set()
 
+    def _wait_while_paused(self, feed: AudioFeed) -> bool:
+        """Block synthesis while playback is paused; False when cancelled or feed is gone."""
+        while True:
+            with self._cond:
+                if self._cancel.is_set():
+                    return False
+                if not self._pause_flag:
+                    return True
+                self._cond.wait(0.1)
+            if feed.cancelled or feed.error:
+                return False
+
     def _finish_cancelled(self, feed: AudioFeed) -> None:
         feed.close(cancelled=True)
         with self._feed_lock:
@@ -547,20 +576,42 @@ class PlaybackController:
             for seg_index, (segment, seg_start, seg_end) in enumerate(segments):
                 if self._cancel.is_set():
                     break
+                if not self._wait_while_paused(feed):
+                    aborted = True
+                    break
                 last_meta = {"index": seg_index, "start": seg_start, "end": seg_end, "text": segment}
-                for chunk in adapter.synthesize_stream(segment, voice, self._cancel, instruct):
-                    if self._cancel.is_set():
-                        break
-                    processor.set_speed(self.current_speed())
-                    processed = processor.process(chunk.pcm, chunk.sample_rate)
-                    if not processed:
-                        continue
-                    if metrics["first_chunk_seconds"] is None:
-                        metrics["first_chunk_seconds"] = round(time.perf_counter() - started, 3)
-                    if not feed.push(processed, OUTPUT_RATE, last_meta):
-                        aborted = True
-                        break
-                    metrics["audio_seconds"] += len(processed) / 2.0 / OUTPUT_RATE
+                iterator = adapter.synthesize_stream(segment, voice, self._cancel, instruct)
+                try:
+                    while True:
+                        if self._cancel.is_set():
+                            break
+                        if not self._wait_while_paused(feed):
+                            aborted = True
+                            break
+                        try:
+                            chunk = next(iterator)
+                        except StopIteration:
+                            break
+                        if not self._wait_while_paused(feed):
+                            aborted = True
+                            break
+                        processor.set_speed(self.current_speed())
+                        processed = processor.process(chunk.pcm, chunk.sample_rate)
+                        if not processed:
+                            continue
+                        if metrics["first_chunk_seconds"] is None:
+                            metrics["first_chunk_seconds"] = round(time.perf_counter() - started, 3)
+                        if not feed.push(processed, OUTPUT_RATE, last_meta):
+                            aborted = True
+                            break
+                        metrics["audio_seconds"] += len(processed) / 2.0 / OUTPUT_RATE
+                finally:
+                    close = getattr(iterator, "close", None)
+                    if close is not None:
+                        try:
+                            close()
+                        except Exception:  # noqa: BLE001
+                            pass
                 if aborted:
                     break
             tail = processor.flush()

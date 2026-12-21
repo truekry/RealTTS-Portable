@@ -1,4 +1,4 @@
-/* RealTTS Portable 1.1 - browser frontend: client-side Web Audio playback, light/dark themes */
+/* RealTTS Portable 1.2 - browser frontend: client-side Web Audio playback, light/dark themes */
 (() => {
   "use strict";
 
@@ -233,9 +233,10 @@
       "settings.title": "Settings",
       "settings.language": "Interface language",
       "settings.prebuffer": "Playback buffer (OmniVoice / Qwen3-TTS)",
-      "settings.prebufferHint": "Delays playback start by about 4 s of audio so the next sentences are ready without pauses.",
+      "settings.prebufferHint": "Prebuffers audio before playback starts so upcoming sentences are ready without pauses; choose the buffer size below.",
+      "settings.bufferSize": "Buffer size",
+      "settings.bufferSizeHint": "Prebuffer/lead time from 4 to 12 seconds; only active when the playback buffer is enabled.",
       "settings.storageNote": "Interface settings are stored in this browser. Generated voices (clones and profiles) are stored on the server in the portable folder.",
-      "footer.note": "Single-user app · Audio in browser (client) · no telemetry",
       "toast.prebufferOn": "Playback buffer enabled (start slightly later, sentences without pauses).",
       "toast.prebufferOff": "Playback buffer disabled.",
       "toast.langChanged": "Interface language changed to English.",
@@ -465,9 +466,10 @@
       "settings.title": "Einstellungen",
       "settings.language": "Sprache der Oberfläche",
       "settings.prebuffer": "Vorlese-Puffer (OmniVoice / Qwen3-TTS)",
-      "settings.prebufferHint": "Verzögert den Start um ca. 4 s Audio, damit die nächsten Sätze ohne Pause bereitstehen.",
+      "settings.prebufferHint": "Puffert Audio vor dem Wiedergabestart, damit die nächsten Sätze ohne Pausen bereitstehen; Puffergröße unten wählen.",
+      "settings.bufferSize": "Puffergröße",
+      "settings.bufferSizeHint": "Vorlaufzeit von 4 bis 12 Sekunden; nur aktiv, wenn der Vorlese-Puffer eingeschaltet ist.",
       "settings.storageNote": "Oberflächen-Einstellungen werden in diesem Browser gespeichert. Erzeugte Stimmen (Klone und Profile) werden auf dem Server im Portable-Ordner gespeichert.",
-      "footer.note": "Single-User-App · Audio im Browser (Client) · keine Telemetrie",
       "toast.prebufferOn": "Vorlese-Puffer eingeschaltet (Start etwas später, Sätze ohne Pausen).",
       "toast.prebufferOff": "Vorlese-Puffer ausgeschaltet.",
       "toast.langChanged": "Sprache der Oberfläche auf Deutsch umgestellt.",
@@ -623,6 +625,7 @@
     loadRetries: 0,
     detailsOpen: false,
     prebuffer: true,
+    bufferSeconds: 4,
     tab: "read",
     designInit: false,
     design: { gender: "", age: "", pitch: "", style: "", accent: "", dialect: "" },
@@ -631,6 +634,10 @@
   };
   try { ui.detailsOpen = localStorage.getItem("realtts-details-open") === "1"; } catch (err) { ui.detailsOpen = false; }
   try { ui.prebuffer = localStorage.getItem("realtts-prebuffer") !== "0"; } catch (err) { ui.prebuffer = true; }
+  try {
+    const storedBuffer = Number(localStorage.getItem("realtts-buffer-seconds"));
+    if (Number.isFinite(storedBuffer)) ui.bufferSeconds = Math.min(12, Math.max(4, Math.round(storedBuffer)));
+  } catch (err) { ui.bufferSeconds = 4; }
   try {
     const storedTab = localStorage.getItem("realtts-tab");
     if (storedTab === "read" || storedTab === "voices" || storedTab === "settings") ui.tab = storedTab;
@@ -782,7 +789,7 @@
       if (err.status === 403) { handleAuthExpired(); return; }
       ui.loadRetries += 1;
       if (ui.loadRetries >= 3) {
-        $("statusText").textContent = translateStatus("Verbindung zum Server verloren – läuft die Anwendung noch?");
+        setStatus("Verbindung zum Server verloren – läuft die Anwendung noch?");
       }
     } finally {
       ui.polling = false;
@@ -839,12 +846,17 @@
     renderControls(snap);
     renderTransport(snap);
     renderStudio(snap);
-    $("statusText").textContent = translateStatus(snap.status_message || "");
+    setStatus(snap.status_message || "");
   }
 
   // German strings from the server (status + errors) are translated in helpers.js.
   function translateStatus(message) {
     return translateMessage(message || "");
+  }
+  function setStatus(message) {
+    const text = translateStatus(message || "");
+    const cli = $("cliStatusText");
+    if (cli) cli.textContent = text;
   }
 
   function renderHeader() {
@@ -1668,7 +1680,7 @@
       renderControls(ui.snapshot);
       renderTransport(ui.snapshot);
       renderStudio(ui.snapshot);
-      $("statusText").textContent = translateStatus(ui.snapshot.status_message || "");
+      setStatus(ui.snapshot.status_message || "");
       updateInstructExampleState(ui.snapshot.state === "idle");
       applyDetailVisibility();
     }
@@ -1790,7 +1802,22 @@
   }
 
   // ---------- current-sentence highlight (mirror backdrop behind the textarea) ----------
+  const HIGHLIGHT_NAME = "realtts-sentence";
+  const supportsCustomHighlight = typeof CSS !== "undefined" && CSS.highlights && typeof Highlight !== "undefined";
+  let activeHighlightRange = null;
+  let highlightScrollFrame = 0;
+  let fallbackHighlight = null;
+
   function clearSentenceHighlight() {
+    if (supportsCustomHighlight) {
+      try { CSS.highlights.delete(HIGHLIGHT_NAME); } catch (err) { /* highlight API unavailable */ }
+    }
+    activeHighlightRange = null;
+    if (highlightScrollFrame) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(highlightScrollFrame);
+      highlightScrollFrame = 0;
+    }
+    fallbackHighlight = null;
     const box = $("textHighlight");
     if (box) {
       box.replaceChildren();
@@ -1811,30 +1838,50 @@
   function showSentenceHighlight(st, meta) {
     if (!meta) return;
     const full = $("textInput").value;
-    const range = highlightRange(full, meta, st.highlightFull, st.highlightBase);
-    if (!range) { clearSentenceHighlight(); return; }
+    const hr = highlightRange(full, meta, st.highlightFull, st.highlightBase);
+    if (!hr) { clearSentenceHighlight(); return; }
     const box = $("textHighlight");
     if (!box) return;
-    const mark = document.createElement("mark");
-    mark.textContent = full.slice(range.start, range.end);
-    box.replaceChildren(
-      document.createTextNode(full.slice(0, range.start)),
-      mark,
-      document.createTextNode(full.slice(range.end)),
-    );
+    if (supportsCustomHighlight) {
+      let node = box.firstChild;
+      if (!node || node.nodeType !== Node.TEXT_NODE || box.childNodes.length !== 1 || node.data !== full) {
+        box.textContent = full;
+        node = box.firstChild;
+        if (!node) { box.append(document.createTextNode("")); node = box.firstChild; }
+      }
+      const range = document.createRange();
+      range.setStart(node, hr.start);
+      range.setEnd(node, hr.end);
+      activeHighlightRange = range;
+      try {
+        CSS.highlights.set(HIGHLIGHT_NAME, new Highlight(range));
+      } catch (err) { activeHighlightRange = null; }
+    } else {
+      if (!fallbackHighlight || fallbackHighlight.box !== box || fallbackHighlight.mark.parentNode !== box) {
+        const before = document.createTextNode("");
+        const mark = document.createElement("mark");
+        const after = document.createTextNode("");
+        box.replaceChildren(before, mark, after);
+        fallbackHighlight = { box, before, mark, after };
+      }
+      fallbackHighlight.before.data = full.slice(0, hr.start);
+      fallbackHighlight.mark.textContent = full.slice(hr.start, hr.end);
+      fallbackHighlight.after.data = full.slice(hr.end);
+      const range = document.createRange();
+      range.selectNodeContents(fallbackHighlight.mark);
+      activeHighlightRange = range;
+    }
     syncHighlightScroll();
-    ensureHighlightVisible();
+    scheduleEnsureHighlightVisible();
   }
 
   function ensureHighlightVisible() {
+    highlightScrollFrame = 0;
     const ta = $("textInput");
     const box = $("textHighlight");
-    if (!ta || !box) return;
-    const mark = box.querySelector("mark");
-    if (!mark) return;
-    const range = document.createRange();
-    range.selectNodeContents(mark);
-    const markRect = range.getBoundingClientRect();
+    if (!ta || !box || !activeHighlightRange) return;
+    if (!activeHighlightRange.startContainer || !activeHighlightRange.startContainer.isConnected) return;
+    const markRect = activeHighlightRange.getBoundingClientRect();
     const boxRect = box.getBoundingClientRect();
     const top = markRect.top - boxRect.top + box.scrollTop;
     const bottom = markRect.bottom - boxRect.top + box.scrollTop;
@@ -1852,6 +1899,18 @@
     }
     ta.scrollTop = Math.max(0, Math.round(target));
     syncHighlightScroll();
+  }
+
+  function scheduleEnsureHighlightVisible() {
+    if (highlightScrollFrame) return;
+    if (typeof requestAnimationFrame !== "function") {
+      ensureHighlightVisible();
+      return;
+    }
+    highlightScrollFrame = requestAnimationFrame(() => {
+      highlightScrollFrame = 0;
+      ensureHighlightVisible();
+    });
   }
 
   function updateSentenceHighlight(st) {
@@ -1946,15 +2005,17 @@
     const engine = activeInfo()?.engine;
     const isOmni = engine === "omnivoice";
     const supportsPrebuffer = isOmni || engine === "qwen";
+    const bufferSeconds = Math.min(12, Math.max(4, Math.round(Number(ui.bufferSeconds) || 4)));
+    const useBuffer = supportsPrebuffer && ui.prebuffer;
+    const baseLead = isOmni ? 8.0 : 2.0;
     const st = {
       id: utteranceId,
       lastSeq: 0,
       nextTime: 0,
-      // OmniVoice synthesizes whole sentences via its resident server: keep more audio
-      // scheduled ahead so the next sentence is ready before the current one ends.
-      leadLimit: isOmni ? 8.0 : 2.0,
-      // Optional pre-roll: wait until ~4 s of audio are ready before the first sound.
-      preBufferTarget: (supportsPrebuffer && ui.prebuffer) ? 4.0 : 0.0,
+      // Keep enough audio scheduled ahead so the next sentence is ready before the current one ends.
+      leadLimit: useBuffer ? Math.max(baseLead, bufferSeconds + 1.0) : baseLead,
+      // Optional pre-roll: wait until the configured playback buffer is ready before the first sound.
+      preBufferTarget: useBuffer ? bufferSeconds : 0.0,
       bufferedSeconds: 0,
       pendingBuffers: [],
       started: false,
@@ -2183,12 +2244,34 @@
   $("speedSlider").addEventListener("change", () => { refreshState(); });
   $("volumeSlider").addEventListener("change", () => { refreshState(); });
   const prebufferToggle = $("prebufferToggle");
+  const bufferSlider = $("bufferSlider");
+  const bufferValue = $("bufferValue");
+  function syncBufferControl() {
+    const value = Math.min(12, Math.max(4, Math.round(Number(ui.bufferSeconds) || 4)));
+    ui.bufferSeconds = value;
+    if (bufferSlider) {
+      bufferSlider.value = String(value);
+      bufferSlider.disabled = !ui.prebuffer;
+    }
+    if (bufferValue) bufferValue.textContent = `${value} s`;
+  }
   prebufferToggle.checked = !!ui.prebuffer;
+  syncBufferControl();
   prebufferToggle.addEventListener("change", () => {
     ui.prebuffer = prebufferToggle.checked;
     try { localStorage.setItem("realtts-prebuffer", ui.prebuffer ? "1" : "0"); } catch (err) { /* ignore */ }
+    syncBufferControl();
     showToast(ui.prebuffer ? t("toast.prebufferOn") : t("toast.prebufferOff"));
   });
+  if (bufferSlider) {
+    bufferSlider.addEventListener("input", () => {
+      if (!ui.prebuffer) return;
+      const value = Math.min(12, Math.max(4, Math.round(Number(bufferSlider.value) || 4)));
+      ui.bufferSeconds = value;
+      if (bufferValue) bufferValue.textContent = `${value} s`;
+      try { localStorage.setItem("realtts-buffer-seconds", String(value)); } catch (err) { /* ignore */ }
+    });
+  }
   const uiLangSelect = $("uiLangSelect");
   uiLangSelect.value = UI_LANG;
   uiLangSelect.addEventListener("change", () => { setUiLanguage(uiLangSelect.value); });
@@ -2450,7 +2533,7 @@
     $("activeModelName").textContent = t("shutdown.ended");
     $("stateText").textContent = t("shutdown.state");
     $("stateDot").dataset.state = "idle";
-    $("statusText").textContent = t("shutdown.status");
+    setStatus(t("shutdown.status"));
     for (const b of document.querySelectorAll("button, select, input, textarea")) b.disabled = true;
   });
   document.addEventListener("keydown", (event) => {

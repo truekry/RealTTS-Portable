@@ -316,6 +316,20 @@ class QwenAdapter(TTSEngine):
         except Exception:
             logging.exception("QwenEngine.shutdown fehlgeschlagen")
 
+    def pause(self) -> None:
+        if self._engine is not None:
+            try:
+                self._engine.pause(timeout=0.05)
+            except Exception:  # noqa: BLE001
+                logging.debug("QwenEngine.pause fehlgeschlagen", exc_info=True)
+
+    def resume(self) -> None:
+        if self._engine is not None:
+            try:
+                self._engine.resume()
+            except Exception:  # noqa: BLE001
+                logging.debug("QwenEngine.resume fehlgeschlagen", exc_info=True)
+
     def unload(self) -> None:
         engine, self._engine = self._engine, None
         self._active_voice_key = None

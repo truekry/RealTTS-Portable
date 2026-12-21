@@ -1,6 +1,6 @@
 # RealTTS Portable
 
-**Version 1.1** · Portable Windows text-to-speech application with a browser interface and client-side audio playback.<br>
+**Version 1.2** · Portable Windows text-to-speech application with a browser interface and client-side audio playback.<br>
 License: MIT (see [`LICENSE`](LICENSE)) for the original RealTTS Portable source code; third-party components and models keep their own licenses.
 
 RealTTS Portable bundles a Python runtime, native TTS engines, and a local web UI in one folder. It runs offline after the models are downloaded, needs no account, and sends no telemetry. Audio is always played in the browser of the client PC that has the web interface open (Web Audio API), so the server itself does not need an audio output device.
@@ -18,13 +18,13 @@ RealTTS Portable bundles a Python runtime, native TTS engines, and a local web U
 - **Three-tab browser UI** with a left navigation menu:
   - **Read aloud** – pick a model, language, voice, enter text, and start/pause/stop playback. Includes speaking speed, volume, and optional voice-style/design instructions for Qwen models.
   - **Clone & Design** – manage reference voices and voice profiles, upload recordings for voice cloning, build OmniVoice voice profiles from attributes (gender, age, pitch, style, accent, Chinese dialect), and set a default speaking speed per created voice that is applied automatically when the voice is selected.
-  - **Settings** – interface language (English default, German selectable) and the playback pre-buffer switch. UI preferences are stored in the browser.
+  - **Settings** - interface language (English default, German selectable) and the playback pre-buffer switch. UI preferences are stored in the browser.
 - **Bilingual interface** (English / German) with light and dark themes.
 - **Client-side playback** - the server produces 24 kHz mono PCM chunks; the browser pulls them via long-poll and plays them with the Web Audio API. Pause, resume, stop, volume, and pitch-preserving WSOLA speed changes work during playback.
 - **Current sentence highlight** - while reading aloud, the sentence currently being spoken is highlighted in the text editor, following actual audio playback (including pause/resume), and cleared when playback stops or finishes.
 - **Drag & drop text files** - drop one or more text files (`.txt`, `.md`, `.csv`, `.json`, `.log`, script/source text, etc., max. 2 MB each) onto the text editor to load their content; multiple files are joined with a blank line and non-text files are rejected with a message.
 - **Built-in GitHub updater** - `Update.bat` (separate from `Start.bat`) checks the repository's `main` branch for source updates and applies them while preserving all user data, settings, models, voices, and the embedded Python runtime.
-- **Streaming and sentence handling** – sentence-wise synthesis with a resident OmniVoice server and optional pre-buffer (about 4 s of audio) for OmniVoice and Qwen3-TTS to avoid pauses between sentences.
+- **Streaming and sentence handling** - sentence-wise synthesis with a resident OmniVoice server and optional pre-buffer (about 4 s of audio) for OmniVoice and Qwen3-TTS to avoid pauses between sentences.
 - **Voice cloning** – upload a clean reference recording (WAV/FLAC/OGG, 1–60 s, max 25 MB) with optional transcript for Qwen (required for OmniVoice). Cloned voices can be exported to and imported from portable JSON files (`.realtts-clone.json`, audio embedded as Base64). Designed voice profiles are stored on the server as well, but are not exportable.
 - **Model library** – search, filter, download with progress and resume, SHA-256 verification, activate, unload/switch, and delete models directly in the UI.
 - **Local or LAN server mode** – localhost-only by default, or shared in the local network via `config/config.yaml` with access-token login.
@@ -81,8 +81,8 @@ Do not copy or zip the working/release folder directly; a clean release must be 
 Build a clean release folder from the Git-tracked files plus `python_embeded` (runtime data, secrets, settings, logs, cache, model and voice files are excluded; tracked `.gitkeep` files and `config/models.json` / `config/config.yaml` are kept; a fresh `.realtts-commit` from the current Git `HEAD` is written for the updater):
 
 ```powershell
-python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.1
-python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.1 --zip
+python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.2
+python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.2 --zip
 ```
 
 - The packager refuses to build when tracked files have uncommitted changes (`git status --porcelain --untracked-files=no` is non-empty), so the release always matches its `.realtts-commit` marker. Commit or discard local edits first.

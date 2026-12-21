@@ -181,7 +181,7 @@ class CatalogTests(unittest.TestCase):
         engines = {model["engine"] for model in models}
         self.assertTrue({"piper", "qwen", "omnivoice"} <= engines)
         by_id = {model["id"]: model for model in models}
-        # Version 1.1.0 catalogue: larger Qwen3 models incl. VoiceDesign and Voice Cloning.
+        # Version 1.2.0 catalogue: larger Qwen3 models incl. VoiceDesign and Voice Cloning.
         for expected, mode in [
             ("qwen3-tts-0.6b-customvoice-q8", "custom_voice"),
             ("qwen3-tts-1.7b-customvoice-q4", "custom_voice"),

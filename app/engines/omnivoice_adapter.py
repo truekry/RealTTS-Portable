@@ -37,6 +37,7 @@ _GPU_CRASH_CODES = {0xC0000005, 0xC0000409, 0xC0000374}
 _CANCEL_POLL = 0.05
 _SERVER_READY_TIMEOUT = 30.0
 _RUN_TIMEOUT = 120.0
+_CHUNK_BYTES = 24000  # 0.5 s mono s16le at 24 kHz
 
 
 def _is_native_crash(returncode: int | None) -> bool:
@@ -531,10 +532,10 @@ class OmniVoiceAdapter(TTSEngine):
                     pcm = wav.readframes(wav.getnframes())
             except Exception as exc:  # noqa: BLE001
                 raise _ServerUnavailable(f"WAV nicht lesbar: {exc}") from exc
-            for offset in range(0, len(pcm), 4800):
+            for offset in range(0, len(pcm), _CHUNK_BYTES):
                 if cancel.is_set():
                     return
-                yield AudioChunk(pcm=pcm[offset:offset + 4800], sample_rate=_SAMPLE_RATE)
+                yield AudioChunk(pcm=pcm[offset:offset + _CHUNK_BYTES], sample_rate=_SAMPLE_RATE)
         finally:
             for path in temp_paths:
                 try:
@@ -658,9 +659,9 @@ class OmniVoiceAdapter(TTSEngine):
                         continue
                     del buffer[:consumed]
                     header_done = True
-                while len(buffer) >= 4800:
-                    chunk = bytes(buffer[:4800])
-                    del buffer[:4800]
+                while len(buffer) >= _CHUNK_BYTES:
+                    chunk = bytes(buffer[:_CHUNK_BYTES])
+                    del buffer[:_CHUNK_BYTES]
                     paused = time.monotonic()
                     audio_yielded = True
                     yield AudioChunk(pcm=chunk, sample_rate=_SAMPLE_RATE)

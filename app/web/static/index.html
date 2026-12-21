@@ -203,6 +203,10 @@
                     </div>
                   </div>
                 </div>
+                <div id="cliStatus" class="cli-status" role="status" aria-live="polite">
+                  <span class="cli-prompt" aria-hidden="true">&gt;</span>
+                  <span id="cliStatusText" class="cli-status-text"></span>
+                </div>
                 <div id="instructField" class="field instruct-field" hidden>
                   <label for="instructInput"><span id="instructLabel">Voice style (optional)</span><span id="instructRequired" class="required" hidden>* required</span></label>
                   <textarea id="instructInput" rows="2" maxlength="600" placeholder=""></textarea>
@@ -346,7 +350,12 @@
                   <input id="prebufferToggle" type="checkbox" checked>
                   <span data-i18n="settings.prebuffer">Playback buffer (OmniVoice / Qwen3-TTS)</span>
                 </label>
-                <p class="small muted" data-i18n="settings.prebufferHint">Delays playback start by about 4 s of audio so the next sentences are ready without pauses.</p>
+                <p class="small muted" data-i18n="settings.prebufferHint">Prebuffers audio before playback starts so upcoming sentences are ready without pauses; choose the buffer size below.</p>
+              </div>
+              <div class="field" id="bufferField">
+                <label for="bufferSlider"><span data-i18n="settings.bufferSize">Buffer size</span> <output id="bufferValue" for="bufferSlider">4 s</output></label>
+                <input id="bufferSlider" type="range" min="4" max="12" step="1" value="4" aria-label="Buffer size">
+                <p class="small muted" data-i18n="settings.bufferSizeHint">Prebuffer/lead time from 4 to 12 seconds; only active when the playback buffer is enabled.</p>
               </div>
               <p class="small muted" data-i18n="settings.storageNote">Interface settings are stored in this browser. Generated voices (clones and profiles) are stored on the server in the portable folder.</p>
             </section>
@@ -355,10 +364,7 @@
       </div>
     </div>
 
-    <footer class="footer">
-      <span id="statusText" class="status-text" aria-live="polite">Connecting to local server …</span>
-      <span class="muted small">v__APP_VERSION__ · <span data-i18n="footer.note">Single-user app · Audio in browser (client) · no telemetry</span></span>
-    </footer>
+    <footer class="footer" hidden></footer>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

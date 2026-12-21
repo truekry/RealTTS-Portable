@@ -1,4 +1,4 @@
-/* RealTTS Portable 1.1.0 – modern light/dark theme (no external assets, fully offline) */
+/* RealTTS Portable 1.2.0 – modern light/dark theme (no external assets, fully offline) */
 
 :root {
   --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Inter", "Helvetica Neue", Arial, sans-serif;
@@ -434,12 +434,19 @@ svg { display: block; }
   background: var(--surface-2);
   font-size: 16px; line-height: 1.65; font-family: inherit;
   white-space: pre-wrap; overflow-wrap: break-word; word-break: break-word;
-  color: transparent; overflow: hidden; pointer-events: none;
+  color: transparent; overflow-y: auto; overflow-x: hidden; pointer-events: none;
+  scrollbar-width: thin; scrollbar-color: transparent transparent;
 }
+.text-highlight::-webkit-scrollbar { width: 10px; }
+.text-highlight::-webkit-scrollbar-track { background: transparent; }
+.text-highlight::-webkit-scrollbar-thumb { background: transparent; }
 .text-highlight mark {
   background: color-mix(in srgb, var(--accent) 30%, transparent);
   color: transparent; border-radius: 4px;
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 38%, transparent);
+}
+.text-highlight::highlight(realtts-sentence) {
+  background-color: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 .text-input {
   position: relative; z-index: 1;
@@ -453,9 +460,17 @@ svg { display: block; }
   font-size: 16px;
   line-height: 1.65;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
-  scrollbar-width: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
 }
-.text-input::-webkit-scrollbar { width: 0; height: 0; }
+.text-input::-webkit-scrollbar { width: 10px; }
+.text-input::-webkit-scrollbar-track { background: transparent; }
+.text-input::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
 .text-input::placeholder, .instruct-field textarea::placeholder, .clone-form input::placeholder { color: var(--muted); opacity: 0.85; }
 .text-input:focus { outline: none; border-color: var(--accent); box-shadow: var(--focus); background: transparent; }
 .text-editor-wrap:focus-within .text-highlight { background: var(--surface-solid); }
@@ -574,10 +589,20 @@ input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: var(--focu
 .clone-form .btn { justify-self: start; grid-column: 1 / -1; }
 
 .footer {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  display: flex; align-items: center; justify-content: flex-start; gap: 12px;
   padding: 4px 4px 10px; flex-wrap: wrap;
 }
 .status-text { font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+
+.cli-status {
+  display: flex; align-items: flex-start; gap: 8px;
+  margin-top: 2px; padding: 8px 10px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--surface-2);
+  font-family: var(--mono); font-size: 12px; line-height: 1.45; color: var(--text);
+}
+.cli-prompt { color: var(--accent); font-weight: 700; user-select: none; }
+.cli-status-text { min-width: 0; overflow-wrap: anywhere; }
+.field input[type="range"]:disabled { opacity: 0.45; cursor: not-allowed; }
 
 /* ---------- auth gate ---------- */
 .auth-gate {

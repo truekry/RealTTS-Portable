@@ -1232,7 +1232,7 @@
         "first_max_chars": 400,
         "max_chars": 400
       },
-      "playback_buffer_seconds": 12.0
+      "playback_buffer_seconds": 60.0
     },
     {
       "id": "omnivoice-q8",
@@ -1426,7 +1426,7 @@
         "first_max_chars": 400,
         "max_chars": 400
       },
-      "playback_buffer_seconds": 12.0
+      "playback_buffer_seconds": 60.0
     },
     {
       "id": "omnivoice-q4",
@@ -1620,7 +1620,7 @@
         "first_max_chars": 400,
         "max_chars": 400
       },
-      "playback_buffer_seconds": 12.0
+      "playback_buffer_seconds": 60.0
     },
     {
       "id": "omnivoice-f32",
@@ -1814,7 +1814,7 @@
         "first_max_chars": 400,
         "max_chars": 400
       },
-      "playback_buffer_seconds": 12.0
+      "playback_buffer_seconds": 60.0
     }
   ]
 }
