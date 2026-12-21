@@ -68,6 +68,19 @@ class SegmentationTests(unittest.TestCase):
     def test_empty_and_whitespace(self) -> None:
         self.assertEqual(segmentation.split_text("   \n\t  "), [])
 
+    def test_spans_align_with_segments_and_source_text(self) -> None:
+        text = "  Erster Satz!   Zweiter\tSatz mit   Lücken.\n\nDritter Absatz, " + "mit vielen Wörtern " * 14 + "Ende. "
+        spans = segmentation.split_text_spans(text, max_chars=100, first_max_chars=60)
+        self.assertTrue(spans)
+        self.assertEqual([part for part, _s, _e in spans], segmentation.split_text(text, max_chars=100, first_max_chars=60))
+        for segment, start, end in spans:
+            fragment = text[start:end]
+            self.assertEqual(" ".join(fragment.split()), " ".join(segment.split()))
+            self.assertFalse(fragment[0].isspace())
+            self.assertFalse(fragment[-1].isspace())
+        for left, right in zip(spans, spans[1:]):
+            self.assertLessEqual(left[2], right[1])
+
 
 # --------------------------------------------------------------------------- audio
 def _sine_pcm(seconds: float, rate: int, freq: float = 440.0) -> bytes:
@@ -886,6 +899,11 @@ class AudioFeedTests(unittest.TestCase):
         self.assertEqual((pending["ok"], pending["pending"], pending["done"], pending["stale"]), (True, True, False, False))
         stale = encode_chunk_response({"stale": True, "done": True, "pending": False})
         self.assertEqual((stale["ok"], stale["stale"], stale["done"], stale["pending"]), (True, True, True, False))
+        meta = {"index": 2, "start": 10, "end": 25, "text": "Ein Satz."}
+        feed2 = AudioFeed("u11")
+        feed2.push(pcm, 24000, meta)
+        encoded_meta = encode_chunk_response(feed2.next_chunk(0, 0.1))
+        self.assertEqual(encoded_meta["segment"], meta)
         done = encode_chunk_response({"done": True, "pending": False, "stale": False, "cancelled": True, "error": "kaputt"})
         self.assertEqual(
             (done["ok"], done["done"], done["pending"], done["stale"], done["cancelled"], done["error"]),

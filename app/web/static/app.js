@@ -89,8 +89,15 @@
       "theme.toDark": "Switch to dark theme",
       "theme.toLight": "Switch to light theme",
       "editor.label": "Text to read",
-      "editor.placeholder": "Type or paste the text you want to read aloud …",
+      "editor.placeholder": "Type or paste the text you want to read aloud, or drop a text file here …",
       "editor.chars": "{count} characters",
+      "drop.overlay": "Drop text file here",
+      "drop.loaded": "Text file “{name}” loaded ({count} characters).",
+      "drop.loadedMany": "{count} text files loaded ({characters} characters).",
+      "drop.invalid": "Please drop a text file (.txt, .md, .csv, .json, .log, …).",
+      "drop.tooLarge": "The text file is too large (max. 2 MB).",
+      "drop.empty": "The text file is empty.",
+      "drop.readError": "The text file could not be read.",
       "editor.shortcutRead": "= Read",
       "editor.shortcutStop": "= Stop",
       "transport.read": "Read aloud",
@@ -321,8 +328,15 @@
       "theme.toDark": "Zum dunklen Thema wechseln",
       "theme.toLight": "Zum hellen Thema wechseln",
       "editor.label": "Text zum Vorlesen",
-      "editor.placeholder": "Schreibe oder füge hier den Text ein, der vorgelesen werden soll …",
+      "editor.placeholder": "Text eingeben, einfügen oder Textdatei hier ablegen …",
       "editor.chars": "{count} Zeichen",
+      "drop.overlay": "Textdatei hier ablegen",
+      "drop.loaded": "Textdatei „{name}“ geladen ({count} Zeichen).",
+      "drop.loadedMany": "{count} Textdateien geladen ({characters} Zeichen).",
+      "drop.invalid": "Bitte eine Textdatei ablegen (.txt, .md, .csv, .json, .log, …).",
+      "drop.tooLarge": "Die Textdatei ist zu groß (höchstens 2 MB).",
+      "drop.empty": "Die Textdatei ist leer.",
+      "drop.readError": "Die Textdatei konnte nicht gelesen werden.",
       "editor.shortcutRead": "= Vorlesen",
       "editor.shortcutStop": "= Stopp",
       "transport.read": "Vorlesen",
@@ -508,6 +522,8 @@
     for (const node of document.querySelectorAll("[data-i18n-title]")) {
       node.setAttribute("title", t(node.dataset.i18nTitle));
     }
+    const editorWrap = $("textEditorWrap");
+    if (editorWrap) editorWrap.dataset.dropLabel = t("drop.overlay");
     applyTheme(document.documentElement.dataset.theme || effectiveTheme());
   }
 
@@ -624,6 +640,8 @@
     designInit: false,
     design: { gender: "", age: "", pitch: "", style: "", accent: "", dialect: "" },
     studioSig: "",
+    spokenFullText: "",
+    spokenBase: 0,
   };
   try { ui.detailsOpen = localStorage.getItem("realtts-details-open") === "1"; } catch (err) { ui.detailsOpen = false; }
   try { ui.prebuffer = localStorage.getItem("realtts-prebuffer") !== "0"; } catch (err) { ui.prebuffer = true; }
@@ -1720,6 +1738,86 @@
 
   function setAudioState(state) { document.documentElement.dataset.audio = state; }
 
+  // ---------- current-sentence highlight (mirror backdrop behind the textarea) ----------
+  function clearSentenceHighlight() {
+    const box = $("textHighlight");
+    if (box) {
+      box.replaceChildren();
+      box.scrollTop = 0;
+      box.scrollLeft = 0;
+    }
+  }
+
+  function syncHighlightScroll() {
+    const ta = $("textInput");
+    const box = $("textHighlight");
+    if (ta && box) {
+      box.scrollTop = ta.scrollTop;
+      box.scrollLeft = ta.scrollLeft;
+    }
+  }
+
+  function showSentenceHighlight(st, meta) {
+    if (!meta) return;
+    const full = $("textInput").value;
+    let start = 0;
+    let end = 0;
+    if (full === st.highlightFull) {
+      start = st.highlightBase + Number(meta.start);
+      end = st.highlightBase + Number(meta.end);
+    } else if (meta.text) {
+      const found = full.indexOf(String(meta.text));
+      if (found < 0) { clearSentenceHighlight(); return; }
+      start = found;
+      end = found + String(meta.text).length;
+    } else {
+      clearSentenceHighlight();
+      return;
+    }
+    start = Math.max(0, Math.min(full.length, start));
+    end = Math.max(start, Math.min(full.length, end));
+    const box = $("textHighlight");
+    if (!box) return;
+    const mark = document.createElement("mark");
+    mark.textContent = full.slice(start, end);
+    box.replaceChildren(
+      document.createTextNode(full.slice(0, start)),
+      mark,
+      document.createTextNode(full.slice(end)),
+    );
+    syncHighlightScroll();
+  }
+
+  function updateSentenceHighlight(st) {
+    const ctx = player.ctx;
+    if (!ctx || player.current !== st || st.aborted || ctx.state !== "running") return;
+    const now = ctx.currentTime;
+    let chosen = null;
+    let chosenIndex = -1;
+    for (let i = 0; i < st.highlightEvents.length; i += 1) {
+      if (st.highlightEvents[i].time <= now + 0.02) {
+        chosen = st.highlightEvents[i];
+        chosenIndex = i;
+      } else {
+        break;
+      }
+    }
+    if (!chosen) return;
+    if (chosen !== st.activeHighlight) {
+      st.activeHighlight = chosen;
+      showSentenceHighlight(st, chosen.meta);
+    }
+    if (chosenIndex > 0) st.highlightEvents.splice(0, chosenIndex);
+  }
+
+  function stopHighlightLoop(st) {
+    if (st && st.highlightTimer) {
+      clearInterval(st.highlightTimer);
+      st.highlightTimer = null;
+    }
+    clearSentenceHighlight();
+  }
+
   function cleanupPlayer(st) {
     for (const src of Array.from(st.sources)) {
       try { src.onended = null; src.stop(); } catch (err) { /* may already be stopped */ }
@@ -1731,8 +1829,11 @@
     const st = player.current;
     if (st) {
       st.aborted = true;
+      stopHighlightLoop(st);
       try { st.controller.abort(); } catch (err) { /* ignore */ }
       cleanupPlayer(st);
+    } else {
+      clearSentenceHighlight();
     }
     player.current = null;
     player.pausedFlag = false;
@@ -1747,6 +1848,7 @@
     st.finishedSent = true;
     try { await api("/api/audio/finished", { utterance_id: st.id }); } catch (err) { /* polling reports errors */ }
     if (player.current === st) {
+      stopHighlightLoop(st);
       player.current = null;
       player.pausedFlag = false;
       setAudioState("idle");
@@ -1778,14 +1880,21 @@
       finishedSent: false,
       aborted: false,
       controller: new AbortController(),
+      highlightEvents: [],
+      activeHighlight: null,
+      lastScheduledSegment: null,
+      highlightFull: ui.spokenFullText || $("textInput").value,
+      highlightBase: Number(ui.spokenBase) || 0,
+      highlightTimer: null,
     };
     player.current = st;
     player.pausedFlag = false;
     setAudioState("playing");
+    st.highlightTimer = setInterval(() => updateSentenceHighlight(st), 80);
     pumpAudio(st);
   }
 
-  function schedulePlayerBuffer(st, buffer) {
+  function schedulePlayerBuffer(st, buffer, meta = null) {
     const ctx = player.ctx;
     if (!ctx || player.current !== st || st.aborted) return;
     const src = ctx.createBufferSource();
@@ -1793,6 +1902,10 @@
     src.connect(player.gain);
     const startAt = Math.max(ctx.currentTime + 0.06, st.nextTime || 0);
     st.nextTime = startAt + buffer.duration;
+    if (meta && typeof meta.index === "number" && meta.index !== st.lastScheduledSegment) {
+      st.lastScheduledSegment = meta.index;
+      st.highlightEvents.push({ time: startAt, meta });
+    }
     src.onended = () => {
       st.sources.delete(src);
       try { src.disconnect(); } catch (err) { /* ignore */ }
@@ -1807,7 +1920,7 @@
     const pending = st.pendingBuffers;
     st.pendingBuffers = [];
     st.bufferedSeconds = 0;
-    for (const buffer of pending) schedulePlayerBuffer(st, buffer);
+    for (const item of pending) schedulePlayerBuffer(st, item.buffer, item.meta || null);
   }
 
   async function pumpAudio(st) {
@@ -1848,12 +1961,12 @@
         const buffer = player.ctx.createBuffer(1, samples.length, res.sample_rate || 24000);
         buffer.getChannelData(0).set(samples);
         if (st.preBufferTarget > 0 && !st.started) {
-          st.pendingBuffers.push(buffer);
+          st.pendingBuffers.push({ buffer, meta: res.segment || null });
           st.bufferedSeconds += buffer.duration;
           if (st.bufferedSeconds < st.preBufferTarget) continue;
           flushPrebuffer(st);
         } else {
-          schedulePlayerBuffer(st, buffer);
+          schedulePlayerBuffer(st, buffer, res.segment || null);
         }
       }
     } catch (err) {
@@ -1933,6 +2046,9 @@
     };
     const result = await action("/api/speak", payload);
     if (result && result.utterance_id) {
+      const rawValue = $("textInput").value;
+      ui.spokenFullText = rawValue;
+      ui.spokenBase = Math.max(0, rawValue.indexOf(text));
       startClientPlayback(result.utterance_id);
     } else if (result) {
       showError("Der Server hat keine Wiedergabe-Kennung geliefert.");
@@ -2138,7 +2254,88 @@
       if (result.design) showToast(t("design.saved", { name: result.design.name }));
     }
   });
-  $("textInput").addEventListener("input", () => { renderTransport(ui.snapshot || { settings: { speed: 1, volume: 0.8 }, state: "idle" }); });
+  // ---------- text editor: typing, scroll sync, drag & drop of text files ----------
+  const TEXT_EXTENSIONS = new Set([
+    ".txt", ".text", ".md", ".markdown", ".csv", ".tsv", ".log", ".json", ".xml", ".yaml", ".yml",
+    ".ini", ".cfg", ".srt", ".vtt", ".sub", ".html", ".htm", ".css", ".js", ".py",
+  ]);
+  const MAX_TEXT_DROP_BYTES = 2 * 1024 * 1024;
+  function isTextFile(file) {
+    if (!file) return false;
+    if (file.type && (file.type.startsWith("text/") || ["application/json", "application/xml", "application/x-yaml"].includes(file.type))) return true;
+    const name = String(file.name || "").toLowerCase();
+    return Array.from(TEXT_EXTENSIONS).some((ext) => name.endsWith(ext));
+  }
+
+  async function loadDroppedTextFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    if (!files.every(isTextFile)) { showError(t("drop.invalid")); return; }
+    if (files.some((file) => file.size > MAX_TEXT_DROP_BYTES)) { showError(t("drop.tooLarge")); return; }
+    const texts = [];
+    try {
+      for (const file of files) {
+        let text = await file.text();
+        if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+        texts.push(text);
+      }
+    } catch (err) {
+      showError(t("drop.readError"));
+      return;
+    }
+    const combined = texts.join("\n\n");
+    if (!combined.trim()) { showError(t("drop.empty")); return; }
+    const input = $("textInput");
+    input.value = combined;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus();
+    syncHighlightScroll();
+    if (files.length === 1) showToast(t("drop.loaded", { name: files[0].name, count: combined.length }));
+    else showToast(t("drop.loadedMany", { count: files.length, characters: combined.length }));
+  }
+
+  function dragHasFiles(event) {
+    const dt = event.dataTransfer;
+    if (!dt) return false;
+    if (dt.types) return Array.from(dt.types).includes("Files");
+    return !!(dt.files && dt.files.length);
+  }
+
+  const editorCard = $("editorCard");
+  let editorDragDepth = 0;
+  editorCard.addEventListener("dragenter", (event) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    editorDragDepth += 1;
+    editorCard.classList.add("dragging");
+  });
+  editorCard.addEventListener("dragover", (event) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    editorCard.classList.add("dragging");
+  });
+  editorCard.addEventListener("dragleave", () => {
+    if (!editorCard.classList.contains("dragging")) return;
+    editorDragDepth = Math.max(0, editorDragDepth - 1);
+    if (editorDragDepth === 0) editorCard.classList.remove("dragging");
+  });
+  editorCard.addEventListener("drop", async (event) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    editorDragDepth = 0;
+    editorCard.classList.remove("dragging");
+    const files = event.dataTransfer ? event.dataTransfer.files : null;
+    if (files && files.length) await loadDroppedTextFiles(files);
+  });
+
+  $("textInput").addEventListener("input", () => {
+    renderTransport(ui.snapshot || { settings: { speed: 1, volume: 0.8 }, state: "idle" });
+    syncHighlightScroll();
+  });
+  $("textInput").addEventListener("scroll", syncHighlightScroll);
+  window.addEventListener("resize", syncHighlightScroll);
 
   // ---------- global controls ----------
   $("speakBtn").addEventListener("click", onSpeak);

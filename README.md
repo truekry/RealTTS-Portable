@@ -12,7 +12,10 @@ RealTTS Portable bundles a Python runtime, native TTS engines, and a local web U
   - **Clone & Design** – manage reference voices and voice profiles, upload recordings for voice cloning, build OmniVoice voice profiles from attributes (gender, age, pitch, style, accent, Chinese dialect), and set a default speaking speed per created voice that is applied automatically when the voice is selected.
   - **Settings** – interface language (English default, German selectable) and the playback pre-buffer switch. UI preferences are stored in the browser.
 - **Bilingual interface** (English / German) with light and dark themes.
-- **Client-side playback** – the server produces 24 kHz mono PCM chunks; the browser pulls them via long-poll and plays them with the Web Audio API. Pause, resume, stop, volume, and pitch-preserving WSOLA speed changes work during playback.
+- **Client-side playback** - the server produces 24 kHz mono PCM chunks; the browser pulls them via long-poll and plays them with the Web Audio API. Pause, resume, stop, volume, and pitch-preserving WSOLA speed changes work during playback.
+- **Current sentence highlight** - while reading aloud, the sentence currently being spoken is highlighted in the text editor, following actual audio playback (including pause/resume), and cleared when playback stops or finishes.
+- **Drag & drop text files** - drop one or more text files (`.txt`, `.md`, `.csv`, `.json`, `.log`, script/source text, etc., max. 2 MB each) onto the text editor to load their content; multiple files are joined with a blank line and non-text files are rejected with a message.
+- **Built-in GitHub updater** - `Update.bat` (separate from `Start.bat`) checks the repository's `main` branch for source updates and applies them while preserving all user data, settings, models, voices, and the embedded Python runtime.
 - **Streaming and sentence handling** – sentence-wise synthesis with a resident OmniVoice server and optional pre-buffer (about 4 s of audio) for OmniVoice and Qwen3-TTS to avoid pauses between sentences.
 - **Voice cloning** – upload a clean reference recording (WAV/FLAC/OGG, 1–60 s, max 25 MB) with optional transcript for Qwen (required for OmniVoice). Cloned voices can be exported to and imported from portable JSON files (`.realtts-clone.json`, audio embedded as Base64). Designed voice profiles are stored on the server as well, but are not exportable.
 - **Model library** – search, filter, download with progress and resume, SHA-256 verification, activate, unload/switch, and delete models directly in the UI.
@@ -50,6 +53,15 @@ No system Python installation is required; `Start.bat` uses the bundled `python_
 
 > **Repository note:** `python_embeded/` is present in the release folder and in the release archive, but it is excluded from Git via `.gitignore` because two bundled DLLs (NVIDIA cuBLAS and llvmlite) exceed GitHub's 100 MB per-file limit. To run from a fresh clone, extract the portable release archive next to `Start.bat`, or use Git LFS for those DLLs.
 
+### Updating from GitHub
+
+Close RealTTS Portable, then double-click `Update.bat` (or run `Update.bat --check` to only check without installing, or `Update.bat --yes` to install without prompting).
+
+- Queries the latest commit on `main` of `https://github.com/truekry/RealTTS-Portable` and compares it with the local `.realtts-commit` marker.
+- If newer, downloads the source archive and updates `app/`, `bin/`, `tests/`, `config/models.json`, `README.md`, `Start.bat`, and `LICENSE`.
+- Preserves `config/config.yaml`, `config/settings.json`, `config/access_token.txt`, `voices/`, `models/`, `logs/`, `cache/`, `python_embeded/`, and `.git/`.
+- Requires an internet connection; `--check` never modifies files.
+
 ### Server mode (LAN)
 
 Edit `config/config.yaml`:
@@ -71,6 +83,7 @@ Other PCs open the address shown in the console (`http://<host>:8765/?token=…`
 - `voices/` – uploaded reference voices and saved voice profiles on the server (not part of the release).
 - `models/` – downloaded model weights and `.part` files for resumable downloads (not part of the release).
 - `logs/`, `cache/` – runtime logs and caches (created on start).
+- `.realtts-commit` – commit marker of the last installed GitHub update (ignored by Git).
 - Browser `localStorage` – UI language and playback-buffer preference; the access token in server mode.
 
 ## Repository layout
@@ -78,8 +91,10 @@ Other PCs open the address shown in the console (`http://<host>:8765/?token=…`
 ```text
 RealTTS-Portable/
 ├─ Start.bat                  # Launcher for the portable Python runtime
+├─ Update.bat                 # Separate updater launcher (checks GitHub main)
 ├─ app/
 │  ├─ main.py                 # Local HTTP server + browser UI launcher
+│  ├─ update.py               # GitHub source updater (stdlib only)
 │  ├─ version.py              # Application version
 │  ├─ core/                   # Settings, playback worker, audio processing, clones, designs
 │  ├─ engines/                # Piper, Qwen3-TTS, OmniVoice adapters
@@ -101,6 +116,7 @@ Run with the bundled interpreter from the portable folder:
 python_embeded\python.exe tests\test_core.py
 python_embeded\python.exe tests\test_web.py
 python_embeded\python.exe tests\test_omnivoice.py
+python_embeded\python.exe tests\test_update.py
 ```
 
 Optional checks requiring downloaded models and/or internet access:

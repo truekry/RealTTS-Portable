@@ -19,7 +19,7 @@ from collections import deque
 from engines.registry import create_engine
 from .audio import OUTPUT_RATE, ChunkProcessor
 from .paths import LOGS_DIR, METRICS_FILE, ROOT
-from .segmentation import split_text
+from .segmentation import split_text_spans
 from .util import format_seconds
 
 
@@ -52,7 +52,7 @@ class AudioFeed:
         self.utterance_id = utterance_id
         self.max_buffer_seconds = float(max_buffer_seconds)
         self._cond = threading.Condition()
-        self._chunks: deque[tuple[int, bytes, int]] = deque()
+        self._chunks: deque[tuple[int, bytes, int, dict | None]] = deque()
         self._next_seq = 1
         self._buffered_seconds = 0.0
         self._closed = False
@@ -71,7 +71,7 @@ class AudioFeed:
         with self._cond:
             return self._buffered_seconds
 
-    def push(self, pcm: bytes, sample_rate: int = OUTPUT_RATE) -> bool:
+    def push(self, pcm: bytes, sample_rate: int = OUTPUT_RATE, meta: dict | None = None) -> bool:
         """Queue a chunk; blocks while the client is behind (backpressure). False = cancelled."""
         if not pcm or sample_rate <= 0:
             return True
@@ -84,7 +84,7 @@ class AudioFeed:
                 return False
             seq = self._next_seq
             self._next_seq += 1
-            self._chunks.append((seq, bytes(pcm), int(sample_rate)))
+            self._chunks.append((seq, bytes(pcm), int(sample_rate), meta))
             self._buffered_seconds += duration
             self._cond.notify_all()
             return True
@@ -116,17 +116,17 @@ class AudioFeed:
         with self._cond:
             while True:
                 while self._chunks and self._chunks[0][0] <= after_seq:
-                    _, pcm, sr = self._chunks.popleft()
+                    _, pcm, sr, _meta = self._chunks.popleft()
                     self._buffered_seconds = max(0.0, self._buffered_seconds - len(pcm) / 2.0 / float(sr))
                     self._cond.notify_all()
                 if self._chunks:
-                    seq, pcm, sr = self._chunks.popleft()
+                    seq, pcm, sr, meta = self._chunks.popleft()
                     self._buffered_seconds = max(0.0, self._buffered_seconds - len(pcm) / 2.0 / float(sr))
                     if self._first_fetch_time is None:
                         self._first_fetch_time = time.perf_counter()
                     self._cond.notify_all()
                     return {"done": False, "pending": False, "stale": False, "seq": seq,
-                            "pcm": pcm, "sample_rate": sr}
+                            "pcm": pcm, "sample_rate": sr, "meta": meta}
                 if self._closed:
                     return {"done": True, "pending": False, "stale": False,
                             "cancelled": self._cancelled, "error": self._error}
@@ -399,7 +399,7 @@ class PlaybackController:
             self._fail("Die gewählte Stimme ist für das aktive Modell nicht verfügbar.", feed)
             return
         seg = self._models[model_id].get("segmentation") or {}
-        segments = split_text(
+        segments = split_text_spans(
             text,
             max_chars=int(seg.get("max_chars", 220)),
             first_max_chars=int(seg.get("first_max_chars", 140)),
@@ -430,11 +430,13 @@ class PlaybackController:
         }
         processor = ChunkProcessor(self.current_speed())
         error: str | None = None
+        last_meta: dict | None = None
         synthesis_started = time.perf_counter()
         try:
-            for segment in segments:
+            for seg_index, (segment, seg_start, seg_end) in enumerate(segments):
                 if self._cancel.is_set():
                     break
+                last_meta = {"index": seg_index, "start": seg_start, "end": seg_end, "text": segment}
                 for chunk in adapter.synthesize_stream(segment, voice, self._cancel, instruct):
                     if self._cancel.is_set():
                         break
@@ -444,12 +446,12 @@ class PlaybackController:
                         continue
                     if metrics["first_chunk_seconds"] is None:
                         metrics["first_chunk_seconds"] = round(time.perf_counter() - started, 3)
-                    if not feed.push(processed, OUTPUT_RATE):
+                    if not feed.push(processed, OUTPUT_RATE, last_meta):
                         break
                     metrics["audio_seconds"] += len(processed) / 2.0 / OUTPUT_RATE
             tail = processor.flush()
             if tail and not self._cancel.is_set():
-                if feed.push(tail, OUTPUT_RATE):
+                if feed.push(tail, OUTPUT_RATE, last_meta):
                     metrics["audio_seconds"] += len(tail) / 2.0 / OUTPUT_RATE
         except Exception as exc:  # noqa: BLE001
             logging.exception("Synthese fehlgeschlagen")
@@ -515,9 +517,12 @@ def encode_chunk_response(result: dict) -> dict:
     if result.get("done"):
         return {"ok": True, "done": True, "pending": False, "stale": False,
                 "cancelled": bool(result.get("cancelled")), "error": result.get("error", "")}
-    return {
+    response = {
         "ok": True, "done": False, "pending": False, "stale": False,
         "seq": int(result["seq"]),
         "sample_rate": int(result["sample_rate"]),
         "pcm": base64.b64encode(result["pcm"]).decode("ascii"),
     }
+    if result.get("meta") is not None:
+        response["segment"] = result["meta"]
+    return response

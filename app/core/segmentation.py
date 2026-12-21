@@ -7,6 +7,7 @@ import re
 _SENTENCE_END = re.compile(r"[.!?…]+[»«\"“”')\]]*(?=\s+|$)")
 _WORD_BEFORE = re.compile(r"([A-Za-zÄÖÜäöüß0-9.]+)$")
 _CLAUSE_END = re.compile(r"[,;:—–]\s")
+_NON_NEWLINE = re.compile(r"[^\n]+")
 
 _ABBREVIATIONS = {
     "z.b.", "u.a.", "d.h.", "bzw.", "usw.", "ggf.", "ca.", "evtl.", "vgl.", "sog.", "bspw.",
@@ -18,6 +19,25 @@ _ABBREVIATIONS = {
 
 def _clean_paragraph(paragraph: str) -> str:
     return re.sub(r"[ \t\u00a0]+", " ", paragraph).strip()
+
+
+def _clean_with_map(raw: str, base: int) -> tuple[str, list[int]]:
+    """Collapse whitespace like _clean_paragraph and keep each char's index in the normalized text."""
+    chars: list[str] = []
+    positions: list[int] = []
+    pending_space: int | None = None
+    for offset, char in enumerate(raw):
+        if char in " \t\u00a0":
+            if pending_space is None and chars:
+                pending_space = offset
+            continue
+        if chars and pending_space is not None:
+            chars.append(" ")
+            positions.append(base + pending_space)
+            pending_space = None
+        chars.append(char)
+        positions.append(base + offset)
+    return "".join(chars), positions
 
 
 def _is_abbreviation(text: str, match: re.Match[str]) -> bool:
@@ -70,16 +90,57 @@ def _split_paragraph(paragraph: str) -> list[str]:
     return sentences
 
 
-def split_text(text: str, *, max_chars: int = 220, first_max_chars: int = 140) -> list[str]:
-    """Split text into speakable segments. The first segment is kept shorter for low latency."""
-    segments: list[str] = []
+def split_text_spans(text: str, *, max_chars: int = 220, first_max_chars: int = 140) -> list[tuple[str, int, int]]:
+    """Split text into speakable segments with (text, start, end) offsets into normalized text."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    for raw_paragraph in re.split(r"\n+", normalized):
-        paragraph = _clean_paragraph(raw_paragraph)
+    # internal entries: [piece_text, clean_paragraph_start_index, original_start, original_end, positions]
+    spans: list[list] = []
+    for match in _NON_NEWLINE.finditer(normalized):
+        raw = match.group(0)
+        base = match.start()
+        paragraph, positions = _clean_with_map(raw, base)
         if not paragraph:
             continue
+        sentence_cursor = 0
         for sentence in _split_paragraph(paragraph):
-            segments.extend(_split_long(sentence, max_chars))
-    if segments and len(segments[0]) > first_max_chars:
-        segments = _split_long(segments[0], first_max_chars) + segments[1:]
-    return [segment for segment in segments if segment]
+            sidx = paragraph.find(sentence, sentence_cursor)
+            if sidx < 0:
+                sidx = sentence_cursor
+            sentence_cursor = sidx + len(sentence)
+            piece_cursor = 0
+            for piece in _split_long(sentence, max_chars):
+                pidx = sentence.find(piece, piece_cursor)
+                if pidx < 0:
+                    pidx = piece_cursor
+                piece_cursor = pidx + len(piece)
+                clean_start = sidx + pidx
+                orig_start = positions[clean_start]
+                orig_end = positions[clean_start + len(piece) - 1] + 1
+                spans.append([piece, clean_start, orig_start, orig_end, positions])
+
+    if spans and len(spans[0][0]) > first_max_chars:
+        first = spans[0]
+        piece_text, clean_start, _orig_start, _orig_end, positions = first
+        expanded: list[list] = []
+        search_from = 0
+        for sub in _split_long(piece_text, first_max_chars):
+            sub_idx = piece_text.find(sub, search_from)
+            if sub_idx < 0:
+                sub_idx = search_from
+            search_from = sub_idx + len(sub)
+            sub_clean = clean_start + sub_idx
+            expanded.append([
+                sub, sub_clean,
+                positions[sub_clean],
+                positions[sub_clean + len(sub) - 1] + 1,
+                positions,
+            ])
+        spans = expanded + spans[1:]
+
+    return [(item[0], int(item[2]), int(item[3])) for item in spans if item[0]]
+
+
+def split_text(text: str, *, max_chars: int = 220, first_max_chars: int = 140) -> list[str]:
+    """Split text into speakable segments. The first segment is kept shorter for low latency."""
+    return [segment for segment, _start, _end in split_text_spans(
+        text, max_chars=max_chars, first_max_chars=first_max_chars)]

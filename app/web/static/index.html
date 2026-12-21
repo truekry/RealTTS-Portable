@@ -150,9 +150,12 @@
                 </div>
               </div>
 
-              <div class="card editor-card">
+              <div class="card editor-card" id="editorCard">
                 <label for="textInput" class="sr-only" data-i18n="editor.label">Text to read</label>
-                <textarea id="textInput" class="text-input" rows="8" placeholder="Type or paste the text you want to read aloud …" data-i18n-placeholder="editor.placeholder" spellcheck="false"></textarea>
+                <div class="text-editor-wrap" id="textEditorWrap">
+                  <div id="textHighlight" class="text-highlight" aria-hidden="true"></div>
+                  <textarea id="textInput" class="text-input" rows="8" placeholder="Type or paste the text you want to read aloud, or drop a text file here …" data-i18n-placeholder="editor.placeholder" spellcheck="false"></textarea>
+                </div>
                 <div class="editor-foot">
                   <span id="charCount" class="small muted">0 characters</span>
                   <span class="small muted key-hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd> <span data-i18n="editor.shortcutRead">= Read</span> · <kbd>Esc</kbd> <span data-i18n="editor.shortcutStop">= Stop</span></span>

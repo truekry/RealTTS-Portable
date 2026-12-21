@@ -1,6 +1,7 @@
 # Runtime data — not part of the repository
 config/settings.json
 config/access_token.txt
+.realtts-commit
 logs/*
 cache/*
 models/*

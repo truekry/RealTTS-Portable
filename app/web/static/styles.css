@@ -426,21 +426,46 @@ svg { display: block; }
 .metric-label { display: block; font-size: 11px; font-weight: 650; color: var(--muted); letter-spacing: 0.02em; }
 .metric-value { display: block; font-size: 16px; font-weight: 700; margin-top: 1px; font-variant-numeric: tabular-nums; }
 
-.editor-card { padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 10px; }
+.editor-card { padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 10px; position: relative; }
+.text-editor-wrap { position: relative; }
+.text-highlight {
+  position: absolute; inset: 0; z-index: 0; margin: 0; padding: 15px 16px;
+  border-radius: 14px; border: 1px solid transparent; box-sizing: border-box;
+  background: var(--surface-2);
+  font-size: 16px; line-height: 1.65; font-family: inherit;
+  white-space: pre-wrap; overflow-wrap: break-word; word-break: break-word;
+  color: transparent; overflow: hidden; pointer-events: none;
+}
+.text-highlight mark {
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: transparent; border-radius: 4px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 38%, transparent);
+}
 .text-input {
+  position: relative; z-index: 1;
   width: 100%;
   min-height: 200px;
   resize: vertical;
   padding: 15px 16px;
   border-radius: 14px;
   border: 1px solid var(--border);
-  background: var(--surface-2);
+  background: transparent;
   font-size: 16px;
   line-height: 1.65;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  scrollbar-width: none;
 }
+.text-input::-webkit-scrollbar { width: 0; height: 0; }
 .text-input::placeholder, .instruct-field textarea::placeholder, .clone-form input::placeholder { color: var(--muted); opacity: 0.85; }
-.text-input:focus { outline: none; border-color: var(--accent); box-shadow: var(--focus); background: var(--surface-solid); }
+.text-input:focus { outline: none; border-color: var(--accent); box-shadow: var(--focus); background: transparent; }
+.text-editor-wrap:focus-within .text-highlight { background: var(--surface-solid); }
+.editor-card.dragging .text-editor-wrap::after {
+  content: attr(data-drop-label);
+  position: absolute; inset: 0; z-index: 3; display: grid; place-items: center;
+  border-radius: 14px; border: 2px dashed var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 90%, var(--surface-solid));
+  color: var(--accent); font-weight: 700; font-size: 15px; pointer-events: none;
+}
 .editor-foot { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 kbd {
   font-family: var(--mono); font-size: 11px;
