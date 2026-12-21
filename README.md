@@ -7,9 +7,9 @@ RealTTS Portable bundles a Python runtime, native TTS engines, and a local web U
 
 ## What's new in 1.1
 
-- Drag & drop of text files into the text editor.
-- Highlighting of the sentence currently being read, with automatic scrolling to keep it visible.
-- Separate `Update.bat` updater that fetches only newer changed files from GitHub `main`.
+- **Drag & drop of text files:** drop text files directly into the text editor to load their content.
+- **Live display of what is currently being read:** the sentence currently being spoken is highlighted with automatic scrolling.
+- **Updater:** separate `Update.bat` updater that fetches only newer changed files from GitHub `main` while preserving user data.
 - GitHub link with the current version number at the bottom of the sidebar.
 - Clarified layout of language/voice and volume/speed controls.
 
