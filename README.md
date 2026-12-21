@@ -5,18 +5,6 @@ License: MIT (see [`LICENSE`](LICENSE)) for the original RealTTS Portable source
 
 RealTTS Portable bundles a Python runtime, native TTS engines, and a local web UI in one folder. It runs offline after the models are downloaded, needs no account, and sends no telemetry. Audio is always played in the browser of the client PC that has the web interface open (Web Audio API), so the server itself does not need an audio output device.
 
-## What's new in 1.3
-
-- **Pronunciation Dictionary:** new tab between Clone & Design and Settings to define how words or phrases are read aloud, with optional case sensitivity, per-entry Play button, deletion, and JSON export/import; entries are stored on the server.
-
-## What's new in 1.1
-
-- **Drag & drop of text files:** drop text files directly into the text editor to load their content.
-- **Live display of what is currently being read:** the sentence currently being spoken is highlighted with automatic scrolling.
-- **Updater:** separate `Update.bat` updater that fetches only newer changed files from GitHub `main` while preserving user data.
-- GitHub link with the current version number at the bottom of the sidebar.
-- Clarified layout of language/voice and volume/speed controls.
-
 ## Features
 
 - **Four-tab browser UI** with a left navigation menu:
@@ -25,6 +13,7 @@ RealTTS Portable bundles a Python runtime, native TTS engines, and a local web U
   - **Pronunciation Dictionary** - define server-side word/phrase replacements for pronunciation, with optional case sensitivity, per-entry audio test, deletion, and JSON export/import.
   - **Settings** - interface language (English default, German selectable) and the playback pre-buffer switch. UI preferences are stored in the browser.
 - **Bilingual interface** (English / German) with light and dark themes.
+- **GitHub link & version** - the sidebar shows the GitHub link together with the current application version.
 - **Client-side playback** - the server produces 24 kHz mono PCM chunks; the browser pulls them via long-poll and plays them with the Web Audio API. Pause, resume, stop, volume, and pitch-preserving WSOLA speed changes work during playback.
 - **Current sentence highlight** - while reading aloud, the sentence currently being spoken is highlighted in the text editor, following actual audio playback (including pause/resume), and cleared when playback stops or finishes.
 - **Drag & drop text files** - drop one or more text files (`.txt`, `.md`, `.csv`, `.json`, `.log`, script/source text, etc., max. 2 MB each) onto the text editor to load their content; multiple files are joined with a blank line and non-text files are rejected with a message.
