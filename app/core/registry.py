@@ -7,6 +7,29 @@ import os
 from pathlib import Path
 from typing import Callable
 
+MAX_NAME_CHARS = 40
+MIN_SPEED = 0.5
+MAX_SPEED = 2.0
+
+
+def validate_name(name: str, *, error_cls: type[Exception], empty_message: str,
+                  too_long_message: str, max_chars: int = MAX_NAME_CHARS) -> str:
+    display_name = str(name or "").strip()
+    if not display_name:
+        raise error_cls(empty_message)
+    if len(display_name) > max_chars:
+        raise error_cls(too_long_message)
+    return display_name
+
+
+def validate_speed(speed, *, error_cls: type[Exception],
+                   error_message: str = "Ungültiges Sprechtempo.") -> float:
+    try:
+        value = float(speed)
+    except (TypeError, ValueError):
+        raise error_cls(error_message) from None
+    return round(max(MIN_SPEED, min(MAX_SPEED, value)), 2)
+
 
 def load_entries(path: Path, key: str, *, error_cls: type[Exception], accept: Callable[[dict], bool],
                  label: str) -> list[dict]:

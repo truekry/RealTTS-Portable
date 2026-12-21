@@ -432,6 +432,82 @@ class UpdaterTests(unittest.TestCase):
         self.assertFalse((self.root / "app/new_file.py").exists())
         self.assertEqual((self.root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
 
+    def test_main_refuses_when_app_is_running(self) -> None:
+        local = "a" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+        holder = update.InstanceLock(update.lock_path(self.root))
+        self.assertTrue(holder.acquire())
+        try:
+            with mock.patch.object(update, "check_remote", return_value=REMOTE), \
+                    mock.patch.object(update, "compare_commits", return_value={"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": [
+                        {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
+                        {"filename": "README.md", "status": "modified", "previous_filename": ""},
+                    ]}), \
+                    mock.patch.object(update, "download_file") as download:
+                code, out = self._run_main(["--yes"])
+        finally:
+            holder.release()
+        self.assertEqual(code, 1)
+        self.assertIn("Bitte RealTTS zuerst beenden", out)
+        download.assert_not_called()
+        self.assertEqual((self.root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+        self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), "# Alt\n")
+        self.assertEqual((self.root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
+        contender = update.InstanceLock(update.lock_path(self.root))
+        self.assertTrue(contender.acquire())
+        contender.release()
+
+    def test_main_check_works_while_app_is_running(self) -> None:
+        local = "a" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+        holder = update.InstanceLock(update.lock_path(self.root))
+        self.assertTrue(holder.acquire())
+        try:
+            with mock.patch.object(update, "check_remote", return_value=REMOTE), \
+                    mock.patch.object(update, "compare_commits", return_value={"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": [
+                        {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
+                    ]}), \
+                    mock.patch.object(update, "download_file") as download:
+                code, out = self._run_main(["--check"])
+        finally:
+            holder.release()
+        self.assertEqual(code, 0)
+        self.assertIn("Nur Prüfung (--check)", out)
+        download.assert_not_called()
+        self.assertEqual((self.root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+
+    def test_main_releases_lock_after_update(self) -> None:
+        local = "a" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+        comparison = {"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": [
+            {"filename": "README.md", "status": "modified", "previous_filename": ""},
+        ]}
+        with mock.patch.object(update, "check_remote", return_value=REMOTE), \
+                mock.patch.object(update, "compare_commits", return_value=comparison), \
+                mock.patch.object(update, "download_file", side_effect=self._fake_download):
+            code, out = self._run_main(["--yes"])
+        self.assertEqual(code, 0)
+        self.assertIn(f"Update auf Commit {SHA[:7]} abgeschlossen.", out)
+        contender = update.InstanceLock(update.lock_path(self.root))
+        self.assertTrue(contender.acquire())
+        contender.release()
+
+    def test_main_releases_lock_after_apply_failure(self) -> None:
+        local = "a" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+        comparison = {"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": [
+            {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
+        ]}
+        with mock.patch.object(update, "check_remote", return_value=REMOTE), \
+                mock.patch.object(update, "compare_commits", return_value=comparison), \
+                mock.patch.object(update, "download_file", side_effect=update.UpdateError("Netzwerk weg")):
+            code, out = self._run_main(["--yes"])
+        self.assertEqual(code, 1)
+        self.assertIn("Netzwerk weg", out)
+        contender = update.InstanceLock(update.lock_path(self.root))
+        self.assertTrue(contender.acquire())
+        contender.release()
+
     def test_main_network_error_has_no_traceback(self) -> None:
         err = update.UpdateError("GitHub-Abfrage fehlgeschlagen. Bitte Internetverbindung prüfen.")
         with mock.patch.object(update, "check_remote", side_effect=err):

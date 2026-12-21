@@ -72,10 +72,7 @@ class AppService:
         self.state = "idle"  # idle | loading | playing
         self.paused = False
         # Audio is rendered by the browser (Web Audio API) on the client PC; the server needs
-        # no output device. Fields remain for API compatibility.
-        self.audio_ready = True
-        self.audio_available = True
-        self.audio_error = ""
+        # no output device.
         self.status_message = "Bereit."
         self.error_message = ""
         self.last_metrics: dict | None = None
@@ -193,6 +190,16 @@ class AppService:
     def _invalidate_designs(self) -> None:
         self._voices_cache.clear()
         self._designs_cache = None
+
+    def _remove_voice_selections(self, prefix: str) -> None:
+        voices_map = dict(self.settings.get("voice_by_model"))
+        changed = False
+        for key in list(voices_map):
+            if str(voices_map[key]).startswith(prefix):
+                del voices_map[key]
+                changed = True
+        if changed:
+            self.settings.set("voice_by_model", voices_map)
 
     def _warn_rate_limited_locked(self, key: tuple, message: str, *args) -> None:
         now = time.monotonic()
@@ -435,9 +442,6 @@ class AppService:
                 "state": self.state,
                 "can_stop": can_stop,
                 "paused": self.paused,
-                "audio_ready": self.audio_ready,
-                "audio_available": self.audio_available,
-                "audio_error": self.audio_error,
                 "active_model": self.active_model_id,
                 "loaded_model": self.playback.loaded_model_id(),
                 "settings": {
@@ -464,11 +468,15 @@ class AppService:
         if not text:
             raise ApiError("Bitte zuerst einen Text zum Vorlesen eingeben.")
         with self._lock:
-            if not self.audio_available:
-                raise ApiError(self.audio_error or "Keine Audioausgabe verfügbar.", 409)
             if self.state != "idle":
                 raise ApiError("Es läuft bereits eine Wiedergabe oder ein Modell wird geladen.", 409)
             model_id = self.active_model_id
+            if (self.tasks.running_kind() == "download" and self.task
+                    and self.task.get("model_id") == model_id):
+                raise ApiError(
+                    "Das aktive Modell wird gerade heruntergeladen oder repariert. "
+                    "Bitte warten, bis der Vorgang beendet ist.", 409,
+                )
             if not model_id or not self.manager.has(model_id) or not self.manager.status(model_id)["installed"]:
                 raise ApiError("Das aktive Modell ist nicht installiert. Bitte zuerst ein Modell herunterladen und aktivieren.")
             model = self.manager.get(model_id)
@@ -790,15 +798,7 @@ class AppService:
                 clones.delete_clone(str(clone_id or ""))
             except CloneError as exc:
                 raise ApiError(str(exc), 404) from exc
-            voices_map = dict(self.settings.get("voice_by_model"))
-            prefix = f"clone:{clone_id}:"
-            changed = False
-            for key in list(voices_map):
-                if str(voices_map[key]).startswith(prefix):
-                    del voices_map[key]
-                    changed = True
-            if changed:
-                self.settings.set("voice_by_model", voices_map)
+            self._remove_voice_selections(f"clone:{clone_id}:")
             self._invalidate_clones()
             self.error_message = ""
             self.status_message = "Referenzstimme gelöscht."
@@ -900,15 +900,7 @@ class AppService:
                 designs.delete_design(str(design_id or ""))
             except DesignError as exc:
                 raise ApiError(str(exc), 404) from exc
-            voices_map = dict(self.settings.get("voice_by_model"))
-            prefix = f"design:{design_id}:"
-            changed = False
-            for key in list(voices_map):
-                if str(voices_map[key]).startswith(prefix):
-                    del voices_map[key]
-                    changed = True
-            if changed:
-                self.settings.set("voice_by_model", voices_map)
+            self._remove_voice_selections(f"design:{design_id}:")
             self._invalidate_designs()
             self.error_message = ""
             self.status_message = "Gespeicherte Stimme gelöscht."

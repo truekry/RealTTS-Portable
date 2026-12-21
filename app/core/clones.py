@@ -21,6 +21,8 @@ MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MIN_DURATION_SECONDS = 1.0
 MAX_DURATION_SECONDS = 60.0
 ALLOWED_EXTENSIONS = {".wav", ".flac", ".ogg"}
+NAME_EMPTY_MESSAGE = "Bitte einen Namen für die Referenzstimme angeben."
+NAME_TOO_LONG_MESSAGE = "Der Name der Referenzstimme darf höchstens 40 Zeichen lang sein."
 
 _LOCK = threading.RLock()
 
@@ -63,11 +65,10 @@ def list_clones() -> list[dict]:
 def add_clone(name: str, transcript: str, filename: str, data: bytes) -> dict:
     import soundfile as sf  # bundled via realtimetts[qwen]; imported lazily
 
-    display_name = str(name or "").strip()
-    if not display_name:
-        raise CloneError("Bitte einen Namen für die Referenzstimme angeben.")
-    if len(display_name) > 40:
-        raise CloneError("Der Name der Referenzstimme darf höchstens 40 Zeichen lang sein.")
+    display_name = registry.validate_name(
+        name, error_cls=CloneError,
+        empty_message=NAME_EMPTY_MESSAGE, too_long_message=NAME_TOO_LONG_MESSAGE,
+    )
     ref_text = str(transcript or "").strip()
     if len(ref_text) > 2000:
         raise CloneError("Das Transkript darf höchstens 2000 Zeichen lang sein.")
@@ -143,18 +144,12 @@ def update_clone(clone_id: str, speed=None, name=None) -> dict:
         if target is None:
             raise CloneError("Diese Referenzstimme existiert nicht (mehr).")
         if name is not None:
-            display_name = str(name).strip()
-            if not display_name:
-                raise CloneError("Bitte einen Namen für die Referenzstimme angeben.")
-            if len(display_name) > 40:
-                raise CloneError("Der Name der Referenzstimme darf höchstens 40 Zeichen lang sein.")
-            target["name"] = display_name
+            target["name"] = registry.validate_name(
+                name, error_cls=CloneError,
+                empty_message=NAME_EMPTY_MESSAGE, too_long_message=NAME_TOO_LONG_MESSAGE,
+            )
         if speed is not None:
-            try:
-                value = float(speed)
-            except (TypeError, ValueError):
-                raise CloneError("Ungültiges Sprechtempo.") from None
-            target["speed"] = round(max(0.5, min(2.0, value)), 2)
+            target["speed"] = registry.validate_speed(speed, error_cls=CloneError)
         _save_registry(entries)
         item = dict(target)
         try:
@@ -229,10 +224,10 @@ def import_clone(payload: dict) -> dict:
         filename = "reference.wav"
     if Path(filename).suffix.lower() not in ALLOWED_EXTENSIONS:
         raise CloneError("Nur WAV-, FLAC- und OGG-Audiodateien werden unterstützt (kein MP3).")
-    try:
-        speed_value = round(max(0.5, min(2.0, float(payload.get("speed", 1.0)))), 2)
-    except (TypeError, ValueError):
-        raise CloneError("Ungültiges Sprechtempo in der Stimmendatei.") from None
+    speed_value = registry.validate_speed(
+        payload.get("speed", 1.0), error_cls=CloneError,
+        error_message="Ungültiges Sprechtempo in der Stimmendatei.",
+    )
     entry = add_clone(name, transcript, filename, data)
     try:
         updated = update_clone(entry["id"], speed=speed_value)

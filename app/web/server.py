@@ -77,6 +77,7 @@ class RequestHandler(BaseHTTPRequestHandler):
     server_version = "RealTTS-Portable"
     sys_version = ""
     protocol_version = "HTTP/1.1"
+    timeout = 30  # StreamRequestHandler.setup() applies this per connection
 
     # -- helpers -----------------------------------------------------------------
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003 - stdlib API

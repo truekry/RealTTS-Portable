@@ -534,7 +534,7 @@ class SharedFilesDeleteTests(_TempModelsTestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _manager(self) -> ModelManager:
+    def _manager(self, create_files: bool = True) -> ModelManager:
         shared = {"path": "models/_selftest_shared/tokenizer.bin", "url": "https://example.org/t", "size": 5, "sha256": "0" * 64}
         models = [
             {"id": "a", "engine": "qwen", "name": "A", "languages": ["de"],
@@ -542,9 +542,10 @@ class SharedFilesDeleteTests(_TempModelsTestCase):
             {"id": "b", "engine": "qwen", "name": "B", "languages": ["de"],
              "files": [{"path": "models/_selftest_shared/b.bin", "url": "https://example.org/b", "size": 3, "sha256": "0" * 64}, dict(shared)]},
         ]
-        (self.dir / "tokenizer.bin").write_bytes(b"12345")
-        (self.dir / "a.bin").write_bytes(b"aaa")
-        (self.dir / "b.bin").write_bytes(b"bbb")
+        if create_files:
+            (self.dir / "tokenizer.bin").write_bytes(b"12345")
+            (self.dir / "a.bin").write_bytes(b"aaa")
+            (self.dir / "b.bin").write_bytes(b"bbb")
         manager = ModelManager.__new__(ModelManager)
         manager._models = models
         manager._by_id = {m["id"]: m for m in models}
@@ -564,6 +565,7 @@ class SharedFilesDeleteTests(_TempModelsTestCase):
     def test_delete_keeps_shared_file_of_partially_downloaded_model(self) -> None:
         manager = self._manager()
         (self.dir / "b.bin").unlink()
+        (self.dir / "b.bin.part").write_bytes(b"bb")
         self.assertFalse(manager.status("b")["installed"])
         manager.delete("a")
         self.assertFalse((self.dir / "a.bin").exists())
@@ -578,6 +580,16 @@ class SharedFilesDeleteTests(_TempModelsTestCase):
         manager.delete("a")
         self.assertFalse((self.dir / "a.bin").exists())
         self.assertTrue((self.dir / "tokenizer.bin.part").exists(), "Teil-Download des Tokenizers muss erhalten bleiben")
+
+    def test_delete_after_restart_removes_shared_files(self) -> None:
+        manager = self._manager()
+        manager.delete("a")
+        self.assertFalse((self.dir / "a.bin").exists())
+        self.assertTrue((self.dir / "tokenizer.bin").exists(), "Tokenizer wird noch von B gebraucht")
+        restarted = self._manager(create_files=False)
+        restarted.delete("b")
+        self.assertFalse((self.dir / "b.bin").exists())
+        self.assertFalse((self.dir / "tokenizer.bin").exists(), "Tokenizer muss nach dem Löschen beider Modelle weg sein")
 
 
 class CloneRegistryTests(unittest.TestCase):
@@ -1314,16 +1326,21 @@ class PlaybackControllerTests(unittest.TestCase):
             on_state=lambda state: events.setdefault("states", []).append(state),
             on_error=lambda message: events.setdefault("errors", []).append(message),
             on_status=lambda message: events.setdefault("status", []).append(message),
-            on_utterance_finished=lambda cancelled: events.setdefault("finished", []).append(cancelled),
             on_metrics=lambda metrics: events.setdefault("metrics", []).append(metrics),
             on_model_load_failed=lambda model_id, message: events.setdefault("load_failed", []).append((model_id, message)),
         )
         return PlaybackController([dict(self.MODEL)], callbacks)
 
-    def _wait_finished(self, events: dict, timeout: float = 4.0) -> None:
+    @staticmethod
+    def _finished(events: dict) -> bool:
+        terminal_statuses = {"Wiedergabe gestoppt.", "Fertig vorgelesen."}
+        return bool(events.get("metrics") or events.get("errors")
+                    or terminal_statuses.intersection(events.get("status", [])))
+
+    def _wait_finished(self, controller: PlaybackController, events: dict, timeout: float = 4.0) -> None:
         deadline = time.perf_counter() + timeout
         while time.perf_counter() < deadline:
-            if events.get("finished"):
+            if self._finished(events) and controller.state() == "idle":
                 return
             time.sleep(0.02)
         self.fail(f"Wiedergabe wurde nicht beendet: {events}")
@@ -1334,9 +1351,9 @@ class PlaybackControllerTests(unittest.TestCase):
         controller.CONSUMER_TIMEOUT_SECONDS = 0.2
         try:
             controller.speak("fake", "Hallo Welt.", "fake:de", 1.0, utterance_id="u-timeout")
-            self._wait_finished(events)
-            self.assertEqual(events["finished"], [True])
+            self._wait_finished(controller, events)
             self.assertTrue(any("abgerufen" in message for message in events.get("errors", [])))
+            self.assertTrue(events["metrics"][-1]["cancelled"])
             self.assertEqual(controller.state(), "idle")
         finally:
             controller.shutdown()
@@ -1352,8 +1369,8 @@ class PlaybackControllerTests(unittest.TestCase):
             self.assertEqual(controller.state(), "loading")
             controller.stop()
             gate.set()
-            self._wait_finished(events)
-            self.assertEqual(events["finished"], [True])
+            self._wait_finished(controller, events)
+            self.assertIn("Wiedergabe gestoppt.", events.get("status", []))
             self.assertEqual(events.get("errors", []), [])
             self.assertEqual(controller.state(), "idle")
             result = controller.audio_next("u-loading", 0, 0.1)
@@ -1381,8 +1398,7 @@ class PlaybackControllerTests(unittest.TestCase):
                 seq = result["seq"]
             controller.pause()
             # audio_finished() wird absichtlich nie aufgerufen; die Pause-Grenze muss greifen.
-            self._wait_finished(events, timeout=5.0)
-            self.assertEqual(events["finished"], [True])
+            self._wait_finished(controller, events, timeout=5.0)
             self.assertEqual(events.get("errors", []), [])
             self.assertEqual(controller.state(), "idle")
             self.assertTrue(events["metrics"][-1]["cancelled"])
@@ -1401,7 +1417,7 @@ class PlaybackControllerTests(unittest.TestCase):
             self.assertFalse(_FakeEngine.load_started.is_set(), "engine.load() darf nicht laufen")
             self.assertIsNone(controller.loaded_model_id())
             self.assertEqual(controller.state(), "idle")
-            self.assertEqual(events.get("finished"), [True])
+            self.assertIn("Wiedergabe gestoppt.", events.get("status", []))
             self.assertEqual(events.get("errors", []), [])
             result = controller.audio_next("u-cancel-before-load", 0, 0.1)
             self.assertTrue(result.get("done"))
@@ -1464,8 +1480,8 @@ class PlaybackControllerTests(unittest.TestCase):
             self.assertIs(_FakeEngine.last_load_cancel, controller._cancel)
             controller.stop()
             gate.set()
-            self._wait_finished(events)
-            self.assertEqual(events["finished"], [True])
+            self._wait_finished(controller, events)
+            self.assertIn("Wiedergabe gestoppt.", events.get("status", []))
             self.assertEqual(events.get("errors", []), [])
             self.assertEqual(controller.state(), "idle")
             result = controller.audio_next("u-load-cancel", 0, 0.1)
@@ -1525,8 +1541,7 @@ class PlaybackControllerTests(unittest.TestCase):
                     break
                 seq = result["seq"]
             # audio_finished() wird absichtlich nie aufgerufen (Browser-Tab verschwunden).
-            self._wait_finished(events)
-            self.assertEqual(events["finished"], [True])
+            self._wait_finished(controller, events)
             self.assertEqual(controller.state(), "idle")
             self.assertTrue(events["metrics"][-1]["cancelled"])
         finally:

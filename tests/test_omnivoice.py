@@ -21,7 +21,7 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from core import clones, designs  # noqa: E402
-from engines.base import LoadCancelled, Voice  # noqa: E402
+from engines.base import AudioChunk, LoadCancelled, Voice  # noqa: E402
 from engines.omnivoice_adapter import (  # noqa: E402
     OmniVoiceAdapter,
     _GpuCrash,
@@ -532,6 +532,152 @@ class OmniVoiceResidentCancelTests(unittest.TestCase):
             list(adapter.synthesize_stream("Hallo.", voice, threading.Event()))
         self.assertEqual(calls, [(self.store.root, False)])
         self.assertFalse(adapter._server_active)
+
+
+class _DeadServerProc:
+    """Fake resident server process that already exited with a given return code."""
+
+    def __init__(self, returncode: int) -> None:
+        self.returncode = returncode
+        self.terminated = False
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+class OmniVoiceDeadServerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = _IsolatedVoiceStore()
+        self.addCleanup(self.store.close)
+        self.tmp = tempfile.TemporaryDirectory(prefix="realtts-omni-fake-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.adapter = OmniVoiceAdapter(_fake_omni_model(self.root))
+        self.addCleanup(self.adapter._stop_server)
+        self.adapter._binary = self.root / "omnivoice.exe"
+        self.adapter._base = self.root / "base.gguf"
+        self.adapter._tokenizer = self.root / "tokenizer.gguf"
+        self.adapter._server_binary = self.root / "tts-server.exe"
+        self.adapter._root = self.root
+        self.adapter._loaded = True
+        self.adapter._server_active = True
+        self.voice = next(v for v in self.adapter.list_voices() if v.id == "preset:narrator_female:de")
+
+    def test_dead_server_is_restarted_on_next_segment(self) -> None:
+        adapter = self.adapter
+        dead = _DeadServerProc(1)
+        dead_log = io.BytesIO()
+        adapter._server_proc = dead
+        adapter._server_port = 12345
+        adapter._server_log = dead_log
+        adapter._server_dirty = False
+        new_proc = _FakeServerProc()
+        starts: list[tuple[Path, bool]] = []
+
+        def fake_start(root: Path, cancel=None, warmup: bool = True) -> bool:
+            starts.append((root, warmup))
+            adapter._server_proc = new_proc
+            adapter._server_port = 23456
+            return True
+
+        chunk = AudioChunk(pcm=b"\x01\x02" * 10, sample_rate=24000)
+        with mock.patch.object(adapter, "_start_server", side_effect=fake_start), \
+                mock.patch.object(adapter, "_synthesize_via_server", return_value=iter([chunk])), \
+                mock.patch.object(adapter, "_run_once", side_effect=AssertionError("CLI darf nicht laufen")):
+            chunks = list(adapter.synthesize_stream("Hallo.", self.voice, threading.Event()))
+        self.assertEqual(starts, [(self.root, False)])
+        self.assertEqual(chunks, [chunk])
+        self.assertFalse(adapter._force_cpu)
+        self.assertTrue(dead_log.closed)
+        self.assertIs(adapter._server_proc, new_proc)
+        self.assertEqual(adapter._server_port, 23456)
+        self.assertFalse(adapter._server_dirty)
+        self.assertTrue(adapter._server_active)
+
+    def test_dead_gpu_crashed_server_restarts_on_cpu(self) -> None:
+        adapter = self.adapter
+        dead = _DeadServerProc(0xC0000005)
+        adapter._server_proc = dead
+        adapter._server_port = 12345
+        adapter._server_dirty = False
+        created: dict = {}
+        popen_kwargs: dict = {}
+
+        def fake_popen(*args, **kwargs):
+            proc = _FakeServerProc()
+            created["proc"] = proc
+            popen_kwargs.update(kwargs)
+            return proc
+
+        def fake_http(method, path, payload, timeout):
+            if method == "GET" and path == "/v1/models":
+                return json.dumps({"data": [{"id": "base.gguf"}]}).encode("utf-8")
+            if method == "GET" and path == "/v1/audio/voices":
+                return b"{}"
+            if method == "POST" and path == "/v1/audio/speech":
+                return _wav_bytes()
+            raise AssertionError(f"Unerwarteter HTTP-Aufruf: {method} {path}")
+
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen", side_effect=fake_popen), \
+                mock.patch.object(adapter, "_http", side_effect=fake_http):
+            chunks = list(adapter.synthesize_stream("Hallo.", self.voice, threading.Event()))
+        self.assertTrue(adapter._force_cpu)
+        self.assertEqual(popen_kwargs["env"]["GGML_BACKEND"], "CPU")
+        self.assertIs(adapter._server_proc, created["proc"])
+        self.assertIsNotNone(adapter._server_port)
+        self.assertFalse(adapter._server_dirty)
+        self.assertTrue(adapter._server_active)
+        self.assertEqual(b"".join(c.pcm for c in chunks), b"\x01\x02" * 50)
+
+    def test_server_unavailable_falls_back_then_restarts_next_segment(self) -> None:
+        adapter = self.adapter
+        old_proc = _FakeServerProc()
+        adapter._server_proc = old_proc
+        adapter._server_port = 12345
+        adapter._server_dirty = False
+        cli_calls: list[bool] = []
+
+        def fake_run_once(argv, text, cancel, cpu):
+            cli_calls.append(cpu)
+            return iter(())
+
+        with mock.patch.object(adapter, "_synthesize_via_server", side_effect=_ServerUnavailable("kaputt")), \
+                mock.patch.object(adapter, "_run_once", side_effect=fake_run_once):
+            self.assertEqual(list(adapter.synthesize_stream("Hallo.", self.voice, threading.Event())), [])
+        self.assertEqual(cli_calls, [False])
+        self.assertTrue(old_proc.terminated.is_set())
+        self.assertIsNone(adapter._server_proc)
+        self.assertIsNone(adapter._server_port)
+        self.assertTrue(adapter._server_dirty)
+        self.assertTrue(adapter._server_active)
+
+        new_proc = _FakeServerProc()
+        starts: list[tuple[Path, bool]] = []
+
+        def fake_start(root: Path, cancel=None, warmup: bool = True) -> bool:
+            starts.append((root, warmup))
+            adapter._server_proc = new_proc
+            adapter._server_port = 23456
+            return True
+
+        chunk = AudioChunk(pcm=b"\x03\x04" * 10, sample_rate=24000)
+        with mock.patch.object(adapter, "_start_server", side_effect=fake_start), \
+                mock.patch.object(adapter, "_synthesize_via_server", return_value=iter([chunk])), \
+                mock.patch.object(adapter, "_run_once", side_effect=AssertionError("CLI darf nicht laufen")):
+            chunks = list(adapter.synthesize_stream("Hallo.", self.voice, threading.Event()))
+        self.assertEqual(cli_calls, [False])
+        self.assertEqual(starts, [(self.root, False)])
+        self.assertEqual(chunks, [chunk])
+        self.assertFalse(adapter._server_dirty)
 
 
 class _CancelDuringWarmupHttp:

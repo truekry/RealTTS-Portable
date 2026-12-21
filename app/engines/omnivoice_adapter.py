@@ -331,7 +331,7 @@ class OmniVoiceAdapter(TTSEngine):
                 pass
 
     def _ensure_server(self, cancel: threading.Event | None = None) -> None:
-        """Restart a resident server that was terminated to abort a cancelled request."""
+        """Restart a resident server that was terminated to abort a request or crashed."""
         if not self._server_dirty:
             return
         if cancel is not None and cancel.is_set():
@@ -339,8 +339,8 @@ class OmniVoiceAdapter(TTSEngine):
         self._server_dirty = False
         if not self._server_active or self._root is None:
             return
-        logging.info("OmniVoice-Resident-Server nach Abbruch neu starten")
-        # A restart after a cancelled request skips the expensive GPU warm-up.
+        logging.info("OmniVoice-Resident-Server wird neu gestartet")
+        # A restart after a cancelled request or crash skips the expensive GPU warm-up.
         started = self._start_server(self._root, cancel=cancel, warmup=False)
         if cancel is not None and cancel.is_set() and not started:
             # Keep the restart pending so the next utterance can try again.
@@ -355,6 +355,26 @@ class OmniVoiceAdapter(TTSEngine):
         logging.info("OmniVoice-Anfrage abgebrochen; Resident-Server wird beendet.")
         self._server_dirty = True
         self._stop_server()
+
+    def _fail_server(self) -> None:
+        """Drop the resident server and schedule a restart for the next sentence."""
+        proc = self._server_proc
+        if proc is not None:
+            rc = proc.poll()
+            if rc is not None:
+                logging.warning(
+                    "OmniVoice-Resident-Server wurde beendet (Exit-Code %s); Neustart vorgemerkt.", rc,
+                )
+                if _is_native_crash(rc):
+                    self._force_cpu = True
+        self._server_dirty = True
+        self._stop_server()
+
+    def _check_dead_server(self) -> None:
+        proc = self._server_proc
+        if proc is None or proc.poll() is None:
+            return
+        self._fail_server()
 
     def _http(self, method: str, path: str, payload: dict | None, timeout: float) -> bytes:
         port = self._server_port
@@ -420,6 +440,7 @@ class OmniVoiceAdapter(TTSEngine):
         if voice.ref_audio and not Path(voice.ref_audio).is_file():
             raise EngineError("Die Referenz-Audiodatei der gewählten Stimme fehlt.")
         seed = self._seed_for(voice)
+        self._check_dead_server()
         self._ensure_server(cancel)
         if cancel.is_set():
             return
@@ -434,6 +455,7 @@ class OmniVoiceAdapter(TTSEngine):
                     yield chunk
                 return
             except _ServerUnavailable as exc:
+                self._fail_server()
                 if yielded:
                     raise EngineError(f"OmniVoice-Serverfehler während der Ausgabe: {exc}") from exc
                 logging.warning("OmniVoice-Server nicht verfügbar (%s); nutze CLI-Fallback.", exc)

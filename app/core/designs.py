@@ -15,8 +15,10 @@ from . import registry
 from .paths import VOICES_DIR
 
 DESIGNS_FILE = VOICES_DIR / "qwen" / "designs.json"
-MAX_NAME_CHARS = 40
+MAX_NAME_CHARS = registry.MAX_NAME_CHARS
 MAX_INSTRUCTION_CHARS = 600
+NAME_EMPTY_MESSAGE = "Bitte einen Namen für die gespeicherte Stimme angeben."
+NAME_TOO_LONG_MESSAGE = f"Der Name darf höchstens {MAX_NAME_CHARS} Zeichen lang sein."
 
 _LOCK = threading.RLock()
 
@@ -43,12 +45,11 @@ def list_designs() -> list[dict]:
 
 
 def add_design(name: str, instruction: str, speed=1.0, engine: str = "qwen") -> dict:
-    display_name = str(name or "").strip()
+    display_name = registry.validate_name(
+        name, error_cls=DesignError, max_chars=MAX_NAME_CHARS,
+        empty_message=NAME_EMPTY_MESSAGE, too_long_message=NAME_TOO_LONG_MESSAGE,
+    )
     text = str(instruction or "").strip()
-    if not display_name:
-        raise DesignError("Bitte einen Namen für die gespeicherte Stimme angeben.")
-    if len(display_name) > MAX_NAME_CHARS:
-        raise DesignError(f"Der Name darf höchstens {MAX_NAME_CHARS} Zeichen lang sein.")
     if not text:
         raise DesignError("Bitte zuerst eine Stimmbeschreibung eingeben, bevor du sie speicherst.")
     if len(text) > MAX_INSTRUCTION_CHARS:
@@ -63,10 +64,7 @@ def add_design(name: str, instruction: str, speed=1.0, engine: str = "qwen") -> 
         design_id = "design-" + secrets.token_hex(4)
         while design_id in used:
             design_id = "design-" + secrets.token_hex(4)
-        try:
-            speed_value = round(max(0.5, min(2.0, float(speed))), 2)
-        except (TypeError, ValueError):
-            raise DesignError("Ungültiges Sprechtempo.") from None
+        speed_value = registry.validate_speed(speed, error_cls=DesignError)
         entry = {
             "id": design_id,
             "name": display_name,
@@ -88,11 +86,10 @@ def update_design(design_id: str, speed=None, name=None) -> dict:
         if target is None:
             raise DesignError("Diese gespeicherte Stimme existiert nicht (mehr).")
         if name is not None:
-            display_name = str(name).strip()
-            if not display_name:
-                raise DesignError("Bitte einen Namen für die gespeicherte Stimme angeben.")
-            if len(display_name) > MAX_NAME_CHARS:
-                raise DesignError(f"Der Name darf höchstens {MAX_NAME_CHARS} Zeichen lang sein.")
+            display_name = registry.validate_name(
+                name, error_cls=DesignError, max_chars=MAX_NAME_CHARS,
+                empty_message=NAME_EMPTY_MESSAGE, too_long_message=NAME_TOO_LONG_MESSAGE,
+            )
             engine_value = str(target.get("engine") or "qwen")
             if any(str(e.get("name", "")).strip().lower() == display_name.lower()
                    and str(e.get("engine") or "qwen") == engine_value
@@ -100,10 +97,7 @@ def update_design(design_id: str, speed=None, name=None) -> dict:
                 raise DesignError("Eine gespeicherte Stimme mit diesem Namen existiert bereits.")
             target["name"] = display_name
         if speed is not None:
-            try:
-                target["speed"] = round(max(0.5, min(2.0, float(speed))), 2)
-            except (TypeError, ValueError):
-                raise DesignError("Ungültiges Sprechtempo.") from None
+            target["speed"] = registry.validate_speed(speed, error_cls=DesignError)
         _save_registry(entries)
         return dict(target)
 

@@ -146,6 +146,7 @@ python_embeded\python.exe tests\test_web.py
 python_embeded\python.exe tests\test_omnivoice.py
 python_embeded\python.exe tests\test_update.py
 python_embeded\python.exe tests\test_main.py
+python_embeded\python.exe tests\test_qwen_adapter.py
 python_embeded\python.exe tests\test_package_release.py
 node --test tests\test_helpers.js
 ```
@@ -182,9 +183,8 @@ This project builds on and integrates the work of these open-source projects and
 - **RealtimeTTS 0.8.10** – <https://github.com/KoljaB/RealtimeTTS> (MIT, with `LICENSING_ADDENDUM.md`)
 - **realtimetts-qwen-native / qwentts.cpp 0.2.0** – <https://pypi.org/project/realtimetts-qwen-native/> (MIT, CUDA 12 wheel)
 - **ONNX Runtime 1.32.0** – <https://github.com/microsoft/onnxruntime> (MIT)
-- **PyYAML 6.0.5** – <https://pyyaml.org/> (MIT)
-- **PyAudio 0.2.14** – <https://pypi.org/project/PyAudio/> (MIT; installed as a dependency, not used by the app)
-- **NVIDIA CUDA Runtime, cuBLAS and nvrtc 12.9.x** – via PyPI `nvidia-*-cu12` packages, under the NVIDIA CUDA Toolkit EULA (proprietary)
+- **PyYAML 6.0.5** - <https://pyyaml.org/> (MIT)
+- **NVIDIA CUDA Runtime, cuBLAS and nvrtc 12.9.x** - via PyPI `nvidia-*-cu12` packages, under the NVIDIA CUDA Toolkit EULA (proprietary)
 - Other transitive Python dependencies (NumPy, SoundFile, etc.) under their respective BSD/MIT/Apache licenses; license details are in the package `.dist-info` folders under `python_embeded/Lib/site-packages/`.
 
 ### Inspiration and reference

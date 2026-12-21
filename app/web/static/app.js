@@ -5,12 +5,13 @@
   const {
     decodePcmBase64, isTextFile, formatBytes, formatSeconds, highlightRange, nextVoiceForLanguage,
     translateMessage: translateMessageForLang, translateVerifyMessage: translateVerifyForLang,
-    nextStateVersion, retryFinish,
+    nextStateVersion, retryFinish, pollDelay, audioPumpAction, audioResponseAction,
+    audioBufferDecision, playbackPauseDecision, snapshotPlayerAction, shouldSendFinish,
+    modelDetailSignature, editedVoiceSpeedTarget,
   } = globalThis.RealTTSHelpers;
 
   let TOKEN = "";
   const TOKEN_KEY = "realtts-token";
-  const POLL_MS = 350;
   const LANG_KEY = "realtts-ui-lang";
 
   // ---------- bilingual UI (English default, German optional) ----------
@@ -28,7 +29,6 @@
       "github.title": "RealTTS Portable on GitHub",
       "library.title": "Model library",
       "library.search": "Search models …",
-      "library.loading": "Loading models …",
       "library.summary": "{total} models · {installed} installed · {active}",
       "library.activeOne": "1 active",
       "library.noActive": "no active model",
@@ -56,7 +56,6 @@
       "model.activeBtn": "Active model",
       "model.loadBtn": "Load model",
       "model.detailNone": "No model selected.",
-      "model.detailHint": "Select a model on the left to see details and actions.",
       "detail.show": "Show details & license",
       "detail.hide": "Hide details & license",
       "detail.languages": "Languages",
@@ -87,8 +86,6 @@
       "state.paused": "Paused",
       "state.playing": "Playing …",
       "state.loading": "Please wait – model is loading or synthesis is starting …",
-      "state.audioInit": "Initializing audio output …",
-      "state.audioUnavailable": "Audio output unavailable – please check the output device.",
       "metric.first": "First tone",
       "metric.total": "Total",
       "metric.audio": "Audio",
@@ -185,7 +182,6 @@
       "design.needName": "Please enter a name for the profile.",
       "design.needTags": "Please choose at least one voice attribute.",
       "design.needInstruction": "Please enter a voice description first.",
-      "design.updated": "Voice “{name}” updated.",
       "opt.auto": "Auto",
       "opt.male": "Male",
       "opt.female": "Female",
@@ -250,11 +246,7 @@
       "model.loadingToast": "Loading “{name}” …",
       "model.deleteConfirm": "Delete model “{name}” with all downloaded files permanently?",
       "model.deletedToast": "“{name}” deleted.",
-      "status.connecting": "Connecting to local server …",
-      "status.finished": "Finished reading.",
-      "status.stopped": "Playback stopped.",
       "error.playback": "Audio playback failed: {error}",
-      "error.noWebAudio": "This browser does not support audio playback (Web Audio API missing).",
     },
     de: {
       "auth.title": "Zugriff geschützt",
@@ -269,7 +261,6 @@
       "github.title": "RealTTS Portable auf GitHub",
       "library.title": "Modellbibliothek",
       "library.search": "Modell suchen (z. B. OmniVoice, Deutsch, Kerstin) …",
-      "library.loading": "Modelle werden geladen …",
       "library.summary": "{total} Modelle · {installed} installiert · {active}",
       "library.activeOne": "1 aktiv",
       "library.noActive": "kein aktives Modell",
@@ -297,7 +288,6 @@
       "model.activeBtn": "Aktives Modell",
       "model.loadBtn": "Modell laden",
       "model.detailNone": "Kein Modell ausgewählt.",
-      "model.detailHint": "Wähle links ein Modell aus, um Details und Aktionen zu sehen.",
       "detail.show": "Details & Lizenz anzeigen",
       "detail.hide": "Details & Lizenz ausblenden",
       "detail.languages": "Sprachen",
@@ -328,8 +318,6 @@
       "state.paused": "Pausiert",
       "state.playing": "Wiedergabe läuft …",
       "state.loading": "Bitte warten – Modell wird geladen bzw. Synthese startet …",
-      "state.audioInit": "Audioausgabe wird initialisiert …",
-      "state.audioUnavailable": "Audioausgabe nicht verfügbar – bitte Ausgabegerät prüfen.",
       "metric.first": "Erster Ton",
       "metric.total": "Gesamt",
       "metric.audio": "Audio",
@@ -426,7 +414,6 @@
       "design.needName": "Bitte einen Namen für das Profil angeben.",
       "design.needTags": "Bitte mindestens ein Stimm-Attribut wählen.",
       "design.needInstruction": "Bitte zuerst eine Stimmbeschreibung eingeben.",
-      "design.updated": "Stimme „{name}“ aktualisiert.",
       "opt.auto": "Automatisch",
       "opt.male": "Männlich",
       "opt.female": "Weiblich",
@@ -491,11 +478,7 @@
       "model.loadingToast": "„{name}“ wird geladen …",
       "model.deleteConfirm": "Modell „{name}“ mit allen heruntergeladenen Dateien dauerhaft löschen?",
       "model.deletedToast": "„{name}“ gelöscht.",
-      "status.connecting": "Verbinde mit lokalem Server …",
-      "status.finished": "Fertig vorgelesen.",
-      "status.stopped": "Wiedergabe gestoppt.",
       "error.playback": "Audiowiedergabe fehlgeschlagen: {error}",
-      "error.noWebAudio": "Dieser Browser unterstützt keine Audiowiedergabe (Web Audio API fehlt).",
     },
   };
 
@@ -626,6 +609,7 @@
     activeModelRendered: null,
     voicesSig: "",
     modelListSig: "",
+    modelDetailSig: "",
     cloneSig: "",
     designSig: "",
     dismissedError: "",
@@ -782,7 +766,7 @@
   });
 
   // ---------- polling ----------
-  function schedulePoll(delay = POLL_MS) {
+  function schedulePoll(delay = pollDelay(ui.snapshot)) {
     clearTimeout(ui.pollTimer);
     if (ui.shutdown) return;
     ui.pollTimer = setTimeout(poll, delay);
@@ -826,13 +810,12 @@
     ui.bootId = versionDecision.bootId;
     ui.snapshot = snap;
     ui.shutdown = snap.state === "shutdown";
-    if ((snap.state === "idle" || snap.state === "shutdown") && player.current) {
-      // Server finished/cancelled/errored (or another client took over): stop local audio.
-      // During "loading" the utterance is still on its way, so keep the player state.
+    // Server idle/shutdown: stop local audio (during "loading" the utterance is still on its
+    // way, so keep the player state). Playing: follow the shared paused state across clients.
+    const playerAction = snapshotPlayerAction(snap, !!player.current);
+    if (playerAction === "stop") {
       stopLocalPlayback(false);
-    }
-    if (player.current && snap.state === "playing") {
-      // Follow the server's shared paused state (also when another client paused/resumed).
+    } else if (playerAction === "sync-pause") {
       syncPlayerPaused(!!snap.paused);
     }
     // error banner (server error or voice library read failure)
@@ -1024,7 +1007,11 @@
     const taskBox = $("taskBox");
     const verifyNote = $("verifyNote");
     if (!model) {
-      detail.replaceChildren(el("p", { text: t("model.detailNone") }));
+      const emptySig = `none|${UI_LANG}`;
+      if (ui.modelDetailSig !== emptySig) {
+        ui.modelDetailSig = emptySig;
+        detail.replaceChildren(el("p", { text: t("model.detailNone") }));
+      }
       $("detailToggle").hidden = true;
       detail.hidden = true;
       for (const b of [downloadBtn, activateBtn, verifyBtn, deleteBtn, repairBtn]) b.hidden = true;
@@ -1034,35 +1021,40 @@
     }
     $("detailToggle").hidden = false;
     applyDetailVisibility();
-    const caps = model.capabilities || {};
-    const features = [];
-    features.push(caps.gpu ? t("feat.gpu") : t("feat.cpu"));
-    features.push(caps.streaming === "chunked" ? t("feat.chunked") : t("feat.sentence"));
-    if (caps.speed_control) features.push(t("feat.speed"));
-    if (caps.voice_cloning) features.push(t("feat.cloning"));
-    if (caps.voice_design) features.push(t("feat.design"));
-    if (caps.instruction_control) features.push(t("feat.style"));
-    const sizeText = `${formatBytes(model.size)}${model.installed ? "" : model.have > 0 ? ` ${t("detail.loaded", { size: formatBytes(model.have) })}` : ""}`;
-    const licenseNote = (UI_LANG === "en" && model.license_note_en) || model.license_note;
-    const requiresNotes = (UI_LANG === "en" && model.requires?.notes_en) || model.requires?.notes;
-    const rows = [
-      [t("detail.languages"), modelLanguageLabels(model).join(", ") || (model.language_labels || []).join(", ")],
-      [t("detail.size"), sizeText],
-      [t("detail.features"), features.join(" · ")],
-      [t("detail.license"), model.license],
-      [t("detail.note"), licenseNote],
-      [t("detail.requires"), requiresNotes || "–"],
-      [t("detail.source"), `${model.source} (Revision ${String(model.revision || "").slice(0, 12)}…)`],
-    ];
-    const dl = el("dl", { class: "detail-grid" });
-    for (const [k, v] of rows) {
-      dl.append(el("dt", { text: k }), el("dd", { text: v || "–" }));
+    // Rebuild the license/details DOM only when its content changed (keeps text selection).
+    const detailSig = modelDetailSignature(model, snap, UI_LANG);
+    if (detailSig !== ui.modelDetailSig) {
+      ui.modelDetailSig = detailSig;
+      const caps = model.capabilities || {};
+      const features = [];
+      features.push(caps.gpu ? t("feat.gpu") : t("feat.cpu"));
+      features.push(caps.streaming === "chunked" ? t("feat.chunked") : t("feat.sentence"));
+      if (caps.speed_control) features.push(t("feat.speed"));
+      if (caps.voice_cloning) features.push(t("feat.cloning"));
+      if (caps.voice_design) features.push(t("feat.design"));
+      if (caps.instruction_control) features.push(t("feat.style"));
+      const sizeText = `${formatBytes(model.size)}${model.installed ? "" : model.have > 0 ? ` ${t("detail.loaded", { size: formatBytes(model.have) })}` : ""}`;
+      const licenseNote = (UI_LANG === "en" && model.license_note_en) || model.license_note;
+      const requiresNotes = (UI_LANG === "en" && model.requires?.notes_en) || model.requires?.notes;
+      const rows = [
+        [t("detail.languages"), modelLanguageLabels(model).join(", ") || (model.language_labels || []).join(", ")],
+        [t("detail.size"), sizeText],
+        [t("detail.features"), features.join(" · ")],
+        [t("detail.license"), model.license],
+        [t("detail.note"), licenseNote],
+        [t("detail.requires"), requiresNotes || "–"],
+        [t("detail.source"), `${model.source} (Revision ${String(model.revision || "").slice(0, 12)}…)`],
+      ];
+      const dl = el("dl", { class: "detail-grid" });
+      for (const [k, v] of rows) {
+        dl.append(el("dt", { text: k }), el("dd", { text: v || "–" }));
+      }
+      detail.replaceChildren(
+        el("h3", { text: modelName(model) }),
+        el("p", { class: "detail-desc", text: modelDescription(model) }),
+        dl,
+      );
     }
-    detail.replaceChildren(
-      el("h3", { text: modelName(model) }),
-      el("p", { class: "detail-desc", text: modelDescription(model) }),
-      dl,
-    );
 
     const idle = snap.state === "idle";
     const taskActive = !!snap.task_active || !!snap.task;
@@ -1157,11 +1149,6 @@
       text = snap.paused ? t("state.paused") : t("state.playing");
     } else if (snap.state === "loading") {
       text = t("state.loading");
-    } else if (!snap.audio_ready) {
-      stateKey = "loading";
-      text = t("state.audioInit");
-    } else if (!snap.audio_available) {
-      text = t("state.audioUnavailable");
     } else if (!model) {
       text = t("reader.noModelState");
     } else if (!model.installed) {
@@ -1563,9 +1550,16 @@
   }
 
   async function updateCloneSpeed(cloneId, speed) {
-    await action("/api/voices/update", { clone_id: cloneId, speed });
+    const result = await action("/api/voices/update", { clone_id: cloneId, speed });
     ui.cloneSig = "";
     await refreshState();
+    if (!result) return;
+    const info = activeInfo();
+    const target = editedVoiceSpeedTarget(
+      { kind: "clone", id: cloneId, speed },
+      { engine: info?.engine, mode: info?.mode, voiceId: ui.voiceId, instruct: ui.instruct },
+    );
+    if (target !== null) await applyVoiceSpeed({ speed: target });
   }
 
   async function exportClone(clone) {
@@ -1607,9 +1601,17 @@
   }
 
   async function updateDesignSpeed(designId, speed) {
-    await action("/api/voices/designs/update", { design_id: designId, speed });
+    const result = await action("/api/voices/designs/update", { design_id: designId, speed });
     ui.designSig = "";
     await refreshState();
+    if (!result) return;
+    const info = activeInfo();
+    const design = ((info && info.designs) || []).find((d) => d.id === designId) || result.design || {};
+    const target = editedVoiceSpeedTarget(
+      { kind: "design", id: designId, instruction: design.instruction || result.design?.instruction || "", speed },
+      { engine: info?.engine, mode: info?.mode, voiceId: ui.voiceId, instruct: ui.instruct },
+    );
+    if (target !== null) await applyVoiceSpeed({ speed: target });
   }
 
   async function applyVoiceSpeed(voice) {
@@ -1654,6 +1656,7 @@
     populateDesignSelects();
     if (ui.snapshot) {
       ui.modelListSig = "";
+      ui.modelDetailSig = "";
       ui.cloneSig = "";
       ui.designSig = "";
       ui.voicesSig = "";
@@ -1776,12 +1779,13 @@
 
   // Applies the server-confirmed paused state to the local player so pause/resume stays shared.
   function syncPlayerPaused(paused) {
-    player.pausedFlag = !!paused;
     const ctx = player.ctx;
+    const decision = playbackPauseDecision(paused, ctx ? ctx.state : null);
+    player.pausedFlag = decision.paused;
     if (!ctx) return;
     try {
-      if (paused && ctx.state === "running") ctx.suspend().catch(() => {});
-      else if (!paused && ctx.state === "suspended") ctx.resume().catch(() => {});
+      if (decision.suspend) ctx.suspend().catch(() => {});
+      else if (decision.resume) ctx.resume().catch(() => {});
     } catch (err) { /* audio context may be closed */ }
   }
 
@@ -1913,7 +1917,7 @@
     setAudioState("idle");
   }
   async function finishClientPlayback(st) {
-    if (st.finishedSent || st.finishing || st.aborted || player.current !== st) return;
+    if (!shouldSendFinish(st, player.current === st)) return;
     st.finishing = true;
     let accepted = false;
     try {
@@ -2006,11 +2010,16 @@
   async function pumpAudio(st) {
     try {
       while (player.current === st && !st.aborted) {
-        if (player.pausedFlag) { await sleep(80); continue; }
         const ctx = player.ctx;
-        if (!ctx) { stopLocalPlayback(); return; }
-        const lead = st.nextTime > 0 ? st.nextTime - ctx.currentTime : 0;
-        if (lead > (st.leadLimit || 2.0)) { await sleep(70); continue; }
+        const pumpAction = audioPumpAction({
+          paused: player.pausedFlag,
+          hasContext: !!ctx,
+          nextTime: st.nextTime,
+          currentTime: ctx ? ctx.currentTime : 0,
+          leadLimit: st.leadLimit,
+        });
+        if (pumpAction === "wait") { await sleep(player.pausedFlag ? 80 : 70); continue; }
+        if (pumpAction === "stop") { stopLocalPlayback(); return; }
         let res;
         try {
           res = await api(`/api/audio/next?utterance=${encodeURIComponent(st.id)}&after=${st.lastSeq}&timeout=20`,
@@ -2023,15 +2032,16 @@
           stopLocalPlayback();
           return;
         }
-        if (player.current !== st || st.aborted) return;
-        if (res.stale) { stopLocalPlayback(); return; }
-        if (res.pending) continue;
-        if (res.done) {
-          if (res.error) { showError(res.error); stopLocalPlayback(); return; }
-          if (res.cancelled) { stopLocalPlayback(); return; }
-          if (st.pendingBuffers.length) flushPrebuffer(st);
+        st.superseded = player.current !== st;
+        const decision = audioResponseAction(res, st);
+        if (decision.action === "ignore") return;
+        if (decision.action === "stop") { stopLocalPlayback(); return; }
+        if (decision.action === "error") { showError(decision.error); stopLocalPlayback(); return; }
+        if (decision.action === "continue") continue;
+        if (decision.action === "done") {
+          if (decision.flushPrebuffer) flushPrebuffer(st);
           st.awaitEnd = true;
-          if (st.sources.size === 0) finishClientPlayback(st);
+          if (decision.finishNow) finishClientPlayback(st);
           return; // the last scheduled source reports the real playback end
         }
         st.lastSeq = res.seq;
@@ -2040,10 +2050,12 @@
         if (!player.ctx) return;
         const buffer = player.ctx.createBuffer(1, samples.length, res.sample_rate || 24000);
         buffer.getChannelData(0).set(samples);
-        if (st.preBufferTarget > 0 && !st.started) {
+        const bufDecision = audioBufferDecision(st, buffer.duration);
+        if (bufDecision.ignore) return;
+        if (bufDecision.queue) {
           st.pendingBuffers.push({ buffer, meta: res.segment || null });
           st.bufferedSeconds += buffer.duration;
-          if (st.bufferedSeconds < st.preBufferTarget) continue;
+          if (!bufDecision.flush) continue;
           flushPrebuffer(st);
         } else {
           schedulePlayerBuffer(st, buffer, res.segment || null);
@@ -2066,7 +2078,7 @@
     const idle = snap.state === "idle";
     const text = $("textInput").value.trim();
     const needsClone = !!(info && info.cloning) && (info.voices || []).length === 0;
-    $("speakBtn").disabled = !idle || !model || !model.installed || !snap.audio_available || !text || needsClone;
+    $("speakBtn").disabled = !idle || !model || !model.installed || !text || needsClone;
     $("pauseBtn").disabled = snap.state !== "playing";
     $("stopBtn").disabled = !canStop(snap);
     $("pauseLabel").textContent = snap.paused ? t("transport.resume") : t("transport.pause");

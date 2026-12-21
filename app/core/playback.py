@@ -34,15 +34,13 @@ class PlaybackCallbacks:
     """Observer hooks; all are called from the playback worker thread."""
 
     def __init__(self, *, on_state=None, on_status=None, on_error=None, on_model_loaded=None,
-                 on_model_load_failed=None, on_metrics=None,
-                 on_utterance_finished=None) -> None:
+                 on_model_load_failed=None, on_metrics=None) -> None:
         self.on_state = on_state or (lambda state: None)
         self.on_status = on_status or (lambda message: None)
         self.on_error = on_error or (lambda message: None)
         self.on_model_loaded = on_model_loaded or (lambda model_id, seconds: None)
         self.on_model_load_failed = on_model_load_failed or (lambda model_id, message: None)
         self.on_metrics = on_metrics or (lambda metrics: None)
-        self.on_utterance_finished = on_utterance_finished or (lambda cancelled: None)
 
 
 class AudioFeed:
@@ -334,10 +332,6 @@ class PlaybackController:
             self._state = state
         self.callbacks.on_state(state)
 
-    def _set_feed(self, feed: AudioFeed | None) -> None:
-        with self._feed_lock:
-            self._feed = feed
-
     def _run(self) -> None:
         while True:
             command = self._commands.get()
@@ -421,7 +415,6 @@ class PlaybackController:
                 self._pending_utterance = None
         self.callbacks.on_error(message)
         self._emit_state("idle")
-        self.callbacks.on_utterance_finished(True)
 
     def _wait_for_client_finish(self, feed: AudioFeed, audio_seconds: float) -> bool:
         """Wait until the browser reports that playback ended. Returns True if cancelled."""
@@ -466,7 +459,6 @@ class PlaybackController:
             self._pending_utterance = None
         self.callbacks.on_status("Wiedergabe gestoppt.")
         self._emit_state("idle")
-        self.callbacks.on_utterance_finished(True)
 
     def _do_speak(self, job: dict) -> None:
         started = time.perf_counter()
@@ -620,7 +612,6 @@ class PlaybackController:
         else:
             self.callbacks.on_status("Fertig vorgelesen.")
         self._emit_state("idle")
-        self.callbacks.on_utterance_finished(bool(cancelled or error is not None))
 
     @classmethod
     def _write_metric(cls, metrics: dict) -> None:

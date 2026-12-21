@@ -21,6 +21,8 @@ APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
+from core.instance_lock import InstanceLock, lock_path  # noqa: E402
+
 # Offline-first and no telemetry: all caches stay inside the portable folder.
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
@@ -43,60 +45,6 @@ def _setup_logging() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         handlers=handlers,
     )
-
-
-def _instance_lock_path(root: Path | None = None) -> Path:
-    base = Path(root) if root is not None else APP_DIR.parent
-    return base / "cache" / "realtts.lock"
-
-
-class InstanceLock:
-    """Einzelinstanz-Sperre auf eine Datei im Portable-Ordner.
-
-    Das Betriebssystem gibt die Sperre beim Prozessende (auch bei Absturz) frei.
-    """
-
-    def __init__(self, path: Path) -> None:
-        self.path = Path(path)
-        self._handle = None
-
-    def acquire(self) -> bool:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(self.path, "a+b")
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            handle.close()
-            return False
-        self._handle = handle
-        return True
-
-    def release(self) -> None:
-        handle, self._handle = self._handle, None
-        if handle is None:
-            return
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        finally:
-            handle.close()
 
 
 def _bind_server(create_server, service, *, host: str, port: int, token: str, server_mode: bool):
@@ -156,7 +104,7 @@ def main() -> int:
 
     logging.info("%s %s startet (Python %s, %s)", APP_NAME, VERSION, sys.version.split()[0], sys.executable)
 
-    lock = InstanceLock(_instance_lock_path())
+    lock = InstanceLock(lock_path(APP_DIR.parent))
     if not lock.acquire():
         message = (
             f"[{APP_NAME}] RealTTS Portable läuft bereits in diesem Ordner. "

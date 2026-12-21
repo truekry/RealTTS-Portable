@@ -21,6 +21,12 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+_APP_DIR = Path(__file__).resolve().parent
+if str(_APP_DIR) not in sys.path:
+    sys.path.insert(0, str(_APP_DIR))
+
+from core.instance_lock import InstanceLock, lock_path  # noqa: E402
+
 REPO = "truekry/RealTTS-Portable"
 BRANCH = "main"
 ROOT = Path(__file__).resolve().parents[1]
@@ -500,11 +506,18 @@ def main(argv: list[str] | None = None) -> int:
             print("Update abgebrochen.")
             return 0
 
+    lock = InstanceLock(lock_path(ROOT))
+    if not lock.acquire():
+        print("[RealTTS-Update] Bitte RealTTS zuerst beenden, bevor das Update installiert wird.")
+        print("Es wurden keine Dateien verändert.")
+        return 1
     try:
         installed, removed, total_bytes = apply_file_changes(ROOT, comparison["files"], sha)
     except UpdateError as exc:
         print(f"[RealTTS-Update] Fehler: {exc}")
         return 1
+    finally:
+        lock.release()
 
     if installed == 0 and removed == 0 and total_bytes == 0:
         print("Keine Dateien geändert.")

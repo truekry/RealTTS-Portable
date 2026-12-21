@@ -138,22 +138,37 @@ class ModelManager:
                 messages.append(f"{name}: OK")
         return ok, messages
 
+    def _model_in_use(self, model: dict, deleted_paths: set[str]) -> bool:
+        """True if the model is installed or has its own partial download on disk."""
+        files = model.get("files", [])
+        if not files:
+            return False
+        states = []
+        for entry in files:
+            dest = resolve_relative(entry["path"])
+            complete = self._file_size(dest) == int(entry["size"])
+            partial = self._file_size(self._part_path(dest)) is not None
+            states.append((entry, complete, partial))
+        if all(complete for _entry, complete, _partial in states):
+            return True
+        for entry, complete, partial in states:
+            if partial:
+                return True
+            if complete and entry["path"] not in deleted_paths:
+                return True
+        return False
+
     def delete(self, model_id: str) -> None:
         model = self.get(model_id)
-        deleted = getattr(self, "_deleted_models", None)
-        if deleted is None:
-            deleted = set()
-            self._deleted_models = deleted
-        # Files shared with another model that still has them complete or partially
-        # downloaded (e.g. the Qwen tokenizer) must stay.
+        deleted_paths = {entry["path"] for entry in model["files"]}
+        # Files shared with another model that still needs them (installed or partially
+        # downloaded, e.g. the Qwen tokenizer) must stay, also after a restart.
         shared_paths: set[str] = set()
         for other in self._models:
-            if other["id"] == model_id or other["id"] in deleted:
+            if other["id"] == model_id or not self._model_in_use(other, deleted_paths):
                 continue
             for entry in other.get("files", []):
-                dest = resolve_relative(entry["path"])
-                if (self._file_size(dest) == int(entry["size"])
-                        or self._file_size(self._part_path(dest)) is not None):
+                if entry["path"] in deleted_paths:
                     shared_paths.add(entry["path"])
         for entry in model["files"]:
             dest = resolve_relative(entry["path"])
@@ -168,7 +183,6 @@ class ModelManager:
                     parent = parent.parent
             except OSError:
                 pass
-        deleted.add(model_id)
         logging.info("Modell %s gelöscht", model_id)
 
     # -- download -----------------------------------------------------------
@@ -240,9 +254,6 @@ class ModelManager:
             os.replace(part, dest)
             base += size
             report(base, total, f"{dest.name} installiert und geprüft")
-        deleted = getattr(self, "_deleted_models", None)
-        if deleted is not None:
-            deleted.discard(model_id)
         logging.info("Modell %s vollständig heruntergeladen und geprüft", model_id)
 
     def _download_file(

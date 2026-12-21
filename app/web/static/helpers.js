@@ -150,6 +150,17 @@
   }
 
   // ---------- English translations of German server messages ----------
+  // Suffix appended by core/hardware.py to every GPU detection error; translated once so the
+  // hardware patterns below only need to rewrite their prefix.
+  const NVIDIA_HINT_DE = "Qwen3-TTS benötigt eine NVIDIA-GPU mit CUDA-12-kompatiblem Treiber. OmniVoice kann auch ohne NVIDIA-GPU über Vulkan oder CPU laufen. Piper läuft ohne GPU auf der CPU und ist als Alternative verfügbar.";
+  const NVIDIA_HINT_EN = "Qwen3-TTS requires an NVIDIA GPU with a CUDA-12-compatible driver. OmniVoice can also run without an NVIDIA GPU via Vulkan or CPU. Piper runs on the CPU without a GPU and is available as an alternative.";
+  const QWEN_PHASE_EN = { Laden: "load", Synthese: "synthesis", Stimmwechsel: "voice switch" };
+  function translateGpuSummary(summary) {
+    const text = String(summary || "");
+    const match = /^(.+), Treiber (.+), (-?\d+) MB VRAM$/.exec(text);
+    if (match) return `${match[1]}, driver ${match[2]}, ${match[3]} MB VRAM`;
+    return translateMessage(text);
+  }
   const DE_EN_VERBS = { gespeichert: "saved", aktualisiert: "updated", gelöscht: "deleted", importiert: "imported" };
   const DE_EN_EXACT = {
     "Bereit.": "Ready.",
@@ -279,6 +290,57 @@
       "Please enter a voice description first before saving.",
     "Die Referenzstimmen-Liste hat ein ungültiges Format.": "The reference voice list has an invalid format.",
     "Die Liste gespeicherter Stimmen hat ein ungültiges Format.": "The saved voice list has an invalid format.",
+    // playback / task runtime messages
+    "Das aktive Modell wird gerade heruntergeladen oder repariert. Bitte warten, bis der Vorgang beendet ist.":
+      "The active model is currently being downloaded or repaired. Please wait until the operation has finished.",
+    "Das geladene Modell konnte nicht vor der Reparatur entladen werden. Bitte erneut versuchen.":
+      "The loaded model could not be unloaded before the repair. Please try again.",
+    "Modell-Laden abgebrochen: Stopp angefordert.": "Model loading cancelled: stop requested.",
+    "Dieser Browser unterstützt keine Audiowiedergabe (Web Audio API fehlt).":
+      "This browser does not support audio playback (Web Audio API missing).",
+    "utterance fehlt.": "utterance is missing.",
+    "utterance_id fehlt.": "utterance_id is missing.",
+    "Ungültiger after-Wert.": "Invalid after value.",
+    "siehe Details": "see details",
+    "Ungültiger Wert für repair (true oder false erwartet).":
+      "Invalid value for repair (true or false expected).",
+    // Qwen3-TTS engine messages
+    "Die vorherige Qwen-Synthese läuft nach dem Stopp noch. Bitte kurz warten und dann erneut vorlesen.":
+      "The previous Qwen synthesis is still running after the stop. Please wait a moment and then read aloud again.",
+    "Modellkatalog enthält keine Qwen-Modelldateien (Talker/Codec).":
+      "The model catalog contains no Qwen model files (talker/codec).",
+    "Qwen-Modelldateien fehlen. Bitte das Modell im Modellmanager herunterladen.":
+      "Qwen model files are missing. Please download the model in the model manager.",
+    "Qwen-Modell ist nicht geladen.": "The Qwen model is not loaded.",
+    "Qwen-Synthese wurde vom Backend abgelehnt.": "Qwen synthesis was rejected by the backend.",
+    "Stimmstil-Anweisungen unterstützt nur Qwen3-TTS 1.7B CustomVoice. Für das 0.6B-Modell das Feld leer lassen.":
+      "Voice style instructions are only supported by Qwen3-TTS 1.7B CustomVoice. Leave the field empty for the 0.6B model.",
+    "Keine Referenzstimme verfügbar. Bitte im Bereich Stimmklonung eine Referenzdatei (WAV, FLAC oder OGG) hochladen.":
+      "No reference voice available. Please upload a reference file (WAV, FLAC or OGG) in the Voice cloning section.",
+    // OmniVoice engine messages
+    "Die Referenz-Audiodatei der gewählten Stimme fehlt.":
+      "The reference audio file of the selected voice is missing.",
+    "OmniVoice-Modell ist nicht geladen.": "The OmniVoice model is not loaded.",
+    "OmniVoice-Modelldateien fehlen. Bitte das Modell im Modellmanager herunterladen.":
+      "OmniVoice model files are missing. Please download the model in the model manager.",
+    "OmniVoice benötigt ein Transkript der Referenzaufnahme. Bitte die Referenzstimme mit dem gesprochenen Text neu hochladen.":
+      "OmniVoice requires a transcript of the reference recording. Please upload the reference voice again with the spoken text.",
+    "OmniVoice-Syntheseprozess wurde nicht beendet (kein Exit-Code verfügbar).":
+      "The OmniVoice synthesis process did not exit (no exit code available).",
+    "OmniVoice-Synthese wurde ohne gültige WAV-Ausgabe beendet (Exit-Code 0).":
+      "OmniVoice synthesis ended without valid WAV output (exit code 0).",
+    "OmniVoice-Synthese wurde ohne Audiodaten beendet (Exit-Code 0).":
+      "OmniVoice synthesis ended without audio data (exit code 0).",
+    "OmniVoice lieferte keine gültige WAV-Ausgabe.": "OmniVoice did not produce valid WAV output.",
+    "OmniVoice-WAV-Kopf ist unerwartet groß.": "The OmniVoice WAV header is unexpectedly large.",
+    "OmniVoice-Stimmvorgabe ungültig. Bitte eine der vorgefertigten Stimmen wählen.":
+      "OmniVoice voice instruction is invalid. Please choose one of the preset voices.",
+    // Piper engine messages
+    "Modellkatalog enthält keine Piper-Modelldatei (.onnx).":
+      "The model catalog contains no Piper model file (.onnx).",
+    "Piper-Modelldateien fehlen. Bitte das Modell im Modellmanager herunterladen.":
+      "Piper model files are missing. Please download the model in the model manager.",
+    "Piper-Modell ist nicht geladen.": "The Piper model is not loaded.",
   };
   const DE_EN_PATTERNS = [
     [/^Synthese wird vorbereitet\s*(?:…|\.\.\.|\.)?$/, "Preparing synthesis …"],
@@ -330,6 +392,54 @@
     [/^Downloadfehler: Die Datei (.+?) ist größer als im Katalog angegeben\.$/,
       "Download error: The file $1 is larger than specified in the catalog."],
     [/^Unerwarteter Fehler beim Download: (.+)$/, "Unexpected error during download: $1"],
+    // Hardware detection (core/hardware.py): the NVIDIA hint suffix is already English here.
+    [/^Keine NVIDIA-GPU erkannt: nvidia-smi wurde nicht gefunden\./, "No NVIDIA GPU detected: nvidia-smi was not found."],
+    [/^NVIDIA-Treiber antwortet nicht \(nvidia-smi Zeitüberschreitung\)\./, "NVIDIA driver is not responding (nvidia-smi timeout)."],
+    [/^NVIDIA-Treiber konnte nicht abgefragt werden: (.+?)\. Qwen3-TTS requires /,
+      (m, detail) => `NVIDIA driver could not be queried: ${detail}. Qwen3-TTS requires `],
+    [/^NVIDIA-Treiber nicht nutzbar \(nvidia-smi meldet: (.+?)\)\. Bitte den NVIDIA-Treiber aktualisieren\./,
+      (m, detail) => `NVIDIA driver is not usable (nvidia-smi reports: ${detail}). Please update the NVIDIA driver.`],
+    [/^Keine NVIDIA-GPU gefunden \(nvidia-smi liefert keine Geräte\)\./, "No NVIDIA GPU found (nvidia-smi reports no devices)."],
+    [/^nvidia-smi-Ausgabe nicht lesbar: (.+?)\. Qwen3-TTS requires /,
+      (m, line) => `nvidia-smi output not readable: ${line}. Qwen3-TTS requires `],
+    // Qwen3-TTS engine messages
+    [/^Qwen3-TTS kann nicht geladen werden: (.+)$/, (m, rest) => `Qwen3-TTS could not be loaded: ${translateMessage(rest)}`],
+    [/^RealtimeTTS QwenEngine konnte nicht importiert werden: (.+)$/,
+      "RealtimeTTS QwenEngine could not be imported: $1"],
+    [/^Das geladene Qwen-Modell kennt die Katalog-Stimmen nicht: (.+)$/,
+      "The loaded Qwen model does not know the catalog voices: $1"],
+    [/^Keine Qwen-Sprache für Stimme (.+) hinterlegt\.$/, "No Qwen language configured for voice $1."],
+    [/^Unbekannte Qwen-Stimme: (.+)$/, "Unknown Qwen voice: $1"],
+    [/^Stimme konnte nicht vorbereitet werden: (.+)$/, "Voice could not be prepared: $1"],
+    [/^Stimmwechsel fehlgeschlagen: (.+)$/, "Voice switch failed: $1"],
+    [/^Unbekannter Qwen-Modelltyp: (.+)$/, "Unknown Qwen model type: $1"],
+    [/^Nicht genügend GPU-Speicher \(VRAM\) für dieses Qwen3-TTS-Modell\. Bitte andere GPU-Anwendungen schließen, die Q4_K_M-Variante bzw\. das 0\.6B-Modell wählen oder Piper \(CPU\) verwenden\. Details: (.+)$/,
+      "Not enough GPU memory (VRAM) for this Qwen3-TTS model. Please close other GPU applications, choose the Q4_K_M variant or the 0.6B model, or use Piper (CPU). Details: $1"],
+    [/^Qwen3-TTS konnte nicht auf der NVIDIA-GPU gestartet werden \((.+?); GPU: (.*?)\)\. Möglicherweise ist der NVIDIA-Treiber zu alt oder nicht CUDA-12-kompatibel\. Bitte den NVIDIA-Treiber aktualisieren oder Piper \(CPU\) verwenden\. Details: (.+)$/,
+      (m, phase, gpu, details) => `Qwen3-TTS could not be started on the NVIDIA GPU (${QWEN_PHASE_EN[phase] || phase}; GPU: ${translateGpuSummary(gpu)}). The NVIDIA driver may be too old or not CUDA-12 compatible. Please update the NVIDIA driver or use Piper (CPU). Details: ${details}`],
+    [/^Qwen3-TTS \((.+?)\) fehlgeschlagen: (.+)$/,
+      (m, phase, details) => `Qwen3-TTS (${QWEN_PHASE_EN[phase] || phase}) failed: ${details}`],
+    // OmniVoice engine messages
+    [/^Referenz-Audiodatei konnte nicht gelesen werden: (.+)$/, "Reference audio file could not be read: $1"],
+    [/^OmniVoice-Synthese hat das Zeitlimit von (.+) Sekunden überschritten\.$/,
+      "OmniVoice synthesis exceeded the time limit of $1 seconds."],
+    [/^OmniVoice-Synthese fehlgeschlagen \(Exit-Code (.+?)\): (.+)$/,
+      (m, code, details) => `OmniVoice synthesis failed (exit code ${code}): ${details === "keine Details" ? "no details" : details}`],
+    [/^OmniVoice-Referenzstimme konnte nicht verwendet werden: (.+)$/,
+      "OmniVoice reference voice could not be used: $1"],
+    [/^OmniVoice ist auf der GPU-Laufzeit \(Vulkan\) abgestürzt und auch der CPU-Ausweichweg schlug fehl\. Details: (.+)$/,
+      "OmniVoice crashed on the GPU runtime (Vulkan) and the CPU fallback also failed. Details: $1"],
+    [/^OmniVoice-Serverfehler während der Ausgabe: (.+)$/, "OmniVoice server error during output: $1"],
+    [/^OmniVoice-Konfiguration unvollständig: '(.+)' fehlt\.$/, "OmniVoice configuration incomplete: '$1' is missing."],
+    [/^OmniVoice-Laufzeit fehlt: (.+)\. Bitte die Portable-Dateien prüfen\.$/,
+      "OmniVoice runtime is missing: $1. Please check the portable files."],
+    [/^Keine OmniVoice-Sprache für Stimme (.+) hinterlegt\.$/, "No OmniVoice language configured for voice $1."],
+    // Piper engine messages
+    [/^Piper-Bibliothek \(piper-tts\) konnte nicht importiert werden: (.+)$/,
+      "Piper library (piper-tts) could not be imported: $1"],
+    [/^Piper-Modell konnte nicht geladen werden: (.+)$/, "Piper model could not be loaded: $1"],
+    [/^Piper-Synthese konnte nicht gestartet werden: (.+)$/, "Piper synthesis could not be started: $1"],
+    [/^Piper-Synthese fehlgeschlagen: (.+)$/, "Piper synthesis failed: $1"],
     [/^Anfrage fehlgeschlagen \(HTTP (\d+)\)\.$/, "Request failed (HTTP $1)."],
     [/^Unerwarteter Fehler: (.*)$/, "Unexpected error: $1"],
   ];
@@ -352,17 +462,137 @@
     return detail;
   }
   function translateMessage(message, lang) {
-    const text = message === null || message === undefined ? "" : String(message);
-    if (!text || lang === "de") return text;
-    if (Object.prototype.hasOwnProperty.call(DE_EN_EXACT, text)) return DE_EN_EXACT[text];
+    const raw = message === null || message === undefined ? "" : String(message);
+    if (!raw || lang === "de") return raw;
+    if (Object.prototype.hasOwnProperty.call(DE_EN_EXACT, raw)) return DE_EN_EXACT[raw];
+    const text = raw.includes(NVIDIA_HINT_DE) ? raw.split(NVIDIA_HINT_DE).join(NVIDIA_HINT_EN) : raw;
     for (const [pattern, replacement] of DE_EN_PATTERNS) {
       if (pattern.test(text)) return text.replace(pattern, replacement);
     }
     return text;
   }
 
+  // ---------- polling cadence ----------
+  // Poll slowly while idle; stay fast while a model is loading, playing, or a task runs.
+  function pollDelay(snap) {
+    if (!snap) return 350;
+    const active = snap.state !== "idle" || !!snap.task || !!snap.task_active;
+    return active ? 350 : 1500;
+  }
+
+  // ---------- audio scheduler decisions (pure, DOM/AudioContext-free) ----------
+  function countOf(value) {
+    if (typeof value === "number") return value;
+    if (value && typeof value.size === "number") return value.size;
+    if (Array.isArray(value)) return value.length;
+    return 0;
+  }
+  // Before pulling the next chunk: "wait" (paused or enough audio scheduled), "stop", or "fetch".
+  function audioPumpAction(state) {
+    const st = state || {};
+    if (st.paused) return "wait";
+    if (!st.hasContext) return "stop";
+    const lead = st.nextTime > 0 ? st.nextTime - (Number(st.currentTime) || 0) : 0;
+    if (lead > (st.leadLimit || 2.0)) return "wait";
+    return "fetch";
+  }
+  // After one /api/audio/next response. Actions: ignore | stop | error | continue | done | chunk.
+  function audioResponseAction(res, state) {
+    const st = state || {};
+    if (st.aborted || st.superseded) return { action: "ignore" };
+    if (!res) return { action: "continue" };
+    if (res.stale) return { action: "stop" };
+    if (res.pending) return { action: "continue" };
+    if (res.done) {
+      if (res.error) return { action: "error", error: res.error };
+      if (res.cancelled) return { action: "stop" };
+      const pending = countOf(st.pendingBuffers);
+      const sources = countOf(st.sources);
+      return {
+        action: "done",
+        flushPrebuffer: pending > 0,
+        finishNow: pending === 0 && sources === 0,
+      };
+    }
+    return { action: "chunk" };
+  }
+  // For a decoded chunk: ignore when stale/aborted, else queue in the prebuffer or schedule now.
+  function audioBufferDecision(state, chunkDuration) {
+    const st = state || {};
+    if (st.aborted || st.superseded) return { ignore: true, queue: false, flush: false };
+    if (st.preBufferTarget > 0 && !st.started) {
+      const buffered = (Number(st.bufferedSeconds) || 0) + (Number(chunkDuration) || 0);
+      return { ignore: false, queue: true, flush: buffered >= st.preBufferTarget };
+    }
+    return { ignore: false, queue: false, flush: false };
+  }
+  // Local player follows the shared paused state (also when another client paused/resumed).
+  function playbackPauseDecision(serverPaused, ctxState) {
+    const paused = !!serverPaused;
+    return {
+      paused,
+      suspend: paused && ctxState === "running",
+      resume: !paused && ctxState === "suspended",
+    };
+  }
+  // What a server snapshot means for the local player: "stop", "sync-pause" or "none".
+  function snapshotPlayerAction(snap, hasPlayer) {
+    if (!snap || !hasPlayer) return "none";
+    if (snap.state === "idle" || snap.state === "shutdown") return "stop";
+    if (snap.state === "playing") return "sync-pause";
+    return "none";
+  }
+  // Finish POST guard: skip duplicate, concurrent, aborted, or superseded finishes.
+  function shouldSendFinish(state, isCurrent) {
+    if (!state || !isCurrent) return false;
+    return !(state.finishedSent || state.finishing || state.aborted);
+  }
+
+  // ---------- model detail panel signature ----------
+  // Changes only when the detail DOM content (or its language/labels) must be rebuilt.
+  function modelDetailSignature(model, snap, lang) {
+    if (!model) return null;
+    const task = snap && snap.task ? snap.task : null;
+    const vr = snap && snap.verify_result && snap.verify_result.model_id === model.id
+      ? snap.verify_result : null;
+    return JSON.stringify([
+      model.id, lang || "", !!model.installed, Number(model.have) || 0,
+      task ? [task.kind || "", task.model_id || ""] : null,
+      vr ? [vr.model_id || "", !!vr.ok, (vr.messages || []).join("; ")] : null,
+    ]);
+  }
+
+  // ---------- edited clone/design default speed ----------
+  // Returns the new speed when the edited clone/design is the currently selected voice; else null.
+  // edit: { kind: "clone"|"design", id, instruction?, speed }
+  // selection: { engine?, mode?, voiceId?, instruct? }
+  function editedVoiceSpeedTarget(edit, selection) {
+    const e = edit || {};
+    const speed = Number(e.speed);
+    if (!Number.isFinite(speed) || speed <= 0) return null;
+    const sel = selection || {};
+    const voiceId = String(sel.voiceId || "");
+    if (e.kind === "clone") {
+      return voiceId.startsWith(`clone:${e.id}:`) ? speed : null;
+    }
+    if (e.kind === "design") {
+      if (String(sel.engine || "") === "omnivoice") {
+        return voiceId.startsWith(`design:${e.id}:`) ? speed : null;
+      }
+      if (sel.mode === "voice_design") {
+        const current = String(sel.instruct || "").trim();
+        const target = String(e.instruction || "").trim();
+        return target && current === target ? speed : null;
+      }
+    }
+    return null;
+  }
+
   return {
     decodePcmBase64, isTextFile, formatBytes, formatSeconds, highlightRange, nextVoiceForLanguage,
     translateMessage, translateVerifyMessage, nextStateVersion, retryFinish,
+    pollDelay, audioPumpAction, audioResponseAction, audioBufferDecision,
+    playbackPauseDecision, snapshotPlayerAction, shouldSendFinish,
+    modelDetailSignature, editedVoiceSpeedTarget,
   };
 });

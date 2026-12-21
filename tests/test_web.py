@@ -29,7 +29,7 @@ from core import playback as playback_mod  # noqa: E402
 from core import settings as settings_mod  # noqa: E402
 from engines.base import AudioChunk, Voice  # noqa: E402
 from version import VERSION  # noqa: E402
-from web.server import create_server  # noqa: E402
+from web.server import RequestHandler, create_server  # noqa: E402
 from web.service import BOOT_ID, ApiError, AppService  # noqa: E402
 
 
@@ -237,6 +237,9 @@ class WebApiTests(unittest.TestCase):
             self.assertIsNotNone(payload["active_model_info"])
             self.assertIn("voices", payload["active_model_info"])
             self.assertIn("languages", payload["active_model_info"])
+
+    def test_request_handler_socket_timeout(self) -> None:
+        self.assertEqual(RequestHandler.timeout, 30)
 
     @unittest.skipUnless(os.name == "nt", "Windows-only port exclusivity")
     def test_second_server_cannot_bind_same_port_on_windows(self) -> None:
@@ -755,6 +758,27 @@ class PlaybackApiTests(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         self.assertTrue(payload.get("done"))
         self.assertTrue(payload.get("stale") or payload.get("cancelled"))
+
+    def test_speak_rejected_while_active_model_download_runs(self) -> None:
+        feed_before = self.service.playback._feed
+        with mock.patch.object(self.service.tasks, "running_kind", return_value="download"), \
+                mock.patch.object(self.service, "task", {"kind": "download", "model_id": self.model_id}):
+            status, payload, _headers = self.post("/api/speak", {"text": "Hallo Welt."})
+        self.assertEqual(status, 409, payload)
+        self.assertFalse(payload["ok"])
+        time.sleep(0.05)
+        self.assertEqual(self.service.state, "idle")
+        self.assertEqual(_FakeEngine.synthesize_calls, 0)
+        self.assertIs(self.service.playback._feed, feed_before)
+        # A running download for another model does not block speaking the active model.
+        with mock.patch.object(self.service.tasks, "running_kind", return_value="download"), \
+                mock.patch.object(self.service, "task", {"kind": "download", "model_id": "other-model"}):
+            utterance_id = self.speak()
+        self.wait_for(lambda: self.service.state in ("playing", "loading"))
+        status, payload, _headers = self.post("/api/stop", {})
+        self.assertEqual(status, 200, payload)
+        self.wait_for(lambda: self.service.state == "idle")
+        self.assertTrue(utterance_id)
 
     def test_head_audio_next_does_not_consume_chunk(self) -> None:
         utterance_id = self.speak()

@@ -436,12 +436,11 @@ def main() -> int:
 
         service = AppService()
         api = Api(service)
-        snap = api.wait(lambda s: s.get("audio_ready") is True and s["state"] == "idle", 30.0, "Dienst bereit")
+        snap = api.wait(lambda s: s["state"] == "idle", 30.0, "Dienst bereit")
         check(snap is not None, "Server und Wiedergabe-Worker gestartet")
         snap = api.state()
         print(f"Version {snap['version']} | GPU: {snap['hardware']['gpu']['summary']} | Modelle: {len(snap['models'])}", flush=True)
         check(snap["version"] == VERSION == "1.1", "API reports version 1.1")
-        check(snap["audio_available"], f"Audioausgabe (Browser/Client) verfügbar ({snap['audio_error']!r})")
         check(snap["hardware"]["gpu"]["available"], "NVIDIA-GPU erkannt")
         check(len(snap["models"]) >= 15, f"Katalog enthält {len(snap['models'])} Modelle (>= 15)")
 

@@ -53,6 +53,19 @@ class InstanceLockTests(unittest.TestCase):
         self.assertTrue(second.acquire())
         second.release()
 
+    def test_shared_lock_path_is_same_for_app_and_updater(self) -> None:
+        import update
+
+        self.assertEqual(main.InstanceLock, update.InstanceLock)
+        self.assertEqual(update.lock_path(self.root), self.path)
+        first = main.InstanceLock(self.path)
+        second = update.InstanceLock(update.lock_path(self.root))
+        self.assertTrue(first.acquire())
+        try:
+            self.assertFalse(second.acquire())
+        finally:
+            first.release()
+
     def test_lock_is_released_when_holding_process_dies(self) -> None:
         script = (
             "import sys\n"

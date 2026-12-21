@@ -14,6 +14,15 @@ const {
   translateVerifyMessage,
   nextStateVersion,
   retryFinish,
+  pollDelay,
+  audioPumpAction,
+  audioResponseAction,
+  audioBufferDecision,
+  playbackPauseDecision,
+  snapshotPlayerAction,
+  shouldSendFinish,
+  modelDetailSignature,
+  editedVoiceSpeedTarget,
 } = require("../app/web/static/helpers.js");
 
 function pcmBase64(int16Values) {
@@ -302,4 +311,323 @@ test("retryFinish retries a failed finish request until accepted", async () => {
   }, [10, 20], async () => {});
   assert.equal(failed, false);
   assert.equal(failingCalls, 3);
+});
+
+test("retryFinish retries when the server closes the connection, then accepts", async () => {
+  let calls = 0;
+  const waits = [];
+  const ok = await retryFinish(() => {
+    calls += 1;
+    if (calls <= 2) throw new TypeError("Failed to fetch");
+    return { ok: true, accepted: true };
+  }, [400, 1200], async (ms) => { waits.push(ms); });
+  assert.equal(ok, true);
+  assert.equal(calls, 3);
+  assert.deepEqual(waits, [400, 1200]);
+
+  // Connection stays closed on every attempt: gives up after all retries.
+  let closedCalls = 0;
+  const closed = await retryFinish(() => {
+    closedCalls += 1;
+    return Promise.reject(new TypeError("Failed to fetch"));
+  }, [400, 1200], async () => {});
+  assert.equal(closed, false);
+  assert.equal(closedCalls, 3);
+});
+
+const NVIDIA_HINT_DE = "Qwen3-TTS benötigt eine NVIDIA-GPU mit CUDA-12-kompatiblem Treiber. OmniVoice kann auch ohne NVIDIA-GPU über Vulkan oder CPU laufen. Piper läuft ohne GPU auf der CPU und ist als Alternative verfügbar.";
+const NVIDIA_HINT_EN = "Qwen3-TTS requires an NVIDIA GPU with a CUDA-12-compatible driver. OmniVoice can also run without an NVIDIA GPU via Vulkan or CPU. Piper runs on the CPU without a GPU and is available as an alternative.";
+const GERMAN_LEFTOVERS = /Keine|benötigt|läuft|verfügbar|Bitte|wurde|konnte|nicht|genügend|Möglicherweise|aktualisieren|Stimme|Referenz|Synthese|Modell|Stopp|Sekunden|Zeitlimit|Laufzeit|abgestürzt|Ausweichweg|ungültig|vorgefertigten|wählen|Transkript|Referenzaufnahme|hochladen|angefordert|Laden|fehlen|fehlt|enthalten|ausgegeben|beendet|Treiber|Zeitüberschreitung|Geräte|lesbar|geprüft|gelöscht|gespeichert/;
+
+const ROUND5_MESSAGES = [
+  // hardware.py (real suffix messages)
+  ["Keine NVIDIA-GPU erkannt: nvidia-smi wurde nicht gefunden. " + NVIDIA_HINT_DE,
+    "No NVIDIA GPU detected: nvidia-smi was not found. " + NVIDIA_HINT_EN],
+  ["NVIDIA-Treiber antwortet nicht (nvidia-smi Zeitüberschreitung). " + NVIDIA_HINT_DE,
+    "NVIDIA driver is not responding (nvidia-smi timeout). " + NVIDIA_HINT_EN],
+  ["NVIDIA-Treiber konnte nicht abgefragt werden: [WinError 2] The system cannot find the file specified. " + NVIDIA_HINT_DE,
+    "NVIDIA driver could not be queried: [WinError 2] The system cannot find the file specified. " + NVIDIA_HINT_EN],
+  ["NVIDIA-Treiber nicht nutzbar (nvidia-smi meldet: Failed to initialize NVML). Bitte den NVIDIA-Treiber aktualisieren. " + NVIDIA_HINT_DE,
+    "NVIDIA driver is not usable (nvidia-smi reports: Failed to initialize NVML). Please update the NVIDIA driver. " + NVIDIA_HINT_EN],
+  ["Keine NVIDIA-GPU gefunden (nvidia-smi liefert keine Geräte). " + NVIDIA_HINT_DE,
+    "No NVIDIA GPU found (nvidia-smi reports no devices). " + NVIDIA_HINT_EN],
+  ["nvidia-smi-Ausgabe nicht lesbar: NVIDIA GeForce RTX 4090, 560.94. " + NVIDIA_HINT_DE,
+    "nvidia-smi output not readable: NVIDIA GeForce RTX 4090, 560.94. " + NVIDIA_HINT_EN],
+  // qwen_adapter.py
+  ["Die vorherige Qwen-Synthese läuft nach dem Stopp noch. Bitte kurz warten und dann erneut vorlesen.",
+    "The previous Qwen synthesis is still running after the stop. Please wait a moment and then read aloud again."],
+  ["Nicht genügend GPU-Speicher (VRAM) für dieses Qwen3-TTS-Modell. Bitte andere GPU-Anwendungen schließen, die Q4_K_M-Variante bzw. das 0.6B-Modell wählen oder Piper (CPU) verwenden. Details: CUDA out of memory",
+    "Not enough GPU memory (VRAM) for this Qwen3-TTS model. Please close other GPU applications, choose the Q4_K_M variant or the 0.6B model, or use Piper (CPU). Details: CUDA out of memory"],
+  ["Qwen3-TTS konnte nicht auf der NVIDIA-GPU gestartet werden (Laden; GPU: NVIDIA GeForce RTX 3060, Treiber 560.94, 12288 MB VRAM). Möglicherweise ist der NVIDIA-Treiber zu alt oder nicht CUDA-12-kompatibel. Bitte den NVIDIA-Treiber aktualisieren oder Piper (CPU) verwenden. Details: no kernel image is available",
+    "Qwen3-TTS could not be started on the NVIDIA GPU (load; GPU: NVIDIA GeForce RTX 3060, driver 560.94, 12288 MB VRAM). The NVIDIA driver may be too old or not CUDA-12 compatible. Please update the NVIDIA driver or use Piper (CPU). Details: no kernel image is available"],
+  ["Qwen3-TTS konnte nicht auf der NVIDIA-GPU gestartet werden (Synthese; GPU: siehe Details). Möglicherweise ist der NVIDIA-Treiber zu alt oder nicht CUDA-12-kompatibel. Bitte den NVIDIA-Treiber aktualisieren oder Piper (CPU) verwenden. Details: cublas failure",
+    "Qwen3-TTS could not be started on the NVIDIA GPU (synthesis; GPU: see details). The NVIDIA driver may be too old or not CUDA-12 compatible. Please update the NVIDIA driver or use Piper (CPU). Details: cublas failure"],
+  ["Qwen3-TTS (Laden) fehlgeschlagen: boom", "Qwen3-TTS (load) failed: boom"],
+  ["Qwen3-TTS (Synthese) fehlgeschlagen: boom", "Qwen3-TTS (synthesis) failed: boom"],
+  ["Qwen3-TTS (Stimmwechsel) fehlgeschlagen: boom", "Qwen3-TTS (voice switch) failed: boom"],
+  ["Qwen3-TTS kann nicht geladen werden: Keine NVIDIA-GPU erkannt: nvidia-smi wurde nicht gefunden. " + NVIDIA_HINT_DE,
+    "Qwen3-TTS could not be loaded: No NVIDIA GPU detected: nvidia-smi was not found. " + NVIDIA_HINT_EN],
+  ["RealtimeTTS QwenEngine konnte nicht importiert werden: DLL load failed",
+    "RealtimeTTS QwenEngine could not be imported: DLL load failed"],
+  ["Modellkatalog enthält keine Qwen-Modelldateien (Talker/Codec).",
+    "The model catalog contains no Qwen model files (talker/codec)."],
+  ["Qwen-Modelldateien fehlen. Bitte das Modell im Modellmanager herunterladen.",
+    "Qwen model files are missing. Please download the model in the model manager."],
+  ["Das geladene Qwen-Modell kennt die Katalog-Stimmen nicht: Vivian",
+    "The loaded Qwen model does not know the catalog voices: Vivian"],
+  ["Qwen-Modell ist nicht geladen.", "The Qwen model is not loaded."],
+  ["Keine Qwen-Sprache für Stimme 'qwen:vivian:xx' hinterlegt.",
+    "No Qwen language configured for voice 'qwen:vivian:xx'."],
+  ["Unbekannte Qwen-Stimme: 'nobody'", "Unknown Qwen voice: 'nobody'"],
+  ["Stimmstil-Anweisungen unterstützt nur Qwen3-TTS 1.7B CustomVoice. Für das 0.6B-Modell das Feld leer lassen.",
+    "Voice style instructions are only supported by Qwen3-TTS 1.7B CustomVoice. Leave the field empty for the 0.6B model."],
+  ["Keine Referenzstimme verfügbar. Bitte im Bereich Stimmklonung eine Referenzdatei (WAV, FLAC oder OGG) hochladen.",
+    "No reference voice available. Please upload a reference file (WAV, FLAC or OGG) in the Voice cloning section."],
+  ["Stimme konnte nicht vorbereitet werden: bad ref", "Voice could not be prepared: bad ref"],
+  ["Stimmwechsel fehlgeschlagen: bad voice", "Voice switch failed: bad voice"],
+  ["Unbekannter Qwen-Modelltyp: 'weird'", "Unknown Qwen model type: 'weird'"],
+  ["Qwen-Synthese wurde vom Backend abgelehnt.", "Qwen synthesis was rejected by the backend."],
+  // omnivoice_adapter.py
+  ["Die Referenz-Audiodatei der gewählten Stimme fehlt.",
+    "The reference audio file of the selected voice is missing."],
+  ["Referenz-Audiodatei konnte nicht gelesen werden: [Errno 2] No such file",
+    "Reference audio file could not be read: [Errno 2] No such file"],
+  ["OmniVoice-Synthese fehlgeschlagen (Exit-Code 1): keine Details",
+    "OmniVoice synthesis failed (exit code 1): no details"],
+  ["OmniVoice-Synthese fehlgeschlagen (Exit-Code 3221225477): fatal error",
+    "OmniVoice synthesis failed (exit code 3221225477): fatal error"],
+  ["OmniVoice-Referenzstimme konnte nicht verwendet werden: ref wav missing",
+    "OmniVoice reference voice could not be used: ref wav missing"],
+  ["OmniVoice ist auf der GPU-Laufzeit (Vulkan) abgestürzt und auch der CPU-Ausweichweg schlug fehl. Details: access violation",
+    "OmniVoice crashed on the GPU runtime (Vulkan) and the CPU fallback also failed. Details: access violation"],
+  ["OmniVoice-Synthese hat das Zeitlimit von 300 Sekunden überschritten.",
+    "OmniVoice synthesis exceeded the time limit of 300 seconds."],
+  ["OmniVoice-Syntheseprozess wurde nicht beendet (kein Exit-Code verfügbar).",
+    "The OmniVoice synthesis process did not exit (no exit code available)."],
+  ["OmniVoice-Synthese wurde ohne gültige WAV-Ausgabe beendet (Exit-Code 0).",
+    "OmniVoice synthesis ended without valid WAV output (exit code 0)."],
+  ["OmniVoice-Synthese wurde ohne Audiodaten beendet (Exit-Code 0).",
+    "OmniVoice synthesis ended without audio data (exit code 0)."],
+  ["OmniVoice lieferte keine gültige WAV-Ausgabe.", "OmniVoice did not produce valid WAV output."],
+  ["OmniVoice-WAV-Kopf ist unerwartet groß.", "The OmniVoice WAV header is unexpectedly large."],
+  ["OmniVoice-Stimmvorgabe ungültig. Bitte eine der vorgefertigten Stimmen wählen.",
+    "OmniVoice voice instruction is invalid. Please choose one of the preset voices."],
+  ["OmniVoice-Serverfehler während der Ausgabe: HTTP 500: failed",
+    "OmniVoice server error during output: HTTP 500: failed"],
+  ["OmniVoice-Konfiguration unvollständig: 'model' fehlt.",
+    "OmniVoice configuration incomplete: 'model' is missing."],
+  ["OmniVoice-Laufzeit fehlt: C:\\RealTTS\\bin\\omnivoice\\tts.exe. Bitte die Portable-Dateien prüfen.",
+    "OmniVoice runtime is missing: C:\\RealTTS\\bin\\omnivoice\\tts.exe. Please check the portable files."],
+  ["OmniVoice-Modelldateien fehlen. Bitte das Modell im Modellmanager herunterladen.",
+    "OmniVoice model files are missing. Please download the model in the model manager."],
+  ["OmniVoice-Modell ist nicht geladen.", "The OmniVoice model is not loaded."],
+  ["Keine OmniVoice-Sprache für Stimme 'preset:en:1' hinterlegt.",
+    "No OmniVoice language configured for voice 'preset:en:1'."],
+  ["OmniVoice benötigt ein Transkript der Referenzaufnahme. Bitte die Referenzstimme mit dem gesprochenen Text neu hochladen.",
+    "OmniVoice requires a transcript of the reference recording. Please upload the reference voice again with the spoken text."],
+  // load cancel, service and browser runtime messages
+  ["Modell-Laden abgebrochen: Stopp angefordert.", "Model loading cancelled: stop requested."],
+  ["Das aktive Modell wird gerade heruntergeladen oder repariert. Bitte warten, bis der Vorgang beendet ist.",
+    "The active model is currently being downloaded or repaired. Please wait until the operation has finished."],
+  ["Das geladene Modell konnte nicht vor der Reparatur entladen werden. Bitte erneut versuchen.",
+    "The loaded model could not be unloaded before the repair. Please try again."],
+  ["Dieser Browser unterstützt keine Audiowiedergabe (Web Audio API fehlt).",
+    "This browser does not support audio playback (Web Audio API missing)."],
+  ["utterance fehlt.", "utterance is missing."],
+  ["utterance_id fehlt.", "utterance_id is missing."],
+  ["Ungültiger after-Wert.", "Invalid after value."],
+  ["Ungültiger Wert für repair (true oder false erwartet).",
+    "Invalid value for repair (true or false expected)."],
+];
+
+test("translateMessage translates Round-5 hardware, Qwen, OmniVoice and runtime errors", () => {
+  for (const [de, en] of ROUND5_MESSAGES) {
+    const translated = translateMessage(de, "en");
+    assert.equal(translated, en, de);
+    assert.equal(GERMAN_LEFTOVERS.test(translated), false, `German left in: ${translated}`);
+    assert.equal(translateMessage(de, "de"), de);
+  }
+  // Already-covered messages still translate.
+  assert.equal(translateMessage("Die Referenzaufnahme ist zu kurz (mindestens 1 Sekunde nötig).", "en"),
+    "The reference recording is too short (at least 1 second required).");
+  assert.equal(translateMessage("Modell „Test“ gelöscht.", "en"), "Model “Test” deleted.");
+});
+
+test("pollDelay polls slowly while idle and fast while busy or a task runs", () => {
+  assert.equal(pollDelay(null), 350);
+  assert.equal(pollDelay({ state: "idle" }), 1500);
+  assert.equal(pollDelay({ state: "idle", task: null, task_active: false }), 1500);
+  assert.equal(pollDelay({ state: "idle", task: { kind: "download", model_id: "m" } }), 350);
+  assert.equal(pollDelay({ state: "idle", task_active: true }), 350);
+  assert.equal(pollDelay({ state: "loading" }), 350);
+  assert.equal(pollDelay({ state: "playing" }), 350);
+});
+
+test("audioPumpAction decides when to fetch, wait or stop", () => {
+  assert.equal(audioPumpAction({ paused: true, hasContext: true, nextTime: 0, currentTime: 0 }), "wait");
+  assert.equal(audioPumpAction({ paused: false, hasContext: false }), "stop");
+  assert.equal(audioPumpAction({ paused: false, hasContext: true, nextTime: 10, currentTime: 7, leadLimit: 2.0 }), "wait");
+  assert.equal(audioPumpAction({ paused: false, hasContext: true, nextTime: 10, currentTime: 8.5, leadLimit: 2.0 }), "fetch");
+  assert.equal(audioPumpAction({ paused: false, hasContext: true, nextTime: 0, currentTime: 5 }), "fetch");
+});
+
+test("audioResponseAction flushes the prebuffer when done arrives with pending buffers", () => {
+  // done arrives while 2 buffers are still waiting in the prebuffer and nothing is scheduled yet.
+  const flush = audioResponseAction({ done: true }, { pendingBuffers: [1, 2], sources: new Set() });
+  assert.equal(flush.action, "done");
+  assert.equal(flush.flushPrebuffer, true);
+  assert.equal(flush.finishNow, false);
+  // done arrives while pending buffers exist and earlier sources are still playing.
+  const both = audioResponseAction({ done: true }, { pendingBuffers: [1], sources: new Set(["a"]) });
+  assert.equal(both.flushPrebuffer, true);
+  assert.equal(both.finishNow, false);
+  // done arrives with nothing pending and nothing playing: finish immediately.
+  const empty = audioResponseAction({ done: true }, { pendingBuffers: [], sources: new Set() });
+  assert.equal(empty.flushPrebuffer, false);
+  assert.equal(empty.finishNow, true);
+  // done arrives while the last scheduled source is still playing: wait for its onended.
+  const playing = audioResponseAction({ done: true }, { pendingBuffers: [], sources: new Set(["a"]) });
+  assert.equal(playing.finishNow, false);
+});
+
+test("audioResponseAction handles stale, pending, error, cancelled and chunk responses", () => {
+  assert.equal(audioResponseAction({ stale: true }, {}).action, "stop");
+  assert.equal(audioResponseAction({ pending: true }, {}).action, "continue");
+  assert.equal(audioResponseAction({ done: true, error: "Synthese fehlgeschlagen" }, {}).action, "error");
+  assert.equal(audioResponseAction({ done: true, error: "boom" }, {}).error, "boom");
+  assert.equal(audioResponseAction({ done: true, cancelled: true }, {}).action, "stop");
+  const chunk = audioResponseAction({ seq: 3, pcm: "AA==" }, { pendingBuffers: [], sources: new Set() });
+  assert.equal(chunk.action, "chunk");
+});
+
+test("audioBufferDecision ignores buffers after stop/abort and prebuffers until the target", () => {
+  assert.deepEqual(audioBufferDecision({ aborted: true, preBufferTarget: 4, started: false }, 1),
+    { ignore: true, queue: false, flush: false });
+  assert.deepEqual(audioBufferDecision({ superseded: true }, 1),
+    { ignore: true, queue: false, flush: false });
+  // Prebuffer: stays queued below target, flushes once the target is reached.
+  assert.deepEqual(audioBufferDecision({ preBufferTarget: 4, started: false, bufferedSeconds: 1 }, 1.5),
+    { ignore: false, queue: true, flush: false });
+  assert.deepEqual(audioBufferDecision({ preBufferTarget: 4, started: false, bufferedSeconds: 3 }, 1.5),
+    { ignore: false, queue: true, flush: true });
+  // After start (or without prebuffer) chunks are scheduled immediately.
+  assert.deepEqual(audioBufferDecision({ preBufferTarget: 4, started: true, bufferedSeconds: 0 }, 1.5),
+    { ignore: false, queue: false, flush: false });
+  assert.deepEqual(audioBufferDecision({ preBufferTarget: 0, started: false, bufferedSeconds: 0 }, 1.5),
+    { ignore: false, queue: false, flush: false });
+});
+
+test("pause/resume state is shared across clients through the snapshot decision", () => {
+  assert.deepEqual(playbackPauseDecision(true, "running"), { paused: true, suspend: true, resume: false });
+  assert.deepEqual(playbackPauseDecision(true, "suspended"), { paused: true, suspend: false, resume: false });
+  assert.deepEqual(playbackPauseDecision(false, "suspended"), { paused: false, suspend: false, resume: true });
+  assert.deepEqual(playbackPauseDecision(false, "running"), { paused: false, suspend: false, resume: false });
+  assert.deepEqual(playbackPauseDecision(true, null), { paused: true, suspend: false, resume: false });
+  // Two clients follow the same shared server snapshot (client A pauses, client B sees it too).
+  const clients = [{ ctxState: "running" }, { ctxState: "running" }];
+  const pausedSnap = { state: "playing", paused: true };
+  for (const client of clients) {
+    assert.equal(snapshotPlayerAction(pausedSnap, true), "sync-pause");
+    const decision = playbackPauseDecision(pausedSnap.paused, client.ctxState);
+    assert.equal(decision.paused, true);
+    assert.equal(decision.suspend, true);
+    client.ctxState = "suspended";
+  }
+  const resumedSnap = { state: "playing", paused: false };
+  for (const client of clients) {
+    const decision = playbackPauseDecision(resumedSnap.paused, client.ctxState);
+    assert.equal(decision.paused, false);
+    assert.equal(decision.resume, true);
+    client.ctxState = "running";
+  }
+});
+
+test("snapshotPlayerAction stops local audio on idle/shutdown and keeps it during loading", () => {
+  assert.equal(snapshotPlayerAction({ state: "idle" }, true), "stop");
+  assert.equal(snapshotPlayerAction({ state: "shutdown" }, true), "stop");
+  assert.equal(snapshotPlayerAction({ state: "playing" }, true), "sync-pause");
+  assert.equal(snapshotPlayerAction({ state: "loading" }, true), "none");
+  assert.equal(snapshotPlayerAction({ state: "idle" }, false), "none");
+  assert.equal(snapshotPlayerAction({ state: "playing" }, false), "none");
+  assert.equal(snapshotPlayerAction(null, true), "none");
+});
+
+test("shouldSendFinish skips duplicate, concurrent, aborted and superseded finishes", () => {
+  assert.equal(shouldSendFinish({}, true), true);
+  assert.equal(shouldSendFinish({ finishedSent: true }, true), false);
+  assert.equal(shouldSendFinish({ finishing: true }, true), false);
+  assert.equal(shouldSendFinish({ aborted: true }, true), false);
+  assert.equal(shouldSendFinish({}, false), false);
+  assert.equal(shouldSendFinish(null, true), false);
+});
+
+test("modelDetailSignature ignores poll-only changes like task progress", () => {
+  const model = { id: "qwen-a", installed: false, have: 100 };
+  const snap = { task: { kind: "download", model_id: "qwen-a", percent: 10 }, verify_result: null };
+  const base = modelDetailSignature(model, snap, "en");
+  assert.ok(base);
+  assert.equal(modelDetailSignature(model, { ...snap, task: { ...snap.task, percent: 55 } }, "en"), base);
+  assert.notEqual(modelDetailSignature(model, { ...snap, task: { kind: "verify", model_id: "qwen-a" } }, "en"), base);
+  assert.notEqual(modelDetailSignature(model, { ...snap, task: null }, "en"), base);
+  assert.notEqual(modelDetailSignature(model, { ...snap, verify_result: { model_id: "qwen-a", ok: false, messages: ["a.bin: Datei fehlt"] } }, "en"), base);
+  assert.notEqual(modelDetailSignature(model, snap, "de"), base);
+  assert.notEqual(modelDetailSignature({ ...model, installed: true }, snap, "en"), base);
+  assert.notEqual(modelDetailSignature({ ...model, have: 200 }, snap, "en"), base);
+  assert.notEqual(modelDetailSignature({ ...model, id: "qwen-b" }, snap, "en"), base);
+  // Verify result for another model does not affect this model's detail signature.
+  assert.equal(modelDetailSignature(model, { ...snap, verify_result: { model_id: "other", ok: false, messages: [] } }, "en"), base);
+  assert.equal(modelDetailSignature(null, snap, "en"), null);
+});
+
+test("editedVoiceSpeedTarget applies the new speed only to the selected voice", () => {
+  // Clone currently selected in any language.
+  assert.equal(editedVoiceSpeedTarget(
+    { kind: "clone", id: "c1", speed: 1.3 },
+    { voiceId: "clone:c1:de", mode: "base", engine: "qwen" },
+  ), 1.3);
+  assert.equal(editedVoiceSpeedTarget(
+    { kind: "clone", id: "c1", speed: 1.3 },
+    { voiceId: "clone:c2:de" },
+  ), null);
+  assert.equal(editedVoiceSpeedTarget(
+    { kind: "clone", id: "c1", speed: 1.3 },
+    { voiceId: "qwen:vivian:de" },
+  ), null);
+  // OmniVoice design voice id prefix design:<id>:.
+  assert.equal(editedVoiceSpeedTarget(
+    { kind: "design", id: "d1", instruction: "female, low pitch", speed: 0.9 },
+    { voiceId: "design:d1:en", engine: "omnivoice", mode: "voice_design" },
+  ), 0.9);
+  assert.equal(editedVoiceSpeedTarget(
+    { kind: "design", id: "d1", instruction: "female, low pitch", speed: 0.9 },
+    { voiceId: "design:d2:en", engine: "omnivoice" },
+  ), null);
+  assert.equal(editedVoiceSpeedTarget(
+    { kind: "design", id: "d1", instruction: "female, low pitch", speed: 0.9 },
+    { voiceId: "preset:en:1", engine: "omnivoice" },
+  ), null);
+  // Qwen VoiceDesign selection is the active instruction.
+  assert.equal(editedVoiceSpeedTarget(
+    { kind: "design", id: "d3", instruction: "warm female voice", speed: 1.2 },
+    { engine: "qwen", mode: "voice_design", voiceId: "", instruct: "warm female voice" },
+  ), 1.2);
+  assert.equal(editedVoiceSpeedTarget(
+    { kind: "design", id: "d3", instruction: "warm female voice", speed: 1.2 },
+    { engine: "qwen", mode: "voice_design", voiceId: "", instruct: "other voice" },
+  ), null);
+  assert.equal(editedVoiceSpeedTarget(
+    { kind: "design", id: "d3", instruction: "warm female voice", speed: 1.2 },
+    { engine: "qwen", mode: "voice_design", voiceId: "", instruct: "" },
+  ), null);
+  assert.equal(editedVoiceSpeedTarget(
+    { kind: "design", id: "d3", instruction: "", speed: 1.2 },
+    { engine: "qwen", mode: "voice_design", voiceId: "", instruct: "" },
+  ), null);
+  assert.equal(editedVoiceSpeedTarget(
+    { kind: "design", id: "d3", instruction: "warm female voice", speed: 1.2 },
+    { engine: "qwen", mode: "custom_voice", voiceId: "qwen:vivian:en", instruct: "warm female voice" },
+  ), null);
+  // Invalid speeds are ignored.
+  assert.equal(editedVoiceSpeedTarget({ kind: "clone", id: "c1", speed: 0 }, { voiceId: "clone:c1:de" }), null);
+  assert.equal(editedVoiceSpeedTarget({ kind: "clone", id: "c1", speed: "abc" }, { voiceId: "clone:c1:de" }), null);
 });
