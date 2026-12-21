@@ -11,10 +11,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -25,9 +28,12 @@ ROOT = Path(__file__).resolve().parents[1]
 MARKER_NAME = ".realtts-commit"
 USER_AGENT = "RealTTS-Portable-Updater"
 COMMITS_URL = f"https://api.github.com/repos/{REPO}/commits/{BRANCH}"
+COMPARE_URL = f"https://api.github.com/repos/{REPO}/compare/"
 ARCHIVE_URL = f"https://codeload.github.com/{REPO}/zipball/{BRANCH}"
+RAW_URL = f"https://raw.githubusercontent.com/{REPO}/"
 API_TIMEOUT = 20
 DOWNLOAD_TIMEOUT = 120
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 MANAGED_DIRS = ("app", "bin", "tests")
 MANAGED_PREFIXES = tuple(name + "/" for name in MANAGED_DIRS)
@@ -41,6 +47,21 @@ class UpdateError(Exception):
 
 def _short(sha: str) -> str:
     return sha[:7]
+
+
+def _open_url(request: urllib.request.Request, timeout: float):
+    """urllib.request.urlopen mit kurzen Wiederholungen bei instabilen Verbindungen/TLS."""
+    last: BaseException | None = None
+    for attempt in range(3):
+        try:
+            return urllib.request.urlopen(request, timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last = exc
+            if attempt < 2:
+                time.sleep(0.3 * (attempt + 1))
+    raise last if last is not None else OSError("Netzwerkfehler")
 
 
 def read_local_commit(root: Path | None = None) -> str | None:
@@ -62,7 +83,7 @@ def check_remote() -> dict[str, str]:
         headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=API_TIMEOUT) as response:
+        with _open_url(request, API_TIMEOUT) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise UpdateError(f"GitHub-Abfrage fehlgeschlagen: HTTP {exc.code} {exc.reason}") from exc
@@ -89,6 +110,158 @@ def check_remote() -> dict[str, str]:
         "date": str(date),
         "url": str(url),
     }
+
+
+def compare_commits(base: str, head: str) -> dict:
+    """Vergleich base...head abfragen; liefert Status und geänderte Dateien (nur Metadaten)."""
+    if not _SHA_RE.match(str(base or "")) or not _SHA_RE.match(str(head or "")):
+        raise UpdateError("Ungültiger Commit-Hash für den Versionsvergleich.")
+    url = COMPARE_URL + urllib.parse.quote(base) + "..." + urllib.parse.quote(head)
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
+    )
+    try:
+        with _open_url(request, API_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise UpdateError(
+                f"Vergleich fehlgeschlagen: Commit {base[:7]} ist auf GitHub nicht bekannt. "
+                "Bitte das aktuelle Release-Archiv verwenden."
+            ) from exc
+        raise UpdateError(f"GitHub-Vergleich fehlgeschlagen: HTTP {exc.code} {exc.reason}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise UpdateError(
+            f"GitHub-Vergleich fehlgeschlagen. Bitte Internetverbindung prüfen. Details: {exc}"
+        ) from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise UpdateError("GitHub-Antwort konnte nicht gelesen werden (ungültiges JSON).") from exc
+
+    try:
+        status = str(payload["status"])
+        ahead_by = int(payload.get("ahead_by", 0))
+        behind_by = int(payload.get("behind_by", 0))
+        raw_files = payload.get("files") or []
+    except (KeyError, TypeError, ValueError) as exc:
+        raise UpdateError("Unerwartete Antwort von GitHub (Vergleichsdaten fehlen).") from exc
+    if status not in ("ahead", "behind", "diverged", "identical"):
+        raise UpdateError(f"Unerwarteter Vergleichsstatus von GitHub: {status!r}")
+    files: list[dict] = []
+    for item in raw_files:
+        if isinstance(item, dict) and isinstance(item.get("filename"), str):
+            files.append({
+                "filename": item["filename"],
+                "status": str(item.get("status") or ""),
+                "previous_filename": str(item.get("previous_filename") or ""),
+            })
+    return {"status": status, "ahead_by": ahead_by, "behind_by": behind_by, "files": files}
+
+
+def _valid_rel_path(rel: str) -> bool:
+    if not rel or rel.startswith(("/", "\\")) or "\\" in rel or ":" in rel:
+        return False
+    return all(part not in ("", ".", "..") for part in rel.split("/"))
+
+
+def plan_file_changes(root: Path, files: list[dict]) -> tuple[list[str], list[str]]:
+    """Aus dem Commit-Vergleich die zu ladenden und zu löschenden verwalteten Dateien bestimmen."""
+    root = Path(root)
+    downloads: list[str] = []
+    removals: list[str] = []
+    for item in files or []:
+        filename = str(item.get("filename") or "")
+        previous = str(item.get("previous_filename") or "")
+        status = str(item.get("status") or "")
+        if filename and not _valid_rel_path(filename):
+            raise UpdateError(f"Unsicherer Dateipfad im Update: {filename!r}")
+        if previous and not _valid_rel_path(previous):
+            raise UpdateError(f"Unsicherer Dateipfad im Update: {previous!r}")
+        if status == "removed":
+            if _is_managed(filename) and not _is_cache_file(filename):
+                removals.append(filename)
+            continue
+        if status == "renamed" and previous and _is_managed(previous) and not _is_cache_file(previous):
+            removals.append(previous)
+        if not _is_managed(filename) or _is_cache_file(filename):
+            continue
+        if filename == "config/config.yaml" and (root / filename).exists():
+            continue  # Benutzereinstellungen nie überschreiben
+        downloads.append(filename)
+    # Duplikate entfernen und Reihenfolge stabil halten
+    downloads = list(dict.fromkeys(downloads))
+    removals = [path for path in dict.fromkeys(removals) if path not in downloads]
+    return downloads, removals
+
+
+def download_file(rel: str, sha: str, dest: Path) -> None:
+    """Eine einzelne Datei des Ziel-Commits herunterladen (raw.githubusercontent.com)."""
+    if not _valid_rel_path(rel):
+        raise UpdateError(f"Unsicherer Dateipfad im Update: {rel!r}")
+    url = RAW_URL + urllib.parse.quote(sha, safe="") + "/" + urllib.parse.quote(rel, safe="/")
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        dest = Path(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with _open_url(request, DOWNLOAD_TIMEOUT) as response, open(dest, "wb") as out:
+            shutil.copyfileobj(response, out, length=64 * 1024)
+    except urllib.error.HTTPError as exc:
+        raise UpdateError(f"Download von {rel} fehlgeschlagen: HTTP {exc.code} {exc.reason}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise UpdateError(f"Download von {rel} fehlgeschlagen. Bitte Internetverbindung prüfen. Details: {exc}") from exc
+
+
+def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None) -> tuple[int, int, int]:
+    """Nur geänderte verwaltete Dateien herunterladen und anwenden.
+
+    Liefert (heruntergeladene Dateien, gelöschte Dateien, geladene Bytes).
+    Unveränderte Dateien werden weder geladen noch angefasst; erst nach
+    erfolgreichem Download aller Dateien wird etwas ersetzt.
+    """
+    root = Path(root)
+    sha = str(sha).strip()
+    if not _SHA_RE.match(sha):
+        raise UpdateError("Kein gültiger Commit-Hash angegeben.")
+    fetch = downloader or download_file
+    downloads, removals = plan_file_changes(root, files)
+    if not downloads and not removals:
+        _write_marker(root, sha)
+        return 0, 0, 0
+    staging = root / "cache" / f"update-{os.getpid()}"
+    total_bytes = 0
+    try:
+        if staging.exists():
+            shutil.rmtree(staging)
+        staging.mkdir(parents=True, exist_ok=True)
+        for rel in downloads:
+            dest = staging.joinpath(*rel.split("/"))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fetch(rel, sha, dest)
+            total_bytes += dest.stat().st_size if dest.is_file() else 0
+        removed = 0
+        for rel in removals:
+            if rel == "config/config.yaml":
+                continue
+            target = root.joinpath(*rel.split("/"))
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+                removed += 1
+        installed = 0
+        for rel in downloads:
+            target = root.joinpath(*rel.split("/"))
+            if rel == "config/config.yaml" and target.exists():
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _replace_file(staging.joinpath(*rel.split("/")), target)
+            installed += 1
+        _write_marker(root, sha)
+        return installed, removed, total_bytes
+    except UpdateError:
+        raise
+    except (OSError, shutil.Error) as exc:
+        raise UpdateError(f"Update fehlgeschlagen: {exc}") from exc
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def download_archive(dest: Path) -> Path:
@@ -301,12 +474,52 @@ def main(argv: list[str] | None = None) -> int:
 
     sha = remote["sha"]
     if local is None:
-        print("[RealTTS-Update] Kein lokaler Update-Marker (.realtts-commit) vorhanden - lokale Version unbekannt.")
-    if local is not None and local.lower() == sha.lower():
+        print("[RealTTS-Update] Fehler: Kein lokaler Update-Marker (.realtts-commit) vorhanden.")
+        print("Ohne Marker ist nicht feststellbar, welche Dateien neuer sind – es wird nichts geladen.")
+        print("Bitte einmalig das aktuelle Release-Archiv verwenden (enthält den Marker).")
+        return 1
+    if local.lower() == sha.lower():
+        print(f"Bereits aktuell (Commit {_short(sha)}).")
+        return 0
+    if not _SHA_RE.match(local):
+        print(f"[RealTTS-Update] Fehler: Ungültiger lokaler Update-Marker: {local!r}")
+        return 1
+
+    try:
+        comparison = compare_commits(local, sha)
+    except UpdateError as exc:
+        print(f"[RealTTS-Update] Fehler: {exc}")
+        return 1
+    status = comparison["status"]
+    if status == "behind":
+        print(f"Lokaler Stand ({_short(local)}) ist neuer als GitHub ({_short(sha)}) – kein Update geladen.")
+        return 0
+    if status == "diverged":
+        print(f"Lokaler Stand ({_short(local)}) und GitHub ({_short(sha)}) sind auseinandergelaufen.")
+        print("Automatisches Update abgebrochen – es wurden keine Dateien geladen oder überschrieben.")
+        return 1
+    if status == "identical":
         print(f"Bereits aktuell (Commit {_short(sha)}).")
         return 0
 
+    try:
+        downloads, removals = plan_file_changes(ROOT, comparison["files"])
+    except UpdateError as exc:
+        print(f"[RealTTS-Update] Fehler: {exc}")
+        return 1
+
     _print_remote(remote, local)
+    changed_count = len(downloads) + len(removals)
+    if not changed_count:
+        print("Keine relevanten Dateien geändert – kein Download nötig.")
+    else:
+        print(f"Geänderte Dateien: {len(downloads)} zum Laden, {len(removals)} zum Entfernen")
+        for rel in downloads[:12]:
+            print(f"  + {rel}")
+        if len(downloads) > 12:
+            print(f"  … und {len(downloads) - 12} weitere")
+        for rel in removals[:12]:
+            print(f"  - {rel}")
 
     if args.check:
         print("Nur Prüfung (--check): Es wurde nichts installiert.")
@@ -323,29 +536,16 @@ def main(argv: list[str] | None = None) -> int:
             print("Update abgebrochen.")
             return 0
 
-    zip_path: Path | None = None
     try:
-        cache_dir = ROOT / "cache"
-        try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise UpdateError(f"Cache-Ordner konnte nicht erstellt werden: {exc}") from exc
-        zip_path = cache_dir / f"update-{os.getpid()}.zip"
-        print("Lade Quellarchiv herunter ...")
-        download_archive(zip_path)
-        print("Installiere Update ...")
-        installed = apply_archive(ROOT, zip_path, sha)
+        installed, removed, total_bytes = apply_file_changes(ROOT, comparison["files"], sha)
     except UpdateError as exc:
         print(f"[RealTTS-Update] Fehler: {exc}")
         return 1
-    finally:
-        if zip_path is not None:
-            try:
-                zip_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
-    print(f"{installed} Datei(en) aktualisiert.")
+    if installed == 0 and removed == 0 and total_bytes == 0:
+        print("Keine Dateien geändert.")
+    else:
+        print(f"{installed} Datei(en) geladen ({total_bytes / 1024:.1f} KB), {removed} Datei(en) entfernt.")
     print(f"Update auf Commit {_short(sha)} abgeschlossen.")
     print("RealTTS Portable kann jetzt wieder über Start.bat gestartet werden.")
     return 0

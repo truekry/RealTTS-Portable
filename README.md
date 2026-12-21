@@ -57,10 +57,11 @@ No system Python installation is required; `Start.bat` uses the bundled `python_
 
 Close RealTTS Portable, then double-click `Update.bat` (or run `Update.bat --check` to only check without installing, or `Update.bat --yes` to install without prompting).
 
-- Queries the latest commit on `main` of `https://github.com/truekry/RealTTS-Portable` and compares it with the local `.realtts-commit` marker.
-- If newer, downloads the source archive and updates `app/`, `bin/`, `tests/`, `config/models.json`, `README.md`, `Start.bat`, and `LICENSE`.
+- Queries the latest commit on `main` of `https://github.com/truekry/RealTTS-Portable` and compares it with the local `.realtts-commit` marker via the GitHub compare API.
+- **Strictly newer only:** updates are installed only when GitHub `main` is a newer descendant of the local commit (`status: ahead`). If the remote is the same, older (`behind`), or history diverged, or the marker is missing/invalid, nothing is downloaded and no files are overwritten.
+- **Minimal download:** only files changed between the local commit and the remote commit that are part of the managed source scope (`app/`, `bin/`, `tests/`, `config/models.json`, `README.md`, `Start.bat`, `LICENSE`) are downloaded individually from `raw.githubusercontent.com`. Unchanged files are never downloaded, removed upstream files are deleted, and all downloads are staged before any file is replaced.
 - Preserves `config/config.yaml`, `config/settings.json`, `config/access_token.txt`, `voices/`, `models/`, `logs/`, `cache/`, `python_embeded/`, and `.git/`.
-- Requires an internet connection; `--check` never modifies files.
+- Requires an internet connection; `--check` only reports the remote commit and the list of changed managed files and never modifies files.
 
 ### Server mode (LAN)
 

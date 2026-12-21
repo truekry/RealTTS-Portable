@@ -231,57 +231,165 @@ class UpdaterTests(unittest.TestCase):
             code = update.main(argv)
         return code, out.getvalue()
 
-    def test_main_check_never_installs(self) -> None:
+    def test_main_check_without_marker_refuses(self) -> None:
         with mock.patch.object(update, "check_remote", return_value=REMOTE), \
-                mock.patch.object(update, "download_archive") as download:
+                mock.patch.object(update, "compare_commits") as compare, \
+                mock.patch.object(update, "download_file") as download:
             code, out = self._run_main(["--check"])
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)
+        compare.assert_not_called()
         download.assert_not_called()
         self.assertIn("Kein lokaler Update-Marker", out)
-        self.assertIn("Update verfügbar", out)
-        self.assertIn("Testupdate", out)
-        self.assertIn("--check", out)
+        self.assertIn("nichts geladen", out)
         self.assertEqual((self.root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
-        self.assertFalse((self.root / ".realtts-commit").exists())
 
     def test_main_already_current(self) -> None:
         _write(self.root / ".realtts-commit", SHA + "\n")
         with mock.patch.object(update, "check_remote", return_value=REMOTE), \
-                mock.patch.object(update, "download_archive") as download:
+                mock.patch.object(update, "compare_commits") as compare, \
+                mock.patch.object(update, "download_file") as download:
             code, out = self._run_main(["--check"])
         self.assertEqual(code, 0)
+        compare.assert_not_called()
         download.assert_not_called()
         self.assertIn(f"Bereits aktuell (Commit {SHA[:7]}).", out)
         self.assertNotIn("Update verfügbar", out)
 
     def test_main_declined_prompt(self) -> None:
+        local = "a" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
         with mock.patch.object(update, "check_remote", return_value=REMOTE), \
-                mock.patch.object(update, "download_archive") as download, \
+                mock.patch.object(update, "compare_commits", return_value={"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": [
+                    {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
+                ]}), \
+                mock.patch.object(update, "download_file") as download, \
                 mock.patch("builtins.input", return_value="n") as prompt:
             code, out = self._run_main([])
         self.assertEqual(code, 0)
         prompt.assert_called_once_with("Update installieren? [j/N] ")
         download.assert_not_called()
         self.assertIn("Update abgebrochen.", out)
-        self.assertFalse((self.root / ".realtts-commit").exists())
+        self.assertEqual((self.root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
 
-    def test_main_yes_installs_update(self) -> None:
-        def fake_download(dest: Path) -> Path:
+    def test_main_yes_downloads_only_newer_changed_files(self) -> None:
+        local = "a" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+        _write(self.root / "tests/x.py", "# unverändert\n")
+        files = [
+            {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
+            {"filename": "app/new_file.py", "status": "added", "previous_filename": ""},
+            {"filename": "app/old_stale.py", "status": "removed", "previous_filename": ""},
+            {"filename": "bin/runtime.txt", "status": "modified", "previous_filename": ""},
+            {"filename": "tests/old_stale.py", "status": "removed", "previous_filename": ""},
+            # tests/x.py steht absichtlich nicht in der Änderungsliste und bleibt unangetastet
+            {"filename": "config/config.yaml", "status": "modified", "previous_filename": ""},
+            {"filename": "config/models.json", "status": "modified", "previous_filename": ""},
+            {"filename": "extra/not_managed.txt", "status": "modified", "previous_filename": ""},
+            {"filename": "README.md", "status": "modified", "previous_filename": ""},
+            {"filename": "app/__pycache__/x.pyc", "status": "modified", "previous_filename": ""},
+        ]
+        downloaded: list[str] = []
+
+        def fake_download(rel: str, sha: str, dest: Path) -> None:
+            downloaded.append(rel)
+            self.assertEqual(sha, SHA)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(self.archive, dest)
-            return dest
+            dest.write_text("NEU: " + rel, encoding="utf-8")
 
+        comparison = {"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": files}
         with mock.patch.object(update, "check_remote", return_value=REMOTE), \
-                mock.patch.object(update, "download_archive", side_effect=fake_download), \
+                mock.patch.object(update, "compare_commits", return_value=comparison), \
+                mock.patch.object(update, "download_file", side_effect=fake_download), \
                 mock.patch("builtins.input", side_effect=AssertionError("keine Rückfrage erwartet")):
             code, out = self._run_main(["--yes"])
         self.assertEqual(code, 0)
         self.assertIn(f"Update auf Commit {SHA[:7]} abgeschlossen.", out)
         self.assertIn("Start.bat", out)
-        self.assertEqual((self.root / "app/main.py").read_text(encoding="utf-8"), ARCHIVE_FILES["app/main.py"])
+        self.assertEqual(
+            set(downloaded),
+            {"app/main.py", "app/new_file.py", "bin/runtime.txt", "config/models.json", "README.md"},
+        )
+        self.assertEqual((self.root / "app/new_file.py").read_text(encoding="utf-8"), "NEU: app/new_file.py")
         self.assertFalse((self.root / "app/old_stale.py").exists())
+        self.assertFalse((self.root / "tests/old_stale.py").exists())
+        self.assertFalse((self.root / "extra").exists())
+        self.assertEqual((self.root / "tests/x.py").read_text(encoding="utf-8"), "# unverändert\n")
         self.assertEqual((self.root / "config/config.yaml").read_text(encoding="utf-8"), "port: 1234 # benutzerdefiniert\n")
         self.assertEqual((self.root / ".realtts-commit").read_text(encoding="utf-8").strip(), SHA)
+        self.assertEqual(list((self.root / "cache").glob("update-*")), [])
+
+    def test_main_refuses_older_remote(self) -> None:
+        local = "c" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+        with mock.patch.object(update, "check_remote", return_value=REMOTE), \
+                mock.patch.object(update, "compare_commits", return_value={"status": "behind", "ahead_by": 0, "behind_by": 2, "files": []}), \
+                mock.patch.object(update, "download_file") as download:
+            code, out = self._run_main(["--yes"])
+        self.assertEqual(code, 0)
+        download.assert_not_called()
+        self.assertIn("neuer als GitHub", out)
+        self.assertEqual((self.root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+        self.assertEqual((self.root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
+
+    def test_main_refuses_diverged_history(self) -> None:
+        local = "d" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+        with mock.patch.object(update, "check_remote", return_value=REMOTE), \
+                mock.patch.object(update, "compare_commits", return_value={"status": "diverged", "ahead_by": 1, "behind_by": 1, "files": [
+                    {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
+                ]}), \
+                mock.patch.object(update, "download_file") as download:
+            code, out = self._run_main(["--yes"])
+        self.assertEqual(code, 1)
+        download.assert_not_called()
+        self.assertIn("auseinandergelaufen", out)
+        self.assertEqual((self.root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+
+    def test_compare_commits_parses_and_sends_headers(self) -> None:
+        local = "a" * 40
+        payload = {
+            "status": "ahead", "ahead_by": 1, "behind_by": 0,
+            "files": [{"filename": "app/main.py", "status": "modified", "previous_filename": ""}],
+        }
+        with mock.patch("urllib.request.urlopen", return_value=_Resp(json.dumps(payload).encode())) as urlopen:
+            comp = update.compare_commits(local, SHA)
+        self.assertEqual(comp["status"], "ahead")
+        self.assertEqual(comp["files"], [{"filename": "app/main.py", "status": "modified", "previous_filename": ""}])
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, update.COMPARE_URL + local + "..." + SHA)
+        self.assertEqual(request.get_header("User-agent"), "RealTTS-Portable-Updater")
+
+    def test_plan_file_changes_renames_and_safety(self) -> None:
+        downloads, removals = update.plan_file_changes(self.root, [
+            {"filename": "app/neu.py", "status": "renamed", "previous_filename": "app/alt.py"},
+            {"filename": "config/config.yaml", "status": "modified", "previous_filename": ""},
+        ])
+        self.assertEqual(downloads, ["app/neu.py"])
+        self.assertEqual(removals, ["app/alt.py"])
+        with self.assertRaises(update.UpdateError):
+            update.plan_file_changes(self.root, [{"filename": "../evil.py", "status": "modified", "previous_filename": ""}])
+
+    def test_apply_file_changes_failure_keeps_original(self) -> None:
+        local = "a" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+        calls = []
+
+        def failing(rel: str, sha: str, dest: Path) -> None:
+            calls.append(rel)
+            if len(calls) == 2:
+                raise update.UpdateError("Netzwerk weg")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text("NEU", encoding="utf-8")
+
+        files = [
+            {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
+            {"filename": "README.md", "status": "modified", "previous_filename": ""},
+        ]
+        with self.assertRaises(update.UpdateError):
+            update.apply_file_changes(self.root, files, SHA, downloader=failing)
+        self.assertEqual((self.root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+        self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), "# Alt\n")
+        self.assertEqual((self.root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
         self.assertEqual(list((self.root / "cache").glob("update-*")), [])
 
     def test_main_network_error_has_no_traceback(self) -> None:
