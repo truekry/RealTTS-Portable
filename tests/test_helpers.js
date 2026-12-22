@@ -1274,15 +1274,88 @@ test("static UI exposes icon transport, mode switch and files tab without audiob
   assert.equal(css.includes(".chapter-card"), false);
 
   const readStart = html.indexOf('id="tab-read"');
+  const modelsStart = html.indexOf('id="tab-models"');
   const voicesStart = html.indexOf('id="tab-voices"');
   const settingsStart = html.indexOf('id="tab-settings"');
   const advancedIndex = html.indexOf('id="advancedPanel"');
-  assert.ok(readStart > 0 && voicesStart > readStart && settingsStart > voicesStart && advancedIndex > settingsStart,
-    "advancedPanel must live inside #tab-settings after #tab-read");
-  assert.equal(html.slice(readStart, voicesStart).includes("advancedPanel"), false,
-    "advancedPanel must not remain in the Read tab");
+  const storageNoteIndex = html.indexOf('data-i18n="settings.storageNote"');
+  assert.ok(readStart > 0 && modelsStart > readStart && voicesStart > modelsStart && settingsStart > voicesStart,
+    "tab panels must be ordered read, models, voices, settings");
+  assert.ok(advancedIndex > settingsStart && advancedIndex > storageNoteIndex,
+    "advancedPanel must live inside #tab-settings after the storage note");
   assert.ok(html.slice(settingsStart).includes('id="advancedPanel"'),
     "advancedPanel missing from the Settings tab");
+  assert.equal(html.slice(readStart, modelsStart).includes("advancedPanel"), false,
+    "advancedPanel must not remain in the Read tab");
+  assert.ok(html.includes('<section id="advancedPanel" class="advanced-panel settings-section" hidden>'),
+    "advancedPanel must be a normal section");
+  assert.equal(html.includes("<details"), false, "index.html must not contain <details>");
+  assert.equal(html.includes("<summary"), false, "index.html must not contain <summary>");
+  const advancedSlice = html.slice(advancedIndex, html.indexOf("</section>", html.indexOf("advanced.hint")));
+  assert.equal(advancedSlice.includes("advancedPanel") && advancedSlice.includes("advancedControls"), true);
+  assert.ok(html.slice(advancedIndex).includes("</section>") && !html.slice(advancedIndex).includes("<details"),
+    "advancedPanel section must not wrap a details element");
+  assert.equal(css.includes(".advanced-panel summary"), false, "CSS still styles .advanced-panel summary");
+  assert.equal(/\.advanced-panel\s*\{[^}]*dashed/.test(css), false, "advanced-panel must not use dashed box look");
+  assert.equal(html.includes('id="tab-settings"') && html.indexOf('id="advancedPanel"') > html.indexOf('data-i18n="settings.storageNote"'),
+    true, "advancedPanel must sit at the end of the Settings card");
+
+  const readSlice = html.slice(readStart, modelsStart);
+  for (const marker of ["modelList", "modelSearch", "librarySummary", "sidebar", "<aside"]) {
+    assert.equal(readSlice.includes(marker), false, `Read tab still contains model library marker ${marker}`);
+  }
+  assert.ok(readSlice.includes('id="activeModelSelect"'), "activeModelSelect missing from Read tab");
+  assert.equal(html.includes("activeModelName"), false, "activeModelName must be removed");
+  assert.equal(app.includes("activeModelName"), false, "app.js still references activeModelName");
+
+  const readBtnIndex = html.indexOf('id="tabBtnRead"');
+  const modelsBtnIndex = html.indexOf('id="tabBtnModels"');
+  const voicesBtnIndex = html.indexOf('id="tabBtnVoices"');
+  assert.ok(readBtnIndex > 0 && modelsBtnIndex > readBtnIndex && voicesBtnIndex > modelsBtnIndex,
+    "tabBtnModels must sit directly after tabBtnRead and before tabBtnVoices");
+  assert.equal(html.slice(html.indexOf("</button>", readBtnIndex), html.lastIndexOf("<button", modelsBtnIndex)).includes('role="tab"'), false,
+    "no other tab button may sit between tabBtnRead and tabBtnModels");
+  assert.ok(html.includes('id="tabBtnModels"') && html.includes('data-tab="models"')
+    && html.includes('aria-controls="tab-models"'), "Model Library tab button attributes missing");
+  const modelsSlice = html.slice(modelsStart, voicesStart);
+  for (const id of ["modelList", "modelSearch", "librarySummary", "taskBox", "downloadBtn", "activateBtn", "verifyBtn", "deleteBtn", "modelInfoBtn"]) {
+    assert.ok(modelsSlice.includes(`id="${id}"`), `#tab-models missing ${id}`);
+  }
+  const filterChips = [...modelsSlice.matchAll(/data-filter="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(filterChips, ["all", "installed", "cpu", "gpu"], "filter chips must be all/installed/cpu/gpu");
+  assert.equal(modelsSlice.includes("detailToggle") || modelsSlice.includes('id="modelDetail"'), false,
+    "old inline detail toggle must be gone");
+  assert.ok(html.includes('id="modelInfoDialog"') && html.includes('id="modelInfoCloseBtn"')
+    && html.includes('id="modelInfoTitle"') && html.includes('id="modelInfoBody"'),
+    "model info dialog missing");
+  assert.equal(html.includes("detailToggle") || html.includes('id="modelDetail"'), false,
+    "old inline detail toggle markup must be removed");
+  assert.equal(app.includes("detailToggle") || app.includes("detailsOpen") || app.includes("applyDetailVisibility"),
+    false, "app.js still references old inline detail toggle");
+  assert.ok(app.includes("modelInfoDialog") && app.includes("modelInfoBtn") && app.includes("modelInfoCloseBtn"),
+    "app.js missing model info dialog wiring");
+  assert.ok(html.includes('id="activeModelSelect"') && modelsSlice.includes("id=\"modelList\""));
+
+  const renderAdvancedSlice = app.slice(app.indexOf("function renderAdvancedPanel()"));
+  const renderAdvancedEnd = renderAdvancedSlice.indexOf("\n  }");
+  const renderAdvancedBody = renderAdvancedSlice.slice(0, renderAdvancedEnd > 0 ? renderAdvancedEnd : 2000);
+  assert.ok(renderAdvancedBody.includes("loaded_model"), "renderAdvancedPanel must use loaded_model");
+  assert.ok(renderAdvancedBody.includes("generationCapabilitiesFor") && renderAdvancedBody.includes("visibleAdvancedControls"),
+    "renderAdvancedPanel must check generation capabilities of the loaded model");
+  assert.equal(renderAdvancedBody.includes("active_model"), false,
+    "renderAdvancedPanel must not rely on active_model alone");
+
+  for (const key of ["nav.read", "nav.models", "filter.cpu", "filter.gpu"]) {
+    assert.ok(app.includes(`"${key}"`), `missing i18n key ${key}`);
+  }
+  assert.ok(app.includes('"nav.read": "Read"') && app.includes('"nav.read": "Vorlesen"'),
+    "nav.read must be EN Read / DE Vorlesen");
+  assert.ok(app.includes('"nav.models": "Model Library"') && app.includes('"nav.models": "Modellbibliothek"'),
+    "nav.models i18n missing");
+  assert.ok(app.includes('"filter.cpu": "CPU"') && app.includes('"filter.gpu": "GPU"'),
+    "filter.cpu/gpu i18n missing");
+  assert.equal(app.includes('"filter.piper"') || app.includes('"filter.cloning"'),
+    false, "old piper/cloning filter keys must be removed");
 
   assert.equal(html.includes("modeSelect"), false);
   assert.equal(app.includes("modeSelect"), false);

@@ -32,7 +32,8 @@
       "auth.login": "Sign in",
       "brand.sub": "Natural reading – local, offline, no account",
       "header.shutdown": "Quit",
-      "nav.read": "Read aloud",
+      "nav.read": "Read",
+      "nav.models": "Model Library",
       "nav.voices": "Clone & Design",
       "nav.pronunciation": "Pronunciation Dictionary",
       "nav.files": "Files",
@@ -47,9 +48,8 @@
       "library.empty": "No models match the search/filter. Adjust the search or filter.",
       "filter.all": "All",
       "filter.installed": "Installed",
-      "filter.gpu": "GPU (Qwen/OmniVoice)",
-      "filter.piper": "Piper (CPU)",
-      "filter.cloning": "Voice Cloning",
+      "filter.cpu": "CPU",
+      "filter.gpu": "GPU",
       "badge.active": "active",
       "badge.installed": "installed",
       "badge.partial": "partially loaded",
@@ -61,14 +61,13 @@
       "model.cancel": "Cancel download",
       "model.download": "Download",
       "model.activate": "Load as active",
+      "model.info": "Info",
+      "model.infoClose": "Close",
       "model.verify": "Verify",
       "model.repair": "Repair (download again)",
       "model.delete": "Delete",
       "model.activeBtn": "Active model",
       "model.loadBtn": "Load model",
-      "model.detailNone": "No model selected.",
-      "detail.show": "Show details & license",
-      "detail.hide": "Hide details & license",
       "detail.languages": "Languages",
       "detail.size": "Size",
       "detail.features": "Features",
@@ -90,8 +89,8 @@
       "verify.ok": "Integrity check: all files OK (SHA-256 matches).",
       "verify.failed": "Integrity check failed: {details}",
       "reader.active": "Active model",
-      "reader.noModel": "No active model",
-      "reader.noModelState": "No model active – download and activate a model on the left.",
+      "reader.noModel": "No model loaded",
+      "reader.noModelState": "Select a model in the Active model dropdown or in the Model Library.",
       "reader.notInstalledState": "The active model is not installed – please download it.",
       "reader.ready": "Ready.",
       "state.paused": "Paused",
@@ -341,6 +340,7 @@
       "brand.sub": "Natürliches Vorlesen – lokal, offline, ohne Konto",
       "header.shutdown": "Beenden",
       "nav.read": "Vorlesen",
+      "nav.models": "Modellbibliothek",
       "nav.voices": "Klonen & Design",
       "nav.pronunciation": "Phonetisches Wörterbuch",
       "nav.files": "Dateien",
@@ -355,9 +355,8 @@
       "library.empty": "Keine Modelle für Suche/Filter gefunden. Suchbegriff oder Filter anpassen.",
       "filter.all": "Alle",
       "filter.installed": "Installiert",
-      "filter.gpu": "GPU (Qwen/OmniVoice)",
-      "filter.piper": "Piper (CPU)",
-      "filter.cloning": "Voice Cloning",
+      "filter.cpu": "CPU",
+      "filter.gpu": "GPU",
       "badge.active": "aktiv",
       "badge.installed": "installiert",
       "badge.partial": "teilweise geladen",
@@ -369,14 +368,13 @@
       "model.cancel": "Download abbrechen",
       "model.download": "Herunterladen",
       "model.activate": "Als aktiv laden",
+      "model.info": "Info",
+      "model.infoClose": "Schließen",
       "model.verify": "Prüfen",
       "model.repair": "Reparieren (neu herunterladen)",
       "model.delete": "Löschen",
       "model.activeBtn": "Aktives Modell",
       "model.loadBtn": "Modell laden",
-      "model.detailNone": "Kein Modell ausgewählt.",
-      "detail.show": "Details & Lizenz anzeigen",
-      "detail.hide": "Details & Lizenz ausblenden",
       "detail.languages": "Sprachen",
       "detail.size": "Größe",
       "detail.features": "Eigenschaften",
@@ -398,8 +396,8 @@
       "verify.ok": "Integritätsprüfung: alle Dateien in Ordnung (SHA-256 stimmt).",
       "verify.failed": "Integritätsprüfung fehlgeschlagen: {details}",
       "reader.active": "Aktives Modell",
-      "reader.noModel": "Kein Modell aktiv",
-      "reader.noModelState": "Kein Modell aktiv – bitte links ein Modell herunterladen und aktivieren.",
+      "reader.noModel": "Kein Modell geladen",
+      "reader.noModelState": "Bitte im Dropdown „Aktives Modell“ oder in der Modellbibliothek ein Modell auswählen.",
       "reader.notInstalledState": "Das aktive Modell ist nicht installiert – bitte herunterladen.",
       "reader.ready": "Bereit.",
       "state.paused": "Pausiert",
@@ -774,7 +772,8 @@
     activeModelRendered: null,
     voicesSig: "",
     modelListSig: "",
-    modelDetailSig: "",
+    modelInfoSig: "",
+    activeSelectSig: "",
     cloneSig: "",
     designSig: "",
     dismissedError: "",
@@ -786,7 +785,6 @@
     uploadText: "",
     shutdown: false,
     loadRetries: 0,
-    detailsOpen: false,
     prebuffer: true,
     bufferSeconds: 4,
     pronSig: "",
@@ -813,7 +811,6 @@
     filesReloadPending: false,
   };
   const filePlayer = { audio: null, url: "", id: "", token: 0 };
-  try { ui.detailsOpen = localStorage.getItem("realtts-details-open") === "1"; } catch (err) { ui.detailsOpen = false; }
   try { ui.prebuffer = localStorage.getItem("realtts-prebuffer") !== "0"; } catch (err) { ui.prebuffer = true; }
   try {
     const storedBuffer = Number(localStorage.getItem("realtts-buffer-seconds"));
@@ -821,7 +818,7 @@
   } catch (err) { ui.bufferSeconds = 4; }
   try {
     const storedTab = localStorage.getItem("realtts-tab");
-    if (storedTab === "read" || storedTab === "voices" || storedTab === "pronunciation" || storedTab === "files" || storedTab === "settings") ui.tab = storedTab;
+    if (storedTab === "read" || storedTab === "models" || storedTab === "voices" || storedTab === "pronunciation" || storedTab === "files" || storedTab === "settings") ui.tab = storedTab;
   } catch (err) { /* ignore */ }
   try { ui.playbackMode = playbackMode(localStorage.getItem(MODE_KEY)); } catch (err) { ui.playbackMode = "live"; }
   try { ui.pauses = parseStoredPauseSettings(localStorage.getItem(PAUSE_KEY)); } catch (err) {
@@ -1178,9 +1175,8 @@
   function modelMatches(model, filter, query) {
     const caps = model.capabilities || {};
     if (filter === "installed" && !model.installed) return false;
-    if (filter === "gpu" && model.engine !== "qwen" && model.engine !== "omnivoice") return false;
-    if (filter === "piper" && model.engine !== "piper") return false;
-    if (filter === "cloning" && !caps.voice_cloning) return false;
+    if (filter === "gpu" && !(caps.gpu || model.engine === "qwen" || model.engine === "omnivoice")) return false;
+    if (filter === "cpu" && !(!caps.gpu || model.engine === "piper")) return false;
     if (query) {
       const snap = ui.snapshot || {};
       const globalDe = snap.language_labels || {};
@@ -1302,63 +1298,22 @@
   function renderSelectedModel() {
     const snap = ui.snapshot;
     const model = selectedModel();
-    const detail = $("modelDetail");
     const downloadBtn = $("downloadBtn");
     const activateBtn = $("activateBtn");
+    const infoBtn = $("modelInfoBtn");
     const verifyBtn = $("verifyBtn");
     const deleteBtn = $("deleteBtn");
     const repairBtn = $("repairBtn");
     const taskBox = $("taskBox");
     const verifyNote = $("verifyNote");
     if (!model) {
-      const emptySig = `none|${UI_LANG}`;
-      if (ui.modelDetailSig !== emptySig) {
-        ui.modelDetailSig = emptySig;
-        detail.replaceChildren(el("p", { text: t("model.detailNone") }));
-      }
-      $("detailToggle").hidden = true;
-      detail.hidden = true;
-      for (const b of [downloadBtn, activateBtn, verifyBtn, deleteBtn, repairBtn]) b.hidden = true;
+      for (const b of [downloadBtn, activateBtn, infoBtn, verifyBtn, deleteBtn, repairBtn]) b.hidden = true;
       taskBox.hidden = !snap.task;
       verifyNote.hidden = true;
       return;
     }
-    $("detailToggle").hidden = false;
-    applyDetailVisibility();
-    // Rebuild the license/details DOM only when its content changed (keeps text selection).
-    const detailSig = modelDetailSignature(model, snap, UI_LANG);
-    if (detailSig !== ui.modelDetailSig) {
-      ui.modelDetailSig = detailSig;
-      const caps = model.capabilities || {};
-      const features = [];
-      features.push(caps.gpu ? t("feat.gpu") : t("feat.cpu"));
-      features.push(caps.streaming === "chunked" ? t("feat.chunked") : t("feat.sentence"));
-      if (caps.speed_control) features.push(t("feat.speed"));
-      if (caps.voice_cloning) features.push(t("feat.cloning"));
-      if (caps.voice_design) features.push(t("feat.design"));
-      if (caps.instruction_control) features.push(t("feat.style"));
-      const sizeText = `${formatBytes(model.size)}${model.installed ? "" : model.have > 0 ? ` ${t("detail.loaded", { size: formatBytes(model.have) })}` : ""}`;
-      const licenseNote = (UI_LANG === "en" && model.license_note_en) || model.license_note;
-      const requiresNotes = (UI_LANG === "en" && model.requires?.notes_en) || model.requires?.notes;
-      const rows = [
-        [t("detail.languages"), modelLanguageLabels(model).join(", ") || (model.language_labels || []).join(", ")],
-        [t("detail.size"), sizeText],
-        [t("detail.features"), features.join(" · ")],
-        [t("detail.license"), model.license],
-        [t("detail.note"), licenseNote],
-        [t("detail.requires"), requiresNotes || "–"],
-        [t("detail.source"), `${model.source} (Revision ${String(model.revision || "").slice(0, 12)}…)`],
-      ];
-      const dl = el("dl", { class: "detail-grid" });
-      for (const [k, v] of rows) {
-        dl.append(el("dt", { text: k }), el("dd", { text: v || "–" }));
-      }
-      detail.replaceChildren(
-        el("h3", { text: modelName(model) }),
-        el("p", { class: "detail-desc", text: modelDescription(model) }),
-        dl,
-      );
-    }
+    infoBtn.hidden = false;
+    infoBtn.disabled = false;
 
     const idle = snap.state === "idle";
     const taskActive = !!snap.task_active || !!snap.task;
@@ -1419,33 +1374,90 @@
     }
   }
 
-  function applyDetailVisibility() {
-    const open = !!ui.detailsOpen;
-    const detail = $("modelDetail");
-    const toggle = $("detailToggle");
-    if (detail) detail.hidden = !open;
-    if (toggle) {
-      toggle.setAttribute("aria-expanded", open ? "true" : "false");
-      $("detailToggleLabel").textContent = open ? t("detail.hide") : t("detail.show");
+  function fillModelInfo(model) {
+    const body = $("modelInfoBody");
+    const title = $("modelInfoTitle");
+    if (!body || !title || !model) return;
+    const snap = ui.snapshot;
+    const detailSig = modelDetailSignature(model, snap, UI_LANG);
+    if (detailSig === ui.modelInfoSig) return;
+    ui.modelInfoSig = detailSig;
+    title.textContent = modelName(model);
+    const caps = model.capabilities || {};
+    const features = [];
+    features.push(caps.gpu ? t("feat.gpu") : t("feat.cpu"));
+    features.push(caps.streaming === "chunked" ? t("feat.chunked") : t("feat.sentence"));
+    if (caps.speed_control) features.push(t("feat.speed"));
+    if (caps.voice_cloning) features.push(t("feat.cloning"));
+    if (caps.voice_design) features.push(t("feat.design"));
+    if (caps.instruction_control) features.push(t("feat.style"));
+    const sizeText = `${formatBytes(model.size)}${model.installed ? "" : model.have > 0 ? ` ${t("detail.loaded", { size: formatBytes(model.have) })}` : ""}`;
+    const licenseNote = (UI_LANG === "en" && model.license_note_en) || model.license_note;
+    const requiresNotes = (UI_LANG === "en" && model.requires?.notes_en) || model.requires?.notes;
+    const rows = [
+      [t("detail.languages"), modelLanguageLabels(model).join(", ") || (model.language_labels || []).join(", ")],
+      [t("detail.size"), sizeText],
+      [t("detail.features"), features.join(" · ")],
+      [t("detail.license"), model.license],
+      [t("detail.note"), licenseNote],
+      [t("detail.requires"), requiresNotes || "–"],
+      [t("detail.source"), `${model.source} (Revision ${String(model.revision || "").slice(0, 12)}…)`],
+    ];
+    const dl = el("dl", { class: "detail-grid" });
+    for (const [k, v] of rows) {
+      dl.append(el("dt", { text: k }), el("dd", { text: v || "–" }));
     }
+    body.replaceChildren(
+      el("p", { class: "detail-desc", text: modelDescription(model) }),
+      dl,
+    );
+  }
+
+  function openModelInfo() {
+    const model = selectedModel();
+    const dialog = $("modelInfoDialog");
+    if (!model || !dialog) return;
+    fillModelInfo(model);
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+  }
+
+  function closeModelInfo() {
+    const dialog = $("modelInfoDialog");
+    if (!dialog) return;
+    if (typeof dialog.close === "function") dialog.close();
+    else dialog.removeAttribute("open");
   }
 
   // ---------- active model / now card ----------
   function renderActive() {
     const snap = ui.snapshot;
     const model = activeModel();
-    const info = activeInfo();
-    const infoName = (UI_LANG === "en" && info && info.name_en) || "";
-    $("activeModelName").textContent = model ? (infoName || modelName(model)) : (infoName || t("reader.noModel"));
+    const select = $("activeModelSelect");
+    if (select) {
+      const installed = (snap.models || []).filter((m) => m.installed);
+      const optSig = JSON.stringify([UI_LANG, installed.map((m) => [m.id, modelName(m)])]);
+      if (optSig !== ui.activeSelectSig) {
+        ui.activeSelectSig = optSig;
+        select.replaceChildren(
+          el("option", { value: "", text: t("reader.noModel") }),
+          ...installed.map((m) => el("option", { value: m.id, text: modelName(m) })),
+        );
+      }
+      select.value = snap.loaded_model || "";
+      select.disabled = snap.state !== "idle" || !!snap.task_active || !!snap.task || !installed.length;
+    }
+    const loadedModel = snap.loaded_model ? (snap.models || []).find((m) => m.id === snap.loaded_model) : null;
     const badge = $("engineBadge");
-    if (model) {
+    if (loadedModel) {
       badge.hidden = false;
-      const gpuEngine = model.engine === "qwen" || model.engine === "omnivoice";
-      badge.textContent = model.engine === "qwen" ? "Qwen3-TTS · GPU"
-        : model.engine === "omnivoice" ? "OmniVoice · GPU" : "Piper · CPU";
+      const gpuEngine = loadedModel.engine === "qwen" || loadedModel.engine === "omnivoice";
+      badge.textContent = loadedModel.engine === "qwen" ? "Qwen3-TTS · GPU"
+        : loadedModel.engine === "omnivoice" ? "OmniVoice · GPU" : "Piper · CPU";
       badge.className = `badge ${gpuEngine ? "gpu" : "cpu"}`;
     } else {
       badge.hidden = true;
+      badge.textContent = "";
     }
     const dot = $("stateDot");
     let stateKey = snap.state;
@@ -1469,6 +1481,23 @@
     $("metricFirst").textContent = m && !m.cancelled ? formatSeconds(m.first_audio_seconds) : "–";
     $("metricTotal").textContent = m ? formatSeconds(m.total_seconds) : "–";
     $("metricAudio").textContent = m ? formatSeconds(m.audio_seconds) : "–";
+  }
+
+  async function onActiveModelChange() {
+    const select = $("activeModelSelect");
+    const modelId = select ? select.value : "";
+    if (!modelId) return;
+    const snap = ui.snapshot;
+    const model = snap && (snap.models || []).find((m) => m.id === modelId);
+    if (!snap || !model || !model.installed || snap.state !== "idle" || snap.task_active || snap.task) {
+      renderActive();
+      return;
+    }
+    select.disabled = true;
+    const result = await action("/api/models/activate", { model_id: modelId });
+    if (result) showToast(t("model.loadingToast", { name: modelName(model) }));
+    else await refreshState();
+    renderActive();
   }
 
   // ---------- controls: language / voice / instruct ----------
@@ -2008,7 +2037,8 @@
     populateDesignSelects();
     if (ui.snapshot) {
       ui.modelListSig = "";
-      ui.modelDetailSig = "";
+      ui.modelInfoSig = "";
+      ui.activeSelectSig = "";
       ui.cloneSig = "";
       ui.designSig = "";
       ui.voicesSig = "";
@@ -2024,7 +2054,6 @@
       renderPronunciation(ui.snapshot);
       setStatus(ui.snapshot.status_message || "");
       updateInstructExampleState(ui.snapshot.state === "idle");
-      applyDetailVisibility();
       renderFiles();
     } else {
       renderModeHint();
@@ -2722,7 +2751,7 @@
     renderPauseSummary();
   }
 
-  function currentModelId() { return (ui.snapshot && ui.snapshot.active_model) || null; }
+  function currentModelId() { return (ui.snapshot && ui.snapshot.loaded_model) || null; }
   function currentGenerationCaps() {
     const modelId = currentModelId();
     return modelId ? generationCapabilitiesFor(ui.snapshot, modelId) : {};
@@ -2784,9 +2813,10 @@
     const panel = $("advancedPanel");
     const host = $("advancedControls");
     if (!panel || !host) return;
-    const modelId = currentModelId();
-    const caps = currentGenerationCaps();
-    const controls = modelId ? visibleAdvancedControls(caps) : [];
+    const loadedId = (ui.snapshot && ui.snapshot.loaded_model) || null;
+    const caps = loadedId ? generationCapabilitiesFor(ui.snapshot, loadedId) : {};
+    const controls = loadedId ? visibleAdvancedControls(caps) : [];
+    const modelId = loadedId;
     if (!controls.length) {
       panel.hidden = true;
       host.replaceChildren();
@@ -3711,6 +3741,12 @@
   for (const chip of document.querySelectorAll(".chip")) {
     chip.addEventListener("click", () => { ui.filter = chip.dataset.filter; renderModels(); renderSelectedModel(); });
   }
+  $("activeModelSelect").addEventListener("change", onActiveModelChange);
+  $("modelInfoBtn").addEventListener("click", openModelInfo);
+  $("modelInfoCloseBtn").addEventListener("click", closeModelInfo);
+  $("modelInfoDialog").addEventListener("click", (event) => {
+    if (event.target === $("modelInfoDialog")) closeModelInfo();
+  });
   $("modelList").addEventListener("keydown", (event) => {
     const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
     if (!keys.includes(event.key)) return;
@@ -3725,11 +3761,6 @@
     else index = items.length - 1;
     selectModel(items[index].dataset.id, true);
   });
-  $("detailToggle").addEventListener("click", () => {
-    ui.detailsOpen = !ui.detailsOpen;
-    try { localStorage.setItem("realtts-details-open", ui.detailsOpen ? "1" : "0"); } catch (err) { /* ignore */ }
-    applyDetailVisibility();
-  });
   $("shutdownBtn").addEventListener("click", async () => {
     const ok = window.confirm(t("confirm.shutdown"));
     if (!ok) return;
@@ -3738,7 +3769,6 @@
     try { await api("/api/shutdown", {}); } catch (err) { /* server may close the connection */ }
     ui.shutdown = true;
     clearTimeout(ui.pollTimer);
-    $("activeModelName").textContent = t("shutdown.ended");
     $("stateText").textContent = t("shutdown.state");
     $("stateDot").dataset.state = "idle";
     setStatus(t("shutdown.status"));

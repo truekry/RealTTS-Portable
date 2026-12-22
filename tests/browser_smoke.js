@@ -20,6 +20,7 @@ const SELECTORS = {
   stopBtn: "#stopBtn",
   modeToggle: "#modeToggle",
   tabRead: "#tabBtnRead",
+  tabModels: "#tabBtnModels",
   tabFiles: "#tabBtnFiles",
   tabSettings: "#tabBtnSettings",
   readFromHere: [
@@ -309,7 +310,8 @@ function instrumentationSource() {
       resolveHeld: null, resolved: false, status: 0
     };
     const INTERESTING_POST = ['/api/speak', '/api/prepare', '/api/replay', '/api/stop',
-      '/api/chapter-compatible', '/api/cancel-chapter', '/api/delete-chapter', '/api/models/delete'];
+      '/api/chapter-compatible', '/api/cancel-chapter', '/api/delete-chapter', '/api/models/delete',
+      '/api/models/activate', '/api/models/verify'];
     function headerValue(headers, name) {
       if (!headers) return '';
       try {
@@ -784,23 +786,26 @@ async function main() {
 
     const readInfo = async () => await evalPage("window.__smoke.info()");
 
+    const pageReadyProbe = `(() => {
+      const sel = document.getElementById('activeModelSelect');
+      const s = document.getElementById('speakBtn');
+      const auth = document.getElementById('authGate');
+      return {
+        readyState: document.readyState,
+        smoke: !!window.__smoke,
+        helpers: !!window.RealTTSHelpers,
+        hasModelOption: !!(sel && Array.from(sel.options).some((o) => (o.textContent || '').includes(${JSON.stringify(MODEL_NAME)}))),
+        modelValue: sel ? sel.value : '',
+        authHidden: auth ? !!auth.hidden : null,
+        hasSpeak: !!s,
+      };
+    })()`;
+
     const waitPageReady = async () => {
       await pollUntil(
-        () => evalPage(`(() => {
-          const a = document.getElementById('activeModelName');
-          const s = document.getElementById('speakBtn');
-          const auth = document.getElementById('authGate');
-          return {
-            readyState: document.readyState,
-            smoke: !!window.__smoke,
-            helpers: !!window.RealTTSHelpers,
-            active: a ? (a.textContent || '') : '',
-            authHidden: auth ? !!auth.hidden : null,
-            hasSpeak: !!s,
-          };
-        })()`),
-        (v) => v.readyState === "complete" && v.smoke && v.helpers && v.hasSpeak && v.active.includes(MODEL_NAME),
-        15000, "page boot (active model " + MODEL_NAME + ")",
+        () => evalPage(pageReadyProbe),
+        (v) => v.readyState === "complete" && v.smoke && v.helpers && v.hasSpeak && v.hasModelOption,
+        15000, "page boot (active model option " + MODEL_NAME + ")",
       );
       await pollUntil(
         async () => ({ info: await readInfo(), state: await apiState() }),
@@ -820,21 +825,9 @@ async function main() {
       await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: instrumentationSource() }, sid);
       await cdp.send("Page.navigate", { url: BASE + "/" }, sid);
       await pollUntil(
-        () => evalIn(sid, `(() => {
-          const a = document.getElementById('activeModelName');
-          const s = document.getElementById('speakBtn');
-          const auth = document.getElementById('authGate');
-          return {
-            readyState: document.readyState,
-            smoke: !!window.__smoke,
-            helpers: !!window.RealTTSHelpers,
-            active: a ? (a.textContent || '') : '',
-            authHidden: auth ? !!auth.hidden : null,
-            hasSpeak: !!s,
-          };
-        })()`),
+        () => evalIn(sid, pageReadyProbe),
         (v) => v.readyState === "complete" && v.smoke && v.helpers && v.hasSpeak
-          && v.authHidden === true && v.active.includes(MODEL_NAME),
+          && v.authHidden === true && v.hasModelOption,
         15000, "aux tab boot",
       );
       return { targetId: created.targetId, sid };
@@ -1233,6 +1226,196 @@ async function main() {
       const info = await readInfo();
       const state = await apiState();
       return { detail: `state=${state.state}, active_model=${state.active_model}, no error banner` };
+    });
+
+    // ---- Active model dropdown at boot + activation -----------------------------------
+    await runScenario("active_model_dropdown_activate", "Active model dropdown starts empty, lists installed models and activates the fake model", async () => {
+      const state = await apiState();
+      const fake = (state.models || []).find((m) => m.installed && (m.name === MODEL_NAME || m.name_en === MODEL_NAME));
+      expect(fake, "installed fake model missing from state: " + JSON.stringify(state.models));
+      expect(state.loaded_model == null, "fake model unexpectedly loaded at boot: " + JSON.stringify(state.loaded_model));
+      const before = await evalPage(`(() => {
+        const s = document.getElementById('activeModelSelect');
+        if (!s) return { missing: true };
+        return {
+          value: s.value,
+          disabled: !!s.disabled,
+          options: Array.from(s.options).map((o) => ({ value: o.value, text: (o.textContent || '').trim() })),
+        };
+      })()`);
+      expect(!before.missing, "activeModelSelect missing");
+      expect(before.value === "", "activeModelSelect must start empty, got " + JSON.stringify(before.value));
+      expect(before.options.some((o) => o.value === ""), "placeholder option missing: " + JSON.stringify(before.options));
+      expect(before.options.some((o) => o.value === fake.id && o.text.includes(MODEL_NAME)),
+        "installed fake option missing: " + JSON.stringify(before.options));
+      expect(!before.options.some((o) => o.value !== "" && o.value !== fake.id),
+        "non-installed model must not be listed: " + JSON.stringify(before.options));
+      const mark = await marks();
+      const changed = await evalPage(`(() => {
+        const s = document.getElementById('activeModelSelect');
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        setter.call(s, ${JSON.stringify(fake.id)});
+        s.dispatchEvent(new Event('change', { bubbles: true }));
+        return s.value;
+      })()`);
+      expect(changed === fake.id, "dropdown value not set before change: " + JSON.stringify(changed));
+      const done = await pollUntil(async () => ({
+        state: await apiState(),
+        ui: await evalPage(`(() => {
+          const s = document.getElementById('activeModelSelect');
+          const badge = document.getElementById('engineBadge');
+          const p = document.getElementById('advancedPanel');
+          return {
+            value: s ? s.value : '',
+            badgeHidden: badge ? !!badge.hidden : true,
+            badgeText: badge ? (badge.textContent || '').trim() : '',
+            advHidden: p ? !!p.hidden : null,
+            advControls: p ? p.querySelectorAll('#advancedControls > *').length : -1,
+          };
+        })()`),
+      }), (v) => v.state.loaded_model === fake.id && v.state.state === "idle" && v.ui.value === fake.id,
+        15000, "fake model loaded via dropdown");
+      const calls = await apiSince(mark);
+      const activate = calls.find((c) => c.path === "/api/models/activate");
+      expect(activate && activate.body && activate.body.model_id === fake.id,
+        "activate request missing/wrong: " + JSON.stringify(calls));
+      expect(done.ui.badgeHidden === false && /Piper/.test(done.ui.badgeText),
+        "engine badge missing for loaded model: " + JSON.stringify(done.ui));
+      expect(done.ui.advHidden === true && done.ui.advControls === 0,
+        "advancedPanel must stay hidden for loaded fake CPU model without seed capability: " + JSON.stringify(done.ui));
+      return { detail: `bootValue=""; options=${before.options.length}; activated=${fake.id}; loaded=${done.state.loaded_model}; badge="${done.ui.badgeText}"; advancedPanelHidden=true` };
+    });
+
+    // ---- Model Library tab, filters, actions and info dialog ---------------------------
+    await runScenario("model_library_tab", "Model Library is a separate tab with filters, actions and info dialog; Read has no library", async () => {
+      await ensureReadTab();
+      const state0 = await apiState();
+      const fake = (state0.models || []).find((m) => m.installed && (m.name === MODEL_NAME || m.name_en === MODEL_NAME));
+      expect(fake, "installed fake model missing from state");
+      const readCheck = await evalPage(`(() => {
+        const read = document.getElementById('tab-read');
+        const btnText = (id) => { const el = document.getElementById(id); return el ? (el.textContent || '').replace(/\\s+/g, ' ').trim() : ''; };
+        return {
+          sidebar: !!read.querySelector('aside.sidebar'),
+          modelList: !!read.querySelector('#modelList'),
+          modelSearch: !!read.querySelector('#modelSearch'),
+          librarySummary: !!read.querySelector('#librarySummary'),
+          activeSelect: !!read.querySelector('#activeModelSelect'),
+          tabOrder: Array.from(document.querySelectorAll('.tab-bar .tab-btn')).map((b) => b.id),
+          readLabel: btnText('tabBtnRead'),
+          modelsLabel: btnText('tabBtnModels'),
+          modelsPanel: !!document.getElementById('tab-models'),
+        };
+      })()`);
+      expect(!readCheck.sidebar && !readCheck.modelList && !readCheck.modelSearch && !readCheck.librarySummary,
+        "Read tab still contains model library: " + JSON.stringify(readCheck));
+      expect(readCheck.activeSelect && readCheck.modelsPanel, "activeModelSelect/#tab-models missing");
+      expectEqual(readCheck.tabOrder.slice(0, 3), ["tabBtnRead", "tabBtnModels", "tabBtnVoices"], "tab order");
+      expect(readCheck.readLabel === "Read" && readCheck.modelsLabel === "Model Library",
+        "tab labels wrong: " + JSON.stringify({ read: readCheck.readLabel, models: readCheck.modelsLabel }));
+
+      await clickSelector("#tabBtnModels", { requireEnabled: false });
+      await sleep(160);
+      const chips = await evalPage(`Array.from(document.querySelectorAll('#tab-models .chip')).map((c) => ({ filter: c.dataset.filter || '', text: (c.textContent || '').replace(/\\s+/g, ' ').trim() }))`);
+      expectEqual(chips.map((c) => c.filter), ["all", "installed", "cpu", "gpu"], "filter chips");
+      expectEqual(chips.map((c) => c.text), ["All", "Installed", "CPU", "GPU"], "filter labels");
+      const itemIds = async () => await evalPage(`Array.from(document.querySelectorAll('#modelList .model-item')).map((el) => el.dataset.id || '')`);
+      const waitIds = async (label, check, timeout = 5000) => await pollUntil(async () => ({
+        ids: await itemIds(),
+        empty: await evalPage(`(() => { const n = document.querySelector('#modelList .empty-state'); return n ? (n.textContent || '') : ''; })()`),
+      }), check, timeout, label);
+      const all = await waitIds("all models", (v) => v.ids.includes(fake.id) && v.ids.includes(PARTIAL_MODEL_ID));
+      expect(all.ids.length >= 2, "all filter missing models: " + JSON.stringify(all.ids));
+
+      await clickSelector('#tab-models .chip[data-filter="cpu"]', { requireEnabled: false });
+      const cpu = await waitIds("cpu models", (v) => v.ids.includes(fake.id) && v.ids.length > 0);
+      expect(cpu.ids.includes(fake.id), "CPU filter must include fake piper model: " + JSON.stringify(cpu.ids));
+      await clickSelector('#tab-models .chip[data-filter="gpu"]', { requireEnabled: false });
+      const gpu = await waitIds("gpu models", (v) => v.ids.length === 0 && v.empty.length > 0);
+      expect(gpu.ids.length === 0, "GPU filter must be empty for fake CPU models: " + JSON.stringify(gpu.ids));
+      await clickSelector('#tab-models .chip[data-filter="installed"]', { requireEnabled: false });
+      const installed = await waitIds("installed models", (v) => v.ids.includes(fake.id) && !v.ids.includes(PARTIAL_MODEL_ID));
+      expect(installed.ids.includes(fake.id), "Installed filter must include fake model: " + JSON.stringify(installed.ids));
+      await clickSelector('#tab-models .chip[data-filter="all"]', { requireEnabled: false });
+      await waitIds("all models again", (v) => v.ids.includes(fake.id) && v.ids.includes(PARTIAL_MODEL_ID));
+
+      await clickSelector(`#modelList .model-item[data-id="${fake.id}"]`, { requireEnabled: false });
+      await sleep(120);
+      const actions = await evalPage(`(() => {
+        const read = (id) => {
+          const el = document.getElementById(id);
+          if (!el) return { missing: true };
+          const r = el.getBoundingClientRect();
+          return { hidden: !!el.hidden, disabled: !!el.disabled, visible: r.width > 0 && r.height > 0, text: (el.textContent || '').trim() };
+        };
+        return {
+          download: read('downloadBtn'), activate: read('activateBtn'), info: read('modelInfoBtn'),
+          verify: read('verifyBtn'), delete: read('deleteBtn'),
+        };
+      })()`);
+      expect(actions.verify.hidden === false && actions.verify.visible === true,
+        "Verify button missing/hidden for fake model: " + JSON.stringify(actions.verify));
+      expect(actions.delete.hidden === false && actions.delete.visible === true,
+        "Delete button missing/hidden for fake model: " + JSON.stringify(actions.delete));
+      expect(actions.info.hidden === false && actions.info.visible === true,
+        "Info button missing/hidden: " + JSON.stringify(actions.info));
+      expect(actions.download.hidden === true, "Download should be hidden for installed model: " + JSON.stringify(actions.download));
+
+      await clickSelector("#modelInfoBtn", { requireEnabled: true });
+      let dialog;
+      try {
+        dialog = await pollUntil(() => evalPage(`(() => {
+          const d = document.getElementById('modelInfoDialog');
+          const body = document.getElementById('modelInfoBody');
+          const title = document.getElementById('modelInfoTitle');
+          return {
+            exists: !!d,
+            open: !!(d && d.open),
+            title: title ? (title.textContent || '').trim() : '',
+            text: body ? (body.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          };
+        })()`), (v) => v.exists && v.open && v.text.length > 0, 4000, "model info dialog open");
+        expect(dialog.title === MODEL_NAME, "info dialog title wrong: " + JSON.stringify(dialog.title));
+        for (const expected of ["Deterministic fake voice", "4 B", "German", "CPU", "speaking speed", "test-only", "Requirements", "Source"]) {
+          expect(dialog.text.includes(expected), `info dialog missing ${JSON.stringify(expected)}: ${dialog.text.slice(0, 400)}`);
+        }
+      } finally {
+        const stillOpen = await evalPage(`!!((document.getElementById('modelInfoDialog') || {}).open)`);
+        if (stillOpen) await clickSelector("#modelInfoCloseBtn", { requireEnabled: true }).catch(() => {});
+      }
+      await pollUntil(() => evalPage(`document.getElementById('modelInfoDialog').open`), (v) => v === false, 3000, "model info dialog closed");
+
+      await clickSelector("#verifyBtn", { requireEnabled: true });
+      const verified = await pollUntil(async () => ({
+        state: await apiState(),
+        ui: await evalPage(`(() => {
+          const note = document.getElementById('verifyNote');
+          const repair = document.getElementById('repairBtn');
+          const banner = document.getElementById('errorBanner');
+          return {
+            noteHidden: note ? !!note.hidden : true,
+            note: note ? (note.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+            repairHidden: repair ? !!repair.hidden : true,
+            bannerVisible: !!(banner && !banner.hidden),
+          };
+        })()`),
+      }), (v) => v.state.verify_result && v.state.verify_result.model_id === fake.id
+        && v.state.state === "idle" && v.state.task == null && !v.ui.noteHidden,
+        15000, "verify result shown");
+      try {
+        expect(/Integrity check/.test(verified.ui.note), "verify note text missing: " + JSON.stringify(verified.ui.note));
+        if (!verified.state.verify_result.ok) {
+          expect(verified.ui.repairHidden === false, "repair button missing after failed verify: " + JSON.stringify(verified.ui));
+        }
+      } finally {
+        await evalPage(`(() => {
+          const banner = document.getElementById('errorBanner');
+          if (banner && !banner.hidden) document.getElementById('dismissError').click();
+          return true;
+        })()`);
+        await pollUntil(() => readInfo(), (i) => i.errorText === "", 3000, "error banner dismissed after verify");
+      }
+      return { detail: `tabs=${readCheck.tabOrder.slice(0, 3).join(",")}; chips=${chips.map((c) => c.text).join("/")}; cpu=fake; gpu=empty; infoDialog=size/languages/features/license; verifyNote="${verified.ui.note.slice(0, 60)}"; repair=${verified.ui.repairHidden ? "hidden" : "visible"}` };
     });
 
     // ---- Play "Echo. Echo." -----------------------------------------------------------
@@ -2175,7 +2358,10 @@ async function main() {
           speak: aria('speakBtn'), speakText: text('speakBtn'), speakHere: text('speakHereBtn'),
           pause: aria('pauseBtn'), stop: aria('stopBtn'),
           prepare: text('prepareBtn'), pauseSummary: text('pauseSummary'),
-          advancedTitle: (() => { const s = document.querySelector('#advancedPanel summary'); return s ? (s.textContent || '').replace(/\\s+/g, ' ').trim() : ''; })(),
+          advancedTitle: (() => { const h = document.querySelector('#advancedPanel h3'); return h ? (h.textContent || '').replace(/\\s+/g, ' ').trim() : ''; })(),
+          advancedHidden: !!document.getElementById('advancedPanel')?.hidden,
+          readTab: text('tabBtnRead'), modelsTab: text('tabBtnModels'),
+          filters: Array.from(document.querySelectorAll('#tab-models .chip')).map((c) => (c.textContent || '').replace(/\\s+/g, ' ').trim()),
           sentence: label('pauseSentence'), line: label('pauseLine'), paragraph: label('pauseParagraph'),
           modeLabel: text('modeToggleLabel'), modeAria: aria('modeToggle'),
           modeTitle: modeToggle ? (modeToggle.title || '') : '', filesTab: text('tabBtnFiles'),
@@ -2191,6 +2377,10 @@ async function main() {
       expect(/Dateien/.test(labels.filesTab), "German files tab label missing: " + JSON.stringify(labels.filesTab));
       expect(/Pausen:/.test(labels.pauseSummary), "German pause summary missing: " + JSON.stringify(labels.pauseSummary));
       expect(/Erweiterte Stimm-Einstellungen/.test(labels.advancedTitle), "German advanced settings title missing: " + JSON.stringify(labels.advancedTitle));
+      expect(labels.advancedHidden === true, "advancedPanel must stay hidden for fake CPU model: " + JSON.stringify(labels.advancedHidden));
+      expect(labels.readTab === "Vorlesen", "German Read tab label missing: " + JSON.stringify(labels.readTab));
+      expect(labels.modelsTab === "Modellbibliothek", "German Model Library tab label missing: " + JSON.stringify(labels.modelsTab));
+      expectEqual(labels.filters, ["Alle", "Installiert", "CPU", "GPU"], "German model filter labels");
 
       await clickSelector("#tabBtnRead", { requireEnabled: false });
       await sleep(150);
@@ -2231,7 +2421,7 @@ async function main() {
         })()`);
         expect(value === lang, "language switch failed: " + JSON.stringify(value));
         await sleep(260);
-        await clickSelector("#tabBtnRead", { requireEnabled: false });
+        await clickSelector("#tabBtnModels", { requireEnabled: false });
         await sleep(160);
       };
       await setLanguage("en");

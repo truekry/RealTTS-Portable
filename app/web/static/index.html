@@ -66,7 +66,11 @@
       <nav class="tab-bar" role="tablist" aria-label="Main navigation">
         <button class="tab-btn active" type="button" role="tab" id="tabBtnRead" data-tab="read" aria-selected="true" aria-controls="tab-read">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/></svg>
-          <span data-i18n="nav.read">Read aloud</span>
+          <span data-i18n="nav.read">Read</span>
+        </button>
+        <button class="tab-btn" type="button" role="tab" id="tabBtnModels" data-tab="models" aria-selected="false" aria-controls="tab-models">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 7.5 12 12l9-4.5z"/><path d="M3 12l9 4.5 9-4.5"/><path d="M3 16.5 12 21l9-4.5"/></svg>
+          <span data-i18n="nav.models">Model Library</span>
         </button>
         <button class="tab-btn" type="button" role="tab" id="tabBtnVoices" data-tab="voices" aria-selected="false" aria-controls="tab-voices">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M12 18v3M4.2 7.5l2.6 1.5M17.2 15l2.6 1.5M4.2 16.5l2.6-1.5M17.2 9l2.6-1.5"/><circle cx="12" cy="12" r="3.2"/></svg>
@@ -95,64 +99,13 @@
         <!-- ===================== READ TAB ===================== -->
         <div class="tab-panel" id="tab-read" role="tabpanel" aria-labelledby="tabBtnRead">
           <main class="layout">
-            <aside class="sidebar card" aria-label="Model library">
-              <div class="sidebar-head">
-                <h2 data-i18n="library.title">Model library</h2>
-                <p id="librarySummary" class="muted small">Loading models …</p>
-              </div>
-              <div class="search">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>
-                <input id="modelSearch" type="search" placeholder="Search models …" data-i18n-placeholder="library.search" aria-label="Search models" autocomplete="off">
-              </div>
-              <div class="chips" role="group" aria-label="Filter models">
-                <button class="chip active" type="button" data-filter="all" data-i18n="filter.all">All</button>
-                <button class="chip" type="button" data-filter="installed" data-i18n="filter.installed">Installed</button>
-                <button class="chip" type="button" data-filter="gpu" data-i18n="filter.gpu">GPU (Qwen/OmniVoice)</button>
-                <button class="chip" type="button" data-filter="piper" data-i18n="filter.piper">Piper (CPU)</button>
-                <button class="chip" type="button" data-filter="cloning" data-i18n="filter.cloning">Voice Cloning</button>
-              </div>
-              <div id="modelList" class="model-list" role="listbox" aria-label="Available models"></div>
-              <div class="list-meta">
-                <span id="visibleCount" class="small muted"></span>
-                <span class="small muted list-keys">↑↓ · /</span>
-              </div>
-
-              <div class="selected-model">
-                <button id="detailToggle" class="detail-toggle" type="button" aria-expanded="false" aria-controls="modelDetail">
-                  <span id="detailToggleLabel">Show details &amp; license</span>
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-                </button>
-                <div id="modelDetail" class="model-detail" hidden>
-                  <p>Select a model on the left to see details and actions.</p>
-                </div>
-                <div id="taskBox" class="task-box" hidden>
-                  <div class="task-head">
-                    <span id="taskLabel" class="small"></span>
-                    <span id="taskPercent" class="small muted"></span>
-                  </div>
-                  <div class="progress" role="progressbar" aria-labelledby="taskLabel" aria-valuemin="0" aria-valuemax="100" id="taskProgress">
-                    <div id="taskBar" class="progress-bar"></div>
-                  </div>
-                  <button id="cancelBtn" class="btn ghost small danger" type="button" data-i18n="model.cancel">Cancel download</button>
-                </div>
-                <div class="model-actions">
-                  <button id="downloadBtn" class="btn primary" type="button" data-i18n="model.download">Download</button>
-                  <button id="activateBtn" class="btn" type="button" data-i18n="model.activate">Load as active</button>
-                  <button id="verifyBtn" class="btn ghost" type="button" data-i18n="model.verify">Verify</button>
-                  <button id="deleteBtn" class="btn ghost danger" type="button" data-i18n="model.delete">Delete</button>
-                </div>
-                <p id="verifyNote" class="small muted" hidden></p>
-                <button id="repairBtn" class="btn ghost small danger" type="button" data-i18n="model.repair" hidden>Repair (download again)</button>
-              </div>
-            </aside>
-
             <section class="reader" aria-label="Read aloud">
               <div class="card now-card">
                 <div class="now-row">
                   <div class="now-main">
-                    <span class="eyebrow" data-i18n="reader.active">Active model</span>
+                    <label class="eyebrow" for="activeModelSelect" data-i18n="reader.active">Active model</label>
                     <div class="now-title">
-                      <span id="activeModelName">No active model</span>
+                      <select id="activeModelSelect" class="active-model-select" aria-label="Active model" data-i18n-aria-label="reader.active"></select>
                       <span id="engineBadge" class="badge" hidden></span>
                     </div>
                     <p class="state-line">
@@ -232,6 +185,55 @@
               </div>
             </section>
           </main>
+        </div>
+
+        <!-- ===================== MODEL LIBRARY TAB ===================== -->
+        <div class="tab-panel" id="tab-models" role="tabpanel" aria-labelledby="tabBtnModels" hidden>
+          <div class="studio-wrap">
+            <section class="card model-library" aria-label="Model library">
+              <div class="library-head">
+                <h2 data-i18n="library.title">Model library</h2>
+                <p id="librarySummary" class="muted small">Loading models …</p>
+              </div>
+              <div class="search">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>
+                <input id="modelSearch" type="search" placeholder="Search models …" data-i18n-placeholder="library.search" aria-label="Search models" autocomplete="off">
+              </div>
+              <div class="chips" role="group" aria-label="Filter models">
+                <button class="chip active" type="button" data-filter="all" data-i18n="filter.all">All</button>
+                <button class="chip" type="button" data-filter="installed" data-i18n="filter.installed">Installed</button>
+                <button class="chip" type="button" data-filter="cpu" data-i18n="filter.cpu">CPU</button>
+                <button class="chip" type="button" data-filter="gpu" data-i18n="filter.gpu">GPU</button>
+              </div>
+              <div id="modelList" class="model-list" role="listbox" aria-label="Available models"></div>
+              <div class="list-meta">
+                <span id="visibleCount" class="small muted"></span>
+                <span class="small muted list-keys">↑↓ · /</span>
+              </div>
+
+              <div class="selected-model">
+                <div class="model-actions">
+                  <button id="downloadBtn" class="btn primary" type="button" data-i18n="model.download">Download</button>
+                  <button id="activateBtn" class="btn" type="button" data-i18n="model.activate">Load as active</button>
+                  <button id="modelInfoBtn" class="btn ghost" type="button" data-i18n="model.info">Info</button>
+                  <button id="verifyBtn" class="btn ghost" type="button" data-i18n="model.verify">Verify</button>
+                  <button id="deleteBtn" class="btn ghost danger" type="button" data-i18n="model.delete">Delete</button>
+                </div>
+                <p id="verifyNote" class="small muted" hidden></p>
+                <button id="repairBtn" class="btn ghost small danger" type="button" data-i18n="model.repair" hidden>Repair (download again)</button>
+                <div id="taskBox" class="task-box" hidden>
+                  <div class="task-head">
+                    <span id="taskLabel" class="small"></span>
+                    <span id="taskPercent" class="small muted"></span>
+                  </div>
+                  <div class="progress" role="progressbar" aria-labelledby="taskLabel" aria-valuemin="0" aria-valuemax="100" id="taskProgress">
+                    <div id="taskBar" class="progress-bar"></div>
+                  </div>
+                  <button id="cancelBtn" class="btn ghost small danger" type="button" data-i18n="model.cancel">Cancel download</button>
+                </div>
+              </div>
+            </section>
+          </div>
         </div>
 
         <!-- ===================== CLONE & DESIGN TAB ===================== -->
@@ -426,15 +428,6 @@
                 <input id="bufferSlider" type="range" min="4" max="12" step="1" value="4" aria-label="Buffer size">
                 <p class="small muted" data-i18n="settings.bufferSizeHint">Prebuffer/lead time from 4 to 12 seconds; only active when the playback buffer is enabled.</p>
               </div>
-              <details id="advancedPanel" class="advanced-panel" hidden>
-                <summary data-i18n="advanced.title">Advanced voice settings</summary>
-                <div id="advancedControls" class="advanced-controls"></div>
-                <p id="advancedEffective" class="small muted" aria-live="polite"></p>
-                <div class="advanced-actions">
-                  <button id="advancedResetBtn" class="btn small ghost" type="button" data-i18n="advanced.reset">Reset</button>
-                </div>
-                <p class="small muted" data-i18n="advanced.hint">Only options verified for the active model and backend are shown. Leave the seed empty for a random seed on each generation; enter an integer to send a fixed seed.</p>
-              </details>
               <section class="pause-settings" aria-labelledby="pauseHeading">
                 <div class="studio-subhead">
                   <h3 id="pauseHeading" data-i18n="settings.pauses">Reading pauses</h3>
@@ -462,6 +455,15 @@
                 <p id="pauseError" class="small pause-error" role="alert" hidden></p>
               </section>
               <p class="small muted" data-i18n="settings.storageNote">Interface settings are stored in this browser. Generated voices (clones and profiles) are stored on the server in the portable folder.</p>
+              <section id="advancedPanel" class="advanced-panel settings-section" hidden>
+                <h3 data-i18n="advanced.title">Advanced voice settings</h3>
+                <div id="advancedControls" class="advanced-controls"></div>
+                <p id="advancedEffective" class="small muted" aria-live="polite"></p>
+                <div class="advanced-actions">
+                  <button id="advancedResetBtn" class="btn small ghost" type="button" data-i18n="advanced.reset">Reset</button>
+                </div>
+                <p class="small muted" data-i18n="advanced.hint">Only options verified for the active model and backend are shown. Leave the seed empty for a random seed on each generation; enter an integer to send a fixed seed.</p>
+              </section>
             </section>
           </div>
         </div>
@@ -470,6 +472,14 @@
 
     <footer class="footer" hidden></footer>
   </div>
+
+  <dialog id="modelInfoDialog" class="model-info-dialog" aria-labelledby="modelInfoTitle">
+    <div class="model-info-head">
+      <h3 id="modelInfoTitle"></h3>
+      <button id="modelInfoCloseBtn" class="btn ghost small" type="button" data-i18n="model.infoClose">Close</button>
+    </div>
+    <div id="modelInfoBody" class="model-detail model-info-body"></div>
+  </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="/static/helpers.js" defer></script>
