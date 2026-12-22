@@ -35,7 +35,7 @@ OMNIVOICE_BINARY_SHA256 = {
     "tts-server-windows-x86_64.exe": "f08af8f1f7becfdb8e49bef70c038f5996701903fe8d8141cdeb5ed4247128ab",
 }
 # Statisch geprüft: OmniVoice-CUDA-Plugin, GGML d5152bf4, sm_75, ABI 2, Hash freigegeben.
-OMNIVOICE_CUDA_PLUGIN_SHA256 = "d18085a8eac2e3c0e56b77fce534c8810060d81c08ab9fced7b8f6bc0fd63b26"
+OMNIVOICE_CUDA_PLUGIN_SHA256 = "c6f9e1febaf570c3e7d73da59e294ba639a8a2432566000ee32efd9a955e14b3"
 
 # Opt-in-Variante B: getrennte EXEs unter bin/omnivoice-fast, nur mit
 # REALTTS_OMNIVOICE_FAST=1 beim Prozessstart. Die Originale unter bin/omnivoice
@@ -60,13 +60,13 @@ OMNIVOICE_FAST_RUNTIME_FILES = OMNIVOICE_FAST_EXE_NAMES + OMNIVOICE_FAST_RUNTIME
 OMNIVOICE_FAST_BUILD = "omnivoice.cpp df5059a (2026-12-22)"
 OMNIVOICE_FAST_BINARY_SHA256: dict[str, str] = {
     "msvcp140.dll": "59d325227321d52b9a523ea401ce6787a5d59f78229a0ff3a6f124e5d3445685",
-    "omnivoice-tts-windows-x86_64.exe": "3bfebc30474b0832b034322c85c55e8de7276b845530c9d452cca550c15753e3",
-    "tts-server-windows-x86_64.exe": "178cf5a6a6f93b163f776c9ae2893285a79f29788e23bfa8f05c5c8b607f0921",
+    "omnivoice-tts-windows-x86_64.exe": "b4698f98dc85cbec66c5d205205ce187f868829647bf43c2855083a2b37029e9",
+    "tts-server-windows-x86_64.exe": "554ba1014ece1bbb4882884974546493d73ae6c12c01a7dc9ea8e0eb9636b359",
     "vcomp140.dll": "294397f642d824a97de354aa625f993a97f34d729eca1bde56d5a897ae574888",
     "vcruntime140.dll": "eb1ee979bf02324712346e5bdbfc59c785388bc50d18cc2688aae4b0734915a0",
     "vcruntime140_1.dll": "a14b4a42a2c6df04d6d53a8340816023d953406f7f3d94996c7cab30c414ff63",
 }
-OMNIVOICE_FAST_MANIFEST_SHA256 = "06dc77a9438a606f88c4270d02936ed10925f1122125b32519b0004137aae85b"
+OMNIVOICE_FAST_MANIFEST_SHA256 = "05e53f9d82c9e6bc1690d53f1f634dbc910fcc0f40a9d4e1744dec3fbeee4a4f"
 _OMNIVOICE_SHIPPED_GGML_PLUGINS = frozenset({
     "ggml-base.dll",
     "ggml.dll",
@@ -103,10 +103,10 @@ QWEN_CANDIDATE_DLLS = (
 )
 QWEN_CANDIDATE_SHA256: dict[str, str] = {
     "qwen.dll": "3b1f32e32e9c8c95caa0f46c407d3c3c88d9c8d2eacb61426318d13f95677faa",
-    "ggml.dll": "116c2ad85da50ac81f9eaf3ecd24a2a736d194feba9dbcf96971b4db3da6f716",
-    "ggml-base.dll": "58a81bb85a4064ea1c9df2c3d04881370de9812aa55899937a622757e291b255",
-    "ggml-cpu.dll": "2b8fb35b9af0a9f47604ee5d2816cf81ecb653ab12619347582b770780eb64ad",
-    "ggml-cuda.dll": "aaded5179f3feb41990cbcc8e8b6298c475d91968849b5967b458540c29625d0",
+    "ggml.dll": "a8480217f21c28a895a3baf2b42b5ccd8c829cff3347ef5db65e8defd2c70782",
+    "ggml-base.dll": "cfad59a48379df6d57bb02c9ef2d33e732d30a852a391d3aa78cf3010bc85fa8",
+    "ggml-cpu.dll": "1229059dca01df7e6c4bba05e7ee5d71216816413daf7fc751d78d22de083bb0",
+    "ggml-cuda.dll": "bf841b26805c1120fb8964d093df4aaff25677c8b0653f83c454842443393cc3",
 }
 
 _hash_lock = threading.Lock()
