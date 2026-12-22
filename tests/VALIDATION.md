@@ -160,3 +160,16 @@ python_embeded\python.exe tests\test_package_release.py
 ```
 
 - **Open:** verification of post-round corrections, upgrade marker, native loading, stability, audio quality and performance. No follow-up run was authorized.
+
+## OmniVoice Fast validation – 2026-12-22
+
+**Fast validation passed; release remains blocked pending integrated software/packaging tests and human listening.** No software or GPU tests were run during this integration step.
+
+- **Integrated build:** separate opt-in EXEs under `bin/omnivoice-fast/`, build `omnivoice.cpp df5059a (2026-12-22)`, GGML `d5152bf4`; `bin/omnivoice/` (21 files and manifest) stayed byte-identical (B2). A separate isolated copy (`fast-candidate`) and the validated round used the same six files plus six-entry `checksums.sha256`; Fast pins and manifest pin are confirmed in `app/core/generation.py`.
+- **Opt-in and trust:** only `REALTTS_OMNIVOICE_FAST=1` in a fresh process selects the Fast pair. Without it the original build is unchanged. Generation and adapter share a fresh verification of both directories, six file hashes, six manifest entries, original manifest and optional CUDA plugin; the child working directory and cleaned `PATH` point to `bin/omnivoice`. Invalid Fast files/pins fail closed with a clear error and no silent fallback.
+- **10-sentence pre-check (`round10-20261222-194044`):** complete comparison run with no open or invalid phases; all valid phase pairs were byte-identical. Used as a quick check before the 30-sentence round.
+- **30-sentence A/B (`round30f-20261222-195228`):** 8/8 phases and 32/32 contracts passed; 30/30 warm and cold PCM byte-identical for both original vs Fast orders in Vulkan and CUDA; no open or invalid phases. Auto quality comparison found 0 hard/0 soft deviations in both orders. Hearing samples were collected; human listening remains open.
+- **Performance (corrected active time, pooled over both orders):** Vulkan +69.99% and CUDA +88.43% for Fast vs original. Per-order gains: Vulkan 63.71% / 76.28%, CUDA 89.73% / 87.13%. Values are offline, anonymized measurements with synthetic thermal-gate timing; they are not a substitute for audible loopback or broad hardware claims.
+- **Thermal/safety:** maximum 80.0 °C against the 90.0 °C hard limit of this round (3,451 samples, 0 samples at/above 90 °C, no safety stop; 74→68 °C cooling and 68 °C start threshold unchanged), peak VRAM 2,219 MB, 0 sample errors.
+- **Operator decision on Qwen:** the single earlier Qwen CUDA crash (around 40 minutes, build `b91bca4`) is treated by the operator as a non-reproducible exception and not a release blocker, provided the final software test round shows no further Qwen CUDA crash. Long-term Qwen stability remains unproven; the 20-minute round is not an endurance proof.
+- **Open:** run the integrated software test suites and package/upgrade simulation (including the extended `check_upgrade_1_4.py` Fast checks) on the committed candidate; complete human listening; verify broader quantizations, languages, voice cloning and long-form runs. No push or release is claimed.
