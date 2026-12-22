@@ -1,0 +1,122 @@
+"""Saved voice designs (Qwen3-TTS 1.7B VoiceDesign) stored in the portable folder.
+
+Each entry is a named voice description (instruction). Applying it fills the voice description
+field, which is persisted per model in settings and sent to QwenEngine as ``instruct``.
+"""
+
+from __future__ import annotations
+
+import logging
+import secrets
+import threading
+import time
+
+from . import registry
+from .paths import VOICES_DIR
+
+DESIGNS_FILE = VOICES_DIR / "qwen" / "designs.json"
+MAX_NAME_CHARS = registry.MAX_NAME_CHARS
+MAX_INSTRUCTION_CHARS = 600
+NAME_EMPTY_MESSAGE = "Bitte einen Namen für die gespeicherte Stimme angeben."
+NAME_TOO_LONG_MESSAGE = f"Der Name darf höchstens {MAX_NAME_CHARS} Zeichen lang sein."
+
+_LOCK = threading.RLock()
+
+
+class DesignError(ValueError):
+    """Validation or storage error with a user-facing German message."""
+
+
+def _load_registry() -> list[dict]:
+    return registry.load_entries(
+        DESIGNS_FILE, "designs", error_cls=DesignError,
+        accept=lambda e: bool(e.get("id") and e.get("instruction")),
+        label="Die Liste gespeicherter Stimmen",
+    )
+
+
+def _save_registry(entries: list[dict]) -> None:
+    registry.save_entries(DESIGNS_FILE, "designs", entries)
+
+
+def list_designs() -> list[dict]:
+    with _LOCK:
+        return [dict(e) for e in _load_registry()]
+
+
+def add_design(name: str, instruction: str, speed=1.0, engine: str = "qwen") -> dict:
+    display_name = registry.validate_name(
+        name, error_cls=DesignError, max_chars=MAX_NAME_CHARS,
+        empty_message=NAME_EMPTY_MESSAGE, too_long_message=NAME_TOO_LONG_MESSAGE,
+    )
+    text = str(instruction or "").strip()
+    if not text:
+        raise DesignError("Bitte zuerst eine Stimmbeschreibung eingeben, bevor du sie speicherst.")
+    if len(text) > MAX_INSTRUCTION_CHARS:
+        raise DesignError(f"Die Stimmbeschreibung darf höchstens {MAX_INSTRUCTION_CHARS} Zeichen lang sein.")
+    with _LOCK:
+        entries = _load_registry()
+        engine_value = str(engine or "qwen")
+        if any(str(e.get("name", "")).strip().lower() == display_name.lower()
+               and str(e.get("engine") or "qwen") == engine_value for e in entries):
+            raise DesignError("Eine gespeicherte Stimme mit diesem Namen existiert bereits.")
+        used = {e["id"] for e in entries}
+        design_id = "design-" + secrets.token_hex(4)
+        while design_id in used:
+            design_id = "design-" + secrets.token_hex(4)
+        speed_value = registry.validate_speed(speed, error_cls=DesignError)
+        entry = {
+            "id": design_id,
+            "name": display_name,
+            "instruction": text,
+            "speed": speed_value,
+            "engine": str(engine or "qwen"),
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        entries.append(entry)
+        _save_registry(entries)
+        logging.info("Stimmdesign %s (%s) gespeichert", design_id, display_name)
+        return dict(entry)
+
+
+def update_design(design_id: str, speed=None, name=None) -> dict:
+    with _LOCK:
+        entries = _load_registry()
+        target = next((e for e in entries if e.get("id") == design_id), None)
+        if target is None:
+            raise DesignError("Diese gespeicherte Stimme existiert nicht (mehr).")
+        if name is not None:
+            display_name = registry.validate_name(
+                name, error_cls=DesignError, max_chars=MAX_NAME_CHARS,
+                empty_message=NAME_EMPTY_MESSAGE, too_long_message=NAME_TOO_LONG_MESSAGE,
+            )
+            engine_value = str(target.get("engine") or "qwen")
+            if any(str(e.get("name", "")).strip().lower() == display_name.lower()
+                   and str(e.get("engine") or "qwen") == engine_value
+                   and e.get("id") != design_id for e in entries):
+                raise DesignError("Eine gespeicherte Stimme mit diesem Namen existiert bereits.")
+            target["name"] = display_name
+        if speed is not None:
+            target["speed"] = registry.validate_speed(speed, error_cls=DesignError)
+        _save_registry(entries)
+        return dict(target)
+
+
+def delete_design(design_id: str) -> None:
+    with _LOCK:
+        entries = _load_registry()
+        if not any(e.get("id") == design_id for e in entries):
+            raise DesignError("Diese gespeicherte Stimme existiert nicht (mehr).")
+        _save_registry([e for e in entries if e.get("id") != design_id])
+        logging.info("Stimmdesign %s gelöscht", design_id)
+
+
+def public_design(entry: dict) -> dict:
+    return {
+        "id": entry["id"],
+        "name": entry.get("name", ""),
+        "instruction": entry.get("instruction", ""),
+        "speed": float(entry.get("speed", 1.0)),
+        "engine": str(entry.get("engine") or "qwen"),
+        "created": entry.get("created", ""),
+    }

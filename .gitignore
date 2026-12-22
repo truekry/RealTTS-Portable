@@ -1,0 +1,23 @@
+# Runtime data — not part of the repository
+config/settings.json
+config/settings.json.tmp
+config/settings.json.corrupt-*
+config/access_token.txt
+.realtts-commit
+logs/*
+cache/*
+models/*
+voices/*
+!models/.gitkeep
+!voices/.gitkeep
+!cache/.gitkeep
+!logs/.gitkeep
+
+# Bundled portable Python runtime: exceeds GitHub's 100 MB per-file limit
+# (NVIDIA cuBLAS and llvmlite DLLs); distribute it in the GitHub Release archive.
+python_embeded/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/

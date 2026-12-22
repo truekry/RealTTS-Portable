@@ -1,0 +1,32 @@
+# RealTTS Portable 1.4 - configuration
+#
+# server-mode: false
+#   The web interface is only reachable on this PC (127.0.0.1). The browser opens
+#   automatically; audio is played in the browser (client), not on the server.
+#
+# server-mode: true
+#   The web interface is shared on the local network. Other PCs open the address
+#   shown in the server console in their browser. Audio is always played on the
+#   client PC that has the web interface open. It remains a single-user app
+#   (one shared playback/control state, protected by the access token).
+server-mode: false
+
+# Bind address for server mode:
+#   "0.0.0.0"   = all IPv4 network interfaces (default)
+#   "127.0.0.1" = local only
+#   or a fixed LAN IP of this PC, e.g. "192.168.1.20"
+# Local mode (server-mode: false) always binds to 127.0.0.1.
+bind: "0.0.0.0"
+
+# Port of the web interface (0 = automatically choose a free port).
+# A fixed port is recommended in server mode so the address stays the same.
+port: 8765
+
+# Access token for the web interface. Leave empty to generate one automatically;
+# it is then stored in config/access_token.txt and kept across restarts.
+# In server mode the token must be entered on first opening the page in the
+# browser (or open the address with ?token=... shown in the server console).
+access-token: ""
+
+# Automatically open the browser after startup (true/false).
+open-browser: true

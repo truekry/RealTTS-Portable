@@ -1,0 +1,2626 @@
+"""HTTP/API self-tests for the browser GUI (no network, no real synthesis).
+
+Run with the portable interpreter: python tests/test_web.py
+The service uses the portable folder's config/models.json and settings; test settings are restored.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+APP_DIR = Path(__file__).resolve().parents[1] / "app"
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+from core import clones, designs  # noqa: E402
+from core import generation as generation_mod  # noqa: E402
+from core import playback as playback_mod  # noqa: E402
+from core import pronunciation  # noqa: E402
+from core import settings as settings_mod  # noqa: E402
+from engines.base import AudioChunk, LoadCancelled, Voice  # noqa: E402
+from version import VERSION  # noqa: E402
+from web.server import RequestHandler, create_server  # noqa: E402
+from web.service import BOOT_ID, ApiError, AppService  # noqa: E402
+
+
+def _isolated_voice_patches(root: Path) -> list:
+    """Redirect voice registries and settings to a temporary root."""
+    clone_dir = root / "voices" / "qwen" / "clones"
+
+    def rel_tmp(path) -> str:
+        return Path(os.path.relpath(Path(path).resolve(), root.resolve())).as_posix()
+
+    def resolve_tmp(relative: str) -> Path:
+        candidate = (root / relative).resolve()
+        if candidate != root and root not in candidate.parents:
+            raise ValueError(f"Pfad verlässt Testordner: {relative}")
+        return candidate
+
+    return [
+        mock.patch.object(clones, "CLONES_DIR", clone_dir),
+        mock.patch.object(clones, "CLONES_FILE", root / "voices" / "qwen" / "clones.json"),
+        mock.patch.object(clones, "rel", rel_tmp),
+        mock.patch.object(clones, "resolve_relative", resolve_tmp),
+        mock.patch.object(designs, "DESIGNS_FILE", root / "voices" / "qwen" / "designs.json"),
+        mock.patch.object(pronunciation, "PRONUNCIATION_FILE", root / "voices" / "pronunciation.json"),
+        mock.patch.object(settings_mod, "SETTINGS_FILE", root / "config" / "settings.json"),
+        mock.patch.object(playback_mod, "LOGS_DIR", root / "logs"),
+        mock.patch.object(playback_mod, "METRICS_FILE", root / "logs" / "metrics.jsonl"),
+    ]
+
+
+def _http_request(base: str, method: str, path: str, body=None, *, token: str | None = None,
+                  content_type: str = "application/json", origin: str | None = None,
+                  raw_body: bytes | None = None, host: str | None = None, timeout: float = 15,
+                  session: str | None = None):
+    data = raw_body
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+    headers = {"X-Real-Test": "1"}
+    if token is not None:
+        headers["X-App-Token"] = token
+    if content_type and data is not None:
+        headers["Content-Type"] = content_type
+    if origin is not None:
+        headers["Origin"] = origin
+    if host is not None:
+        headers["Host"] = host
+    if session is not None:
+        headers["X-Chapter-Session"] = session
+    req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return response.status, dict(response.headers), response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+
+
+def _http_json(base: str, method: str, path: str, body=None, **kwargs):
+    status, headers, raw = _http_request(base, method, path, body, **kwargs)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        payload = None
+    return status, payload, headers
+
+
+class WebApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls._patches = _isolated_voice_patches(Path(cls._tmp.name))
+        for patch in cls._patches:
+            patch.start()
+        cls.service = AppService()
+        cls.server = create_server(cls.service, host="127.0.0.1", port=0)
+        cls.port = cls.server.server_address[1]
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.token = cls.server.token
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        snap = cls.service.snapshot()
+        cls.original_settings = dict(snap["settings"])
+        # wait until the audio worker has sent its first callback (state settled)
+        deadline = time.time() + 8
+        while time.time() < deadline and cls.service.playback.state() != "idle":
+            time.sleep(0.05)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            cls.service.shutdown()
+        finally:
+            cls.server.shutdown()
+            cls.server.server_close()
+            for patch in reversed(cls._patches):
+                patch.stop()
+            cls._tmp.cleanup()
+
+    # -- helpers ---------------------------------------------------------------
+    def request(self, method: str, path: str, body=None, *, token: str | None = "default",
+                content_type: str = "application/json", origin: str | None = None, raw_body: bytes | None = None,
+                host: str | None = None):
+        header_token = self.token if token == "default" else token
+        return _http_request(self.base, method, path, body, token=header_token, content_type=content_type,
+                             origin=origin, raw_body=raw_body, host=host)
+
+    def json_request(self, method: str, path: str, body=None, **kwargs):
+        header_token = kwargs.pop("token", "default")
+        if header_token == "default":
+            header_token = self.token
+        return _http_json(self.base, method, path, body, token=header_token, **kwargs)
+
+    # -- static frontend ---------------------------------------------------------
+    def test_index_html_is_served_with_token_and_security_headers(self) -> None:
+        status, headers, raw = self.request("GET", "/", token=None, content_type="")
+        self.assertEqual(status, 200)
+        html = raw.decode("utf-8")
+        self.assertIn(f'<meta name="app-token" content="{self.token}">', html)
+        self.assertIn('<meta name="app-mode" content="local">', html)
+        self.assertNotIn("__APP_TOKEN__", html)
+        self.assertNotIn("__APP_MODE__", html)
+        self.assertNotIn("__APP_VERSION__", html)
+        self.assertIn(VERSION, html)
+        self.assertIn("/static/styles.css", html)
+        self.assertIn("/static/app.js", html)
+        self.assertNotIn("http://", html)
+        # The only external URL is the GitHub profile link (an anchor, not a loaded resource)
+        self.assertNotIn("https://", html.replace('href="https://github.com/truekry/RealTTS-Portable"', ""))
+        csp = headers.get("Content-Security-Policy", "")
+        self.assertIn("default-src 'self'", csp)
+        self.assertIn("script-src 'self'", csp)
+
+    def test_static_assets_are_local_and_typed(self) -> None:
+        status, headers, css = self.request("GET", "/static/styles.css", token=None, content_type="")
+        self.assertEqual(status, 200)
+        self.assertIn("text/css", headers.get("Content-Type", ""))
+        self.assertIn(":root[data-theme=\"dark\"]", css.decode("utf-8"))
+        status, headers, js = self.request("GET", "/static/app.js", token=None, content_type="")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", headers.get("Content-Type", ""))
+        self.assertIn("prefers-color-scheme", js.decode("utf-8"))
+        status, headers, icon = self.request("GET", "/static/favicon.svg", token=None, content_type="")
+        self.assertEqual(status, 200)
+        self.assertIn("image/svg+xml", headers.get("Content-Type", ""))
+        self.assertIn(b"<svg", icon)
+
+    def test_head_static_ok_and_api_rejected(self) -> None:
+        status, _headers, raw = self.request("HEAD", "/", token=None, content_type="")
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b"")
+        status, _headers, raw = self.request("HEAD", "/static/app.js", token=None, content_type="")
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b"")
+        before = self.service.snapshot()["state_version"]
+        status, _headers, raw = self.request("HEAD", "/api/state", token=self.token, content_type="")
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b"")
+        status, _headers, _raw = self.request("HEAD", "/api/audio/next?utterance=x&after=0&timeout=0",
+                                             token=self.token, content_type="")
+        self.assertEqual(status, 405)
+        self.assertEqual(self.service.snapshot()["state_version"], before + 1)
+
+    def test_read_tab_places_speed_below_voice(self) -> None:
+        status, _headers, raw = self.request("GET", "/", token=None, content_type="")
+        self.assertEqual(status, 200)
+        html = raw.decode("utf-8")
+        stack = html.index('<div class="option-stack">')
+        voice = html.index('id="voiceField"', stack)
+        speed = html.index('id="speedField"', stack)
+        volume = html.index('id="volumeSlider"', stack)
+        self.assertLess(voice, speed)
+        self.assertLess(speed, volume)
+        _status, _headers, css = self.request("GET", "/static/styles.css", token=None, content_type="")
+        self.assertIn(".option-stack", css.decode("utf-8"))
+        _status, _headers, js = self.request("GET", "/static/app.js", token=None, content_type="")
+        body = re.search(r"async function applyVoiceSpeed\(voice\) \{(.*?)\n  \}", js.decode("utf-8"), re.S)
+        self.assertIsNotNone(body)
+        self.assertIn("/api/settings", body.group(1))
+        self.assertNotIn("pushSettingsDebounced", body.group(1))
+
+    def test_no_path_traversal(self) -> None:
+        for path in ("/static/../server.py", "/static/%2e%2e/server.py", "/static/../../app/main.py", "/server.py"):
+            status, _headers, _raw = self.request("GET", path, token=None, content_type="")
+            self.assertEqual(status, 404, path)
+
+    # -- state endpoint ------------------------------------------------------------
+    def test_state_requires_token(self) -> None:
+        status, payload, _ = self.json_request("GET", "/api/state", token=None, content_type="")
+        self.assertEqual(status, 403)
+        self.assertFalse(payload["ok"])
+        status, _, _ = self.request("GET", "/api/state", token="falsch", content_type="")
+        self.assertEqual(status, 403)
+        # A non-ASCII token header must be rejected cleanly (403), not crash with 500.
+        status, _, _ = self.request("GET", "/api/state", token="§", content_type="")
+        self.assertEqual(status, 403)
+        status, payload, _ = self.json_request("POST", "/api/shutdown", {}, token="§")
+        self.assertEqual(status, 403)
+        status, payload, headers = self.json_request("GET", "/api/state", content_type="")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assertEqual(payload["version"], VERSION)
+        self.assertIn("gpu", payload["hardware"])
+        self.assertGreaterEqual(len(payload["models"]), 15)
+        self.assertIn("selection", payload)
+        self.assertIn("settings", payload)
+        self.assertIsInstance(payload["task_active"], bool)
+        for model in payload["models"]:
+            for key in ("id", "name", "engine", "size", "installed", "active", "capabilities", "language_labels"):
+                self.assertIn(key, model)
+        if payload["active_model"]:
+            self.assertIsNotNone(payload["active_model_info"])
+            self.assertIn("voices", payload["active_model_info"])
+            self.assertIn("languages", payload["active_model_info"])
+
+    def test_request_handler_socket_timeout(self) -> None:
+        self.assertEqual(RequestHandler.timeout, 30)
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only port exclusivity")
+    def test_second_server_cannot_bind_same_port_on_windows(self) -> None:
+        second = None
+        try:
+            with self.assertRaises(OSError):
+                second = create_server(self.service, host="127.0.0.1", port=self.port)
+        finally:
+            if second is not None:
+                second.server_close()
+        status, _payload, _ = self.json_request("GET", "/api/state", content_type="")
+        self.assertEqual(status, 200)
+
+    def test_state_version_increases_and_catalog_has_english_fields(self) -> None:
+        v1 = self.service.snapshot()["state_version"]
+        v2 = self.service.snapshot()["state_version"]
+        self.assertIsInstance(v1, int)
+        self.assertGreater(v2, v1)
+        status, payload, _ = self.json_request("GET", "/api/state", content_type="")
+        self.assertEqual(status, 200)
+        self.assertGreater(payload["state_version"], v2)
+        self.assertIn("can_stop", payload)
+        self.assertIsInstance(payload["can_stop"], bool)
+        self.assertIn("language_labels_en", payload)
+        self.assertEqual(payload["language_labels_en"].get("de"), "German")
+        for model in payload["models"]:
+            self.assertTrue(model.get("name_en"), model["id"])
+            self.assertTrue(model.get("description_en"), model["id"])
+        if payload["active_model_info"]:
+            self.assertIn("name_en", payload["active_model_info"])
+
+    def test_state_generation_capabilities_and_no_secret_leak(self) -> None:
+        status, payload, _headers = self.json_request("GET", "/api/state", content_type="")
+        self.assertEqual(status, 200)
+        caps = payload.get("generation_capabilities")
+        self.assertIsInstance(caps, dict)
+        self.assertTrue(caps)
+        for model in payload["models"]:
+            self.assertIn(model["id"], caps)
+            self.assertIsInstance(caps[model["id"]], dict)
+        for model_id, cap in caps.items():
+            model = next(m for m in payload["models"] if m["id"] == model_id)
+            if model.get("engine") in ("omnivoice", "qwen"):
+                self.assertIn("seed", cap)
+                self.assertLessEqual(cap["seed"]["min"], cap["seed"]["max"])
+            else:
+                self.assertEqual(cap, {})
+        self.assertNotIn("utterance_id", json.dumps(payload))
+        self.assertNotIn("chapter_id", json.dumps(payload))
+
+    def test_state_generation_capabilities_are_cached_and_isolated(self) -> None:
+        with mock.patch("web.service.generation.capabilities",
+                        side_effect=AssertionError("Capabilities dürfen nicht neu berechnet werden")) as caps:
+            first = self.service.snapshot()
+            second = self.service.snapshot()
+            self.assertEqual(caps.call_count, 0)
+        self.assertEqual(first["generation_capabilities"], second["generation_capabilities"])
+        # Snapshots must not expose a shared mutable map.
+        for value in first["generation_capabilities"].values():
+            value["mutated"] = True
+        third = self.service.snapshot()
+        self.assertFalse(any("mutated" in value for value in third["generation_capabilities"].values()))
+        self.assertEqual(second["generation_capabilities"], third["generation_capabilities"])
+        bad_sessions = (None, "", "a" * 31, "a" * 33, "g" * 32, "a" * 30 + "-a",
+                        "a" * 15 + " " + "a" * 16, "0x" + "a" * 30)
+        for session in bad_sessions:
+            with self.subTest(session=session):
+                status, payload, _ = self.json_request(
+                    "GET", "/api/chapters", content_type="", session=session,
+                )
+                self.assertEqual(status, 400, payload)
+                self.assertFalse(payload["ok"])
+                self.assertIn("Sitzung", payload["error"])
+                status, payload, _ = self.json_request(
+                    "POST", "/api/prepare", {"text": "Hallo Welt."}, origin=self.base, session=session,
+                )
+                self.assertEqual(status, 400, payload)
+                status, payload, _ = self.json_request(
+                    "POST", "/api/replay", {"chapter_id": "egal", "segment_index": 0},
+                    origin=self.base, session=session,
+                )
+                self.assertEqual(status, 400, payload)
+                status, payload, _ = self.json_request(
+                    "POST", "/api/cancel-chapter", {"chapter_id": "egal"}, origin=self.base, session=session,
+                )
+                self.assertEqual(status, 400, payload)
+                status, payload, _ = self.json_request(
+                    "POST", "/api/delete-chapter", {"chapter_id": "egal"}, origin=self.base, session=session,
+                )
+                self.assertEqual(status, 400, payload)
+        # Token is still required first, even for chapter routes.
+        status, _payload, _ = self.json_request(
+            "GET", "/api/chapters", token=None, content_type="", session=secrets.token_hex(16),
+        )
+        self.assertEqual(status, 403)
+
+    def test_feedback_validation_without_active_utterance(self) -> None:
+        valid = {
+            "utterance_id": "gibtesnicht", "report_seq": 1, "lead": 0.5, "pending": 0.0,
+            "last_seq": 0, "suspended": False, "gaps": 0,
+        }
+        status, payload, _ = self.json_request(
+            "POST", "/api/feedback", valid, token=None, origin=self.base,
+        )
+        self.assertEqual(status, 403)
+        status, payload, _ = self.json_request(
+            "POST", "/api/feedback", valid, origin="https://evil.example",
+        )
+        self.assertEqual(status, 403)
+        status, payload, _ = self.json_request(
+            "POST", "/api/feedback", valid, content_type="text/plain", raw_body=b'{"report_seq":1}',
+        )
+        self.assertEqual(status, 415)
+        status, payload, _ = self.json_request("POST", "/api/feedback", valid, origin=self.base)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["accepted"])
+        bad_payloads = [
+            {**valid, "utterance_id": ""},
+            {**valid, "report_seq": -1},
+            {**valid, "report_seq": True},
+            {**valid, "report_seq": 1.5},
+            {**valid, "last_seq": -1},
+            {**valid, "last_seq": False},
+            {**valid, "gaps": -1},
+            {**valid, "gaps": 1.5},
+            {**valid, "gaps": True},
+            {**valid, "lead": -0.1},
+            {**valid, "lead": "0.5"},
+            {**valid, "pending": True},
+            {**valid, "suspended": "false"},
+        ]
+        for bad in bad_payloads:
+            with self.subTest(bad=bad):
+                status, payload, _ = self.json_request("POST", "/api/feedback", bad, origin=self.base)
+                self.assertEqual(status, 400, payload)
+                self.assertFalse(payload["ok"])
+
+    # -- POST protection -------------------------------------------------------------
+    def test_post_requires_token_origin_and_content_type(self) -> None:
+        status, payload, _ = self.json_request("POST", "/api/speak", {"text": "Hallo"}, token=None)
+        self.assertEqual(status, 403)
+        status, _, _ = self.request("POST", "/api/speak", {"text": "Hallo"}, token="falsch")
+        self.assertEqual(status, 403)
+        status, payload, _ = self.json_request("POST", "/api/speak", {"text": "Hallo"}, origin="https://evil.example")
+        self.assertEqual(status, 403)
+        self.assertIn("Herkunft", payload["error"])
+        status, payload, _ = self.json_request("POST", "/api/speak", {"text": "Hallo"}, content_type="text/plain", raw_body=b'{"text":"Hallo"}')
+        self.assertEqual(status, 415)
+        status, payload, _ = self.json_request("POST", "/api/speak", raw_body=b"{ kaputt")
+        self.assertEqual(status, 400)
+        self.assertIn("JSON", payload["error"])
+        status, payload, _ = self.json_request("POST", "/api/speak", raw_body=b"[1,2,3]")
+        self.assertEqual(status, 400)
+        # same-origin POST with token is accepted by the guard and reaches the handler
+        status, payload, _ = self.json_request("POST", "/api/speak", {"text": "   "}, origin=f"http://127.0.0.1:{self.port}")
+        self.assertEqual(status, 400)
+        self.assertIn("Text", payload["error"])
+
+    def test_error_response_closes_keepalive_connection(self) -> None:
+        body = b'{"text":"Hallo","speed":0.5}'
+        request = (
+            f"POST /api/speak HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            "X-App-Token: falsch\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "\r\n"
+        ).encode("ascii") + body
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(request)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        raw = b"".join(chunks)
+        head, _, payload_raw = raw.partition(b"\r\n\r\n")
+        lines = head.decode("iso-8859-1").split("\r\n")
+        self.assertIn(" 403 ", lines[0])
+        self.assertIn("connection: close", [line.lower() for line in lines[1:]])
+        payload = json.loads(payload_raw.decode("utf-8"))
+        self.assertFalse(payload["ok"])
+        self.assertIn("Token", payload["error"])
+
+    def test_unknown_endpoints(self) -> None:
+        status, payload, _ = self.json_request("GET", "/api/does-not-exist", content_type="")
+        self.assertEqual(status, 404)
+        status, payload, _ = self.json_request("POST", "/api/nope", {})
+        self.assertEqual(status, 404)
+        status, payload, _ = self.json_request("POST", "/api/models/activate", {"model_id": "gibt-es-nicht"})
+        self.assertEqual(status, 404)
+        status, payload, _ = self.json_request("POST", "/api/models/download", {"model_id": "gibt-es-nicht"})
+        self.assertEqual(status, 404)
+        status, payload, _ = self.json_request("POST", "/api/models/verify", {"model_id": "gibt-es-nicht"})
+        self.assertEqual(status, 404)
+        status, payload, _ = self.json_request("POST", "/api/models/delete", {"model_id": "gibt-es-nicht"})
+        self.assertEqual(status, 404)
+
+    def test_task_conflicts_when_idle(self) -> None:
+        status, payload, _ = self.json_request("POST", "/api/models/cancel", {})
+        self.assertEqual(status, 409)
+        self.assertIn("Download", payload["error"])
+        status, payload, _ = self.json_request("GET", "/api/state", content_type="")
+        if payload["state"] == "idle":
+            status, payload2, _ = self.json_request("POST", "/api/pause", {})
+            self.assertEqual(status, 409)
+            status, payload2, _ = self.json_request("POST", "/api/stop", {})
+            self.assertEqual(status, 409)
+
+    def test_settings_update_clamps_and_persists(self) -> None:
+        status, payload, _ = self.json_request("POST", "/api/settings", {"volume": 0.65, "speed": 1.1})
+        self.assertEqual(status, 200)
+        self.assertAlmostEqual(payload["settings"]["volume"], 0.65)
+        self.assertAlmostEqual(payload["settings"]["speed"], 1.1)
+        status, payload, _ = self.json_request("POST", "/api/settings", {"volume": 5, "speed": 0.01})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["settings"]["volume"], 1.0)
+        self.assertEqual(payload["settings"]["speed"], 0.5)
+        status, payload, _ = self.json_request("POST", "/api/settings", {"volume": "abc"})
+        self.assertEqual(status, 400)
+        # restore original values
+        status, payload, _ = self.json_request("POST", "/api/settings", self.original_settings)
+        self.assertEqual(status, 200)
+        self.assertAlmostEqual(payload["settings"]["volume"], self.original_settings["volume"])
+        self.assertAlmostEqual(payload["settings"]["speed"], self.original_settings["speed"])
+
+    def test_voice_upload_rejects_missing_model_context_or_bad_base64(self) -> None:
+        status, snap, _ = self.json_request("GET", "/api/state", content_type="")
+        info = snap.get("active_model_info") or {}
+        cloning = bool(info.get("cloning")) or info.get("mode") == "base"
+        status, payload, _ = self.json_request("POST", "/api/voices/upload", {
+            "name": "Test", "transcript": "", "filename": "ref.wav", "data": "!!!kein-base64!!!",
+        })
+        self.assertIn(status, (400, 409))
+        self.assertFalse(payload["ok"])
+        if not cloning:
+            self.assertEqual(status, 409)
+            self.assertIn("Voice-Cloning", payload["error"])
+        else:
+            self.assertEqual(status, 400)
+        status, payload, _ = self.json_request("POST", "/api/voices/delete", {"clone_id": "clone-gibtesnicht"})
+        self.assertIn(status, (404, 409))
+
+    def test_design_endpoints_validation(self) -> None:
+        status, snap, _ = self.json_request("GET", "/api/state", content_type="")
+        info = snap.get("active_model_info") or {}
+        mode = info.get("mode")
+        can_design = bool(mode == "voice_design" or info.get("engine") == "omnivoice")
+        status, payload, _ = self.json_request("POST", "/api/voices/designs/delete", {"design_id": "design-gibtesnicht"})
+        self.assertIn(status, (404, 409))
+        status, payload, _ = self.json_request("POST", "/api/voices/designs/add", {
+            "name": "Teststimme API", "instruction": "female, low pitch", "speed": 1.1,
+        })
+        if not can_design:
+            self.assertEqual(status, 409)
+            self.assertIn("VoiceDesign", payload["error"])
+        else:
+            self.assertEqual(status, 200)
+            self.assertAlmostEqual(payload["design"]["speed"], 1.1)
+            design_id = payload["design"]["id"]
+            status_up, payload_up, _ = self.json_request("POST", "/api/voices/designs/update", {
+                "design_id": design_id, "speed": 1.25,
+            })
+            self.assertEqual(status_up, 200)
+            self.assertAlmostEqual(payload_up["design"]["speed"], 1.25)
+            status2, _, _ = self.json_request("POST", "/api/voices/designs/delete", {"design_id": design_id})
+            self.assertEqual(status2, 200)
+
+    def test_selection_validation_when_model_active(self) -> None:
+        status, snap, _ = self.json_request("GET", "/api/state", content_type="")
+        if not snap["active_model"] or not snap["active_model_info"]:
+            self.skipTest("Kein aktives Modell installiert")
+        status, payload, _ = self.json_request("POST", "/api/selection", {"language": "xx"})
+        self.assertEqual(status, 400)
+        self.assertIn("Sprache", payload["error"])
+        status, payload, _ = self.json_request("POST", "/api/selection", {"voice_id": "gibt-es-nicht"})
+        self.assertEqual(status, 400)
+        # current selection can be re-applied unchanged when idle
+        if snap["state"] == "idle":
+            status, payload, _ = self.json_request("POST", "/api/selection", {
+                "language": snap["selection"]["language"],
+                "voice_id": snap["selection"]["voice_id"],
+                "instruct": snap["selection"]["instruct"],
+            })
+            if snap["active_model_info"]["instruction"].get("supported"):
+                self.assertEqual(status, 200)
+            else:
+                self.assertIn(status, (200, 400))
+
+
+    # -- browser audio streaming endpoints -----------------------------------------
+    def test_audio_next_requires_token_and_unknown_utterance_is_stale(self) -> None:
+        path = "/api/audio/next?utterance=unbekannt&after=0&timeout=1"
+        status, payload, _ = self.json_request("GET", path, token=None, content_type="")
+        self.assertEqual(status, 403)
+        self.assertFalse(payload["ok"])
+        status, _, _ = self.request("GET", path, token="falsch", content_type="")
+        self.assertEqual(status, 403)
+        status, payload, _ = self.json_request("GET", path, content_type="")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["stale"])
+        self.assertTrue(payload["done"])
+
+    def test_audio_finished_unknown_utterance_is_not_accepted(self) -> None:
+        status, payload, _ = self.json_request("POST", "/api/audio/finished", {"utterance_id": "gibtesnicht"}, token=None)
+        self.assertEqual(status, 403)
+        status, payload, _ = self.json_request(
+            "POST", "/api/audio/finished", {"utterance_id": "gibtesnicht"}, origin="https://evil.example",
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("Herkunft", payload["error"])
+        status, payload, _ = self.json_request(
+            "POST", "/api/audio/finished", raw_body=b'{"utterance_id":"gibtesnicht"}', content_type="text/plain",
+        )
+        self.assertEqual(status, 415)
+        status, payload, _ = self.json_request("POST", "/api/audio/finished", {"utterance_id": "gibtesnicht"})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["accepted"])
+        status, payload, _ = self.json_request("POST", "/api/audio/finished", {"utterance_id": ""})
+        self.assertEqual(status, 400)
+
+    def test_pronunciation_dictionary_api_and_persistence(self) -> None:
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/add", {
+            "word": "SQL", "replacement": "Sequel", "case_sensitive": True,
+        })
+        self.assertEqual(status, 200, payload)
+        entry = payload["entry"]
+        self.assertEqual(entry["word"], "SQL")
+        self.assertEqual(entry["replacement"], "Sequel")
+        self.assertTrue(entry["case_sensitive"])
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/add", {
+            "word": "sql", "replacement": "es-qu-el", "case_sensitive": False,
+        })
+        self.assertEqual(status, 400, payload)
+        status, snap, _headers = self.json_request("GET", "/api/state", content_type="")
+        self.assertEqual(status, 200)
+        self.assertTrue(any(e["id"] == entry["id"] for e in snap["pronunciation"]))
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/add", {
+            "word": "Dr.", "replacement": "Doktor", "case_sensitive": False,
+        })
+        self.assertEqual(status, 200, payload)
+        second = payload["entry"]
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/export", {})
+        self.assertEqual(status, 200, payload)
+        export = payload["export"]
+        self.assertEqual(export["format"], "realtts-pronunciation")
+        self.assertEqual(len(export["entries"]), 2)
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/delete", {"entry_id": second["id"]})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(len(payload["pronunciation"]), 1)
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/delete", {"entry_id": second["id"]})
+        self.assertEqual(status, 404, payload)
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/import", {"export": export})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(len(payload["pronunciation"]), 2)
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/import", {"format": "falsch", "entries": []})
+        self.assertEqual(status, 400, payload)
+        status, payload, _headers = self.json_request("POST", "/api/pronunciation/delete", {"entry_id": entry["id"]})
+        self.assertIn(status, (200, 404))
+
+    # -- local mode host protection ---------------------------------------------------
+    def test_local_mode_rejects_foreign_host_header(self) -> None:
+        status, _headers, _raw = self.request("GET", "/", token=None, content_type="", host="evil.example")
+        self.assertEqual(status, 403)
+        status, payload, _ = self.json_request("GET", "/api/state", content_type="", host="evil.example")
+        self.assertEqual(status, 403)
+        self.assertFalse(payload["ok"])
+        status, _headers, _raw = self.request(
+            "GET", "/", token=None, content_type="", host=f"127.0.0.1:{self.port}",
+        )
+        self.assertEqual(status, 200)
+
+    # -- server mode ---------------------------------------------------------------------
+    def test_server_mode_hides_token_and_checks_origin(self) -> None:
+        token = "test-token-12345"
+        service2 = AppService()
+        server2 = create_server(service2, host="127.0.0.1", port=0, token=token, server_mode=True)
+        port = server2.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=server2.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status, _headers, raw = _http_request(base, "GET", "/", content_type="")
+            self.assertEqual(status, 200)
+            html = raw.decode("utf-8")
+            self.assertNotIn(token, html)
+            self.assertNotIn("__APP_TOKEN__", html)
+            self.assertNotIn("__APP_MODE__", html)
+            self.assertIn('<meta name="app-token" content="">', html)
+            self.assertIn('<meta name="app-mode" content="server">', html)
+            # Server mode accepts a foreign Host header on GET.
+            status, _headers, _raw = _http_request(
+                base, "GET", "/", content_type="", host=f"realtts.local:{port}",
+            )
+            self.assertEqual(status, 200)
+
+            status, payload, _ = _http_json(base, "GET", "/api/state", token=None, content_type="")
+            self.assertEqual(status, 403)
+            self.assertFalse(payload["ok"])
+            status, payload, _ = _http_json(base, "GET", "/api/state", token="falsch", content_type="")
+            self.assertEqual(status, 403)
+            status, payload, _ = _http_json(base, "GET", "/api/state", token=token, content_type="")
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["version"], VERSION)
+
+            settings = {"volume": self.original_settings["volume"], "speed": self.original_settings["speed"]}
+            status, payload, _ = _http_json(
+                base, "POST", "/api/settings", settings, token=token, origin="http://192.168.1.99:8765",
+            )
+            self.assertEqual(status, 403)
+            self.assertIn("Herkunft", payload["error"])
+            status, payload, _ = _http_json(
+                base, "POST", "/api/settings", settings, token=token, origin=f"http://127.0.0.1:{port}",
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(payload["ok"])
+            self.assertAlmostEqual(payload["settings"]["volume"], self.original_settings["volume"])
+            self.assertAlmostEqual(payload["settings"]["speed"], self.original_settings["speed"])
+            # Foreign Host is fine as long as Origin's netloc matches it exactly.
+            host = f"realtts.local:{port}"
+            status, payload, _ = _http_json(
+                base, "POST", "/api/settings", settings, token=token,
+                origin=f"http://{host}", host=host,
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(payload["ok"])
+            # Unmatched Host/Origin pair is still rejected.
+            status, payload, _ = _http_json(
+                base, "POST", "/api/settings", settings, token=token,
+                origin=f"http://{host}", host=f"127.0.0.1:{port}",
+            )
+            self.assertEqual(status, 403)
+            self.assertIn("Herkunft", payload["error"])
+        finally:
+            try:
+                service2.set_settings(self.original_settings["volume"], self.original_settings["speed"])
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                service2.shutdown()
+            finally:
+                server2.shutdown()
+                server2.server_close()
+                thread.join(timeout=5)
+
+
+class _FakeEngine:
+    engine_id = "fake"
+    load_started = threading.Event()
+    load_gate: threading.Event | None = None
+    chunk_count = 4
+    delay = 0.0
+    synthesize_calls = 0
+
+    def __init__(self, model: dict) -> None:
+        self.model = model
+
+    def list_voices(self) -> list[Voice]:
+        return [Voice(id="fake:de", label="Fake", language="de", language_name="german")]
+
+    def load(self, root, cancel=None) -> None:
+        type(self).load_started.set()
+        gate = type(self).load_gate
+        if gate is not None:
+            gate.wait(5.0)
+
+    def synthesize_stream(self, text: str, voice: Voice, cancel: threading.Event, instruct: str = ""):
+        type(self).synthesize_calls += 1
+        for _ in range(type(self).chunk_count):
+            if cancel.is_set():
+                return
+            if type(self).delay:
+                time.sleep(type(self).delay)
+            yield AudioChunk(pcm=b"\x01\x00" * 2400, sample_rate=24000)
+
+    def stop(self) -> None:
+        pass
+
+    def unload(self) -> None:
+        pass
+
+
+class PlaybackApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls._patches = _isolated_voice_patches(Path(cls._tmp.name))
+        cls._patches += [
+            mock.patch("web.service.create_engine", side_effect=lambda model: _FakeEngine(model)),
+            mock.patch("core.playback.create_engine", side_effect=lambda model: _FakeEngine(model)),
+        ]
+        for patch in cls._patches:
+            patch.start()
+        cls.service = AppService()
+        model = next(m for m in cls.service.manager.models() if "de" in m.get("languages", []))
+        cls.model_id = model["id"]
+        cls._original_status = cls.service.manager.status
+
+        def fake_status(model_id: str) -> dict:
+            result = dict(cls._original_status(model_id))
+            if model_id == cls.model_id:
+                result["installed"] = True
+            return result
+
+        cls.service.manager.status = fake_status
+        cls.service.active_model_id = cls.model_id
+        cls.service.settings.set("active_model", cls.model_id, save=False)
+        cls.server = create_server(cls.service, host="127.0.0.1", port=0)
+        cls.port = cls.server.server_address[1]
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.token = cls.server.token
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            cls.service.shutdown()
+        finally:
+            cls.server.shutdown()
+            cls.server.server_close()
+            for patch in reversed(cls._patches):
+                patch.stop()
+            cls._tmp.cleanup()
+
+    def setUp(self) -> None:
+        _FakeEngine.load_started = threading.Event()
+        _FakeEngine.load_gate = None
+        _FakeEngine.chunk_count = 4
+        _FakeEngine.delay = 0.0
+        _FakeEngine.synthesize_calls = 0
+        self.wait_for(lambda: self.service.playback.state() == "idle" and self.service.state == "idle")
+        self.service.playback.unload()
+        self.wait_for(lambda: self.service.playback.loaded_model_id() is None)
+
+    def wait_for(self, predicate, timeout: float = 5.0) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return
+            time.sleep(0.02)
+        self.fail("Bedingung nicht innerhalb des Timeouts erfüllt")
+
+    def post(self, path: str, body: dict | None = None):
+        return _http_json(self.base, "POST", path, body or {}, token=self.token,
+                          origin=self.base)
+
+    def next_chunk(self, utterance_id: str, after: int = 0, timeout: float = 5.0):
+        path = f"/api/audio/next?utterance={utterance_id}&after={after}&timeout={timeout}"
+        return _http_json(self.base, "GET", path, token=self.token, content_type="")
+
+    def speak(self, text: str = "Hallo Welt.") -> str:
+        status, payload, _headers = self.post("/api/speak", {"text": text})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("utterance_id"))
+        return str(payload["utterance_id"])
+
+    def test_speak_persists_speed_and_volume(self) -> None:
+        original = dict(self.service.snapshot()["settings"])
+        self.addCleanup(self.service.set_settings,
+                        volume=original["volume"], speed=original["speed"])
+        status, payload, _headers = self.post("/api/speak", {
+            "text": "Hallo Welt.", "speed": 1.5, "volume": 0.35,
+        })
+        self.assertEqual(status, 200, payload)
+        persisted = settings_mod.Settings()
+        self.assertAlmostEqual(float(persisted.get("speed")), 1.5)
+        self.assertAlmostEqual(float(persisted.get("volume")), 0.35)
+        status, payload, _headers = self.post("/api/stop", {})
+        self.assertEqual(status, 200, payload)
+        self.wait_for(lambda: self.service.state == "idle")
+
+    def test_speak_stream_finish_and_idle(self) -> None:
+        utterance_id = self.speak()
+        self.wait_for(lambda: self.service.state == "playing")
+        status, payload, _headers = self.post("/api/pause", {})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("paused"))
+        status, payload, _headers = self.post("/api/resume", {})
+        self.assertEqual(status, 200, payload)
+        self.assertFalse(payload.get("paused"))
+        sequence: list[int] = []
+        after = 0
+        while True:
+            status, payload, _headers = self.next_chunk(utterance_id, after)
+            self.assertEqual(status, 200, payload)
+            if payload.get("pending"):
+                continue
+            if payload.get("done"):
+                self.assertFalse(payload.get("cancelled"), payload)
+                self.assertFalse(payload.get("error"), payload)
+                break
+            after = int(payload["seq"])
+            sequence.append(after)
+            self.assertTrue(payload.get("pcm"))
+        self.assertEqual(sequence, [1, 2, 3, 4])
+        status, payload, _headers = self.post("/api/audio/finished", {"utterance_id": utterance_id})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("accepted"))
+        self.wait_for(lambda: self.service.state == "idle")
+        snap = self.service.snapshot()
+        self.assertFalse(snap["error"])
+        metrics = snap["last_metrics"]
+        self.assertIsNotNone(metrics)
+        self.assertFalse(metrics["cancelled"])
+        self.assertAlmostEqual(metrics["audio_seconds"], 0.4, delta=0.05)
+
+    def test_stop_during_loading_aborts_synthesis(self) -> None:
+        gate = threading.Event()
+        _FakeEngine.load_gate = gate
+        utterance_id = self.speak()
+        self.assertTrue(_FakeEngine.load_started.wait(2.0))
+        self.assertEqual(self.service.snapshot()["state"], "loading")
+        self.assertTrue(self.service.snapshot()["can_stop"])
+        status, payload, _headers = self.post("/api/stop", {})
+        self.assertEqual(status, 200, payload)
+        gate.set()
+        self.wait_for(lambda: self.service.state == "idle")
+        self.assertEqual(_FakeEngine.synthesize_calls, 0)
+        status, payload, _headers = self.next_chunk(utterance_id, 0, timeout=0.2)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("done"))
+        self.assertTrue(payload.get("stale") or payload.get("cancelled"))
+
+    def test_stop_rejected_during_activation_preload(self) -> None:
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        _FakeEngine.load_gate = gate
+        status, payload, _headers = self.post("/api/models/activate", {"model_id": self.model_id})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(_FakeEngine.load_started.wait(2.0))
+        snap = self.service.snapshot()
+        self.assertEqual(snap["state"], "loading")
+        self.assertFalse(snap["can_stop"])
+        status, payload, _headers = self.post("/api/stop", {})
+        self.assertEqual(status, 409, payload)
+        gate.set()
+        self.wait_for(lambda: self.service.state == "idle")
+        self.assertTrue(self.service.snapshot()["can_stop"] is False)
+
+    def test_stop_mid_stream_and_state_returns_idle(self) -> None:
+        _FakeEngine.chunk_count = 200
+        _FakeEngine.delay = 0.01
+        utterance_id = self.speak()
+        self.wait_for(lambda: self.service.state == "playing")
+        status, payload, _headers = self.next_chunk(utterance_id, 0)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload.get("seq"), 1)
+        started = time.time()
+        status, payload, _headers = self.post("/api/stop", {})
+        self.assertEqual(status, 200, payload)
+        self.wait_for(lambda: self.service.state == "idle", timeout=3.0)
+        self.assertLess(time.time() - started, 3.0)
+        self.assertFalse(self.service.snapshot()["error"])
+        metrics = self.service.snapshot()["last_metrics"]
+        self.assertTrue(metrics["cancelled"])
+        status, payload, _headers = self.next_chunk(utterance_id, 1, timeout=0.2)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("done"))
+        self.assertTrue(payload.get("stale") or payload.get("cancelled"))
+
+    def test_speak_rejected_while_active_model_download_runs(self) -> None:
+        feed_before = self.service.playback._feed
+        with mock.patch.object(self.service.tasks, "running_kind", return_value="download"), \
+                mock.patch.object(self.service, "task", {"kind": "download", "model_id": self.model_id}):
+            status, payload, _headers = self.post("/api/speak", {"text": "Hallo Welt."})
+        self.assertEqual(status, 409, payload)
+        self.assertFalse(payload["ok"])
+        time.sleep(0.05)
+        self.assertEqual(self.service.state, "idle")
+        self.assertEqual(_FakeEngine.synthesize_calls, 0)
+        self.assertIs(self.service.playback._feed, feed_before)
+        # A running download for another model does not block speaking the active model.
+        with mock.patch.object(self.service.tasks, "running_kind", return_value="download"), \
+                mock.patch.object(self.service, "task", {"kind": "download", "model_id": "other-model"}):
+            utterance_id = self.speak()
+        self.wait_for(lambda: self.service.state in ("playing", "loading"))
+        status, payload, _headers = self.post("/api/stop", {})
+        self.assertEqual(status, 200, payload)
+        self.wait_for(lambda: self.service.state == "idle")
+        self.assertTrue(utterance_id)
+
+    def test_head_audio_next_does_not_consume_chunk(self) -> None:
+        utterance_id = self.speak()
+        self.wait_for(lambda: self.service.state == "playing")
+        self.wait_for(lambda: (feed := self.service.playback._feed) is not None
+                      and feed.buffered_seconds() > 0)
+        path = f"/api/audio/next?utterance={utterance_id}&after=0&timeout=5"
+        status, _payload, _headers = _http_json(
+            self.base, "HEAD", path, token=self.token, content_type="",
+        )
+        self.assertEqual(status, 405)
+        status, payload, _headers = self.next_chunk(utterance_id, 0)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload.get("seq"), 1)
+        status, _payload, _headers = self.post("/api/stop", {})
+        self.assertEqual(status, 200)
+        self.wait_for(lambda: self.service.state == "idle")
+
+    def test_speak_mode_pauses_and_generation_validation(self) -> None:
+        for bad in ("live2", 1, True, []):
+            status, payload, _ = self.post("/api/speak", {"text": "Hallo Welt.", "mode": bad})
+            self.assertEqual(status, 400, payload)
+        for bad in (
+            {"sentence": -1}, {"line": 10001}, {"paragraph": 1.5}, {"sentence": True},
+            {"unbekannt": 10}, {"sentence": "100"}, [],
+        ):
+            status, payload, _ = self.post("/api/speak", {"text": "Hallo Welt.", "pauses_ms": bad})
+            self.assertEqual(status, 400, payload)
+        # Unsupported generation override is rejected before queueing, validated fresh on submit.
+        with mock.patch("web.service.generation.validate_generation",
+                        wraps=generation_mod.validate_generation) as validate:
+            status, payload, _ = self.post("/api/speak", {"text": "Hallo Welt.", "generation": {"seed": 7}})
+            self.assertEqual(status, 400, payload)
+            self.assertGreaterEqual(validate.call_count, 1)
+        self.assertIn("seed", payload["error"].lower())
+        self.assertEqual(_FakeEngine.synthesize_calls, 0)
+        for bad in ({"seed": True}, {"seed": -1}, {"seed": "7"}, {"seed": 2 ** 31}, {"foo": 1}, []):
+            status, payload, _ = self.post("/api/speak", {"text": "Hallo Welt.", "generation": bad})
+            self.assertEqual(status, 400, payload)
+        # Valid mode, partial pauses and empty generation are accepted.
+        status, payload, _ = self.post("/api/speak", {
+            "text": "Hallo Welt.", "mode": "balanced", "pauses_ms": {"line": 100},
+            "generation": {},
+        })
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("utterance_id"))
+        status, _payload, _ = self.post("/api/stop", {})
+        self.assertEqual(status, 200)
+        self.wait_for(lambda: self.service.state == "idle")
+
+    def test_feedback_accepts_ordered_reports_and_rejects_stale(self) -> None:
+        utterance_id = self.speak("Hallo Welt.")
+        self.wait_for(lambda: self.service.state == "playing")
+        base = {
+            "utterance_id": utterance_id, "report_seq": 1, "lead": 0.5, "pending": 0.1,
+            "last_seq": 0, "suspended": False, "gaps": 0,
+        }
+        status, payload, _ = self.post("/api/feedback", base)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["accepted"])
+        # Same or older report_seq is out of order.
+        status, payload, _ = self.post("/api/feedback", base)
+        self.assertEqual(status, 200, payload)
+        self.assertFalse(payload["accepted"])
+        status, payload, _ = self.post("/api/feedback", {**base, "report_seq": 0})
+        self.assertFalse(payload["accepted"])
+        status, payload, _ = self.post("/api/feedback", {
+            **base, "report_seq": 2, "lead": 0.25, "pending": 0.0, "last_seq": 1,
+            "suspended": True, "gaps": 1,
+        })
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["accepted"])
+        # Invalid types/values are rejected with 400 even for an active utterance.
+        for bad in (
+            {"lead": -1}, {"pending": -0.5}, {"gaps": -1}, {"gaps": 1.5},
+            {"report_seq": -1}, {"last_seq": -1}, {"suspended": 1},
+        ):
+            status, payload, _ = self.post("/api/feedback", {**base, "report_seq": 9, **bad})
+            self.assertEqual(status, 400, payload)
+        # Never leak the utterance id through the shared state snapshot.
+        _status, snap, _ = _http_json(self.base, "GET", "/api/state", token=self.token, content_type="")
+        self.assertNotIn("utterance_id", json.dumps(snap))
+        status, _payload, _ = self.post("/api/stop", {})
+        self.assertEqual(status, 200)
+        self.wait_for(lambda: self.service.state == "idle")
+        status, payload, _ = self.post("/api/feedback", {**base, "report_seq": 3})
+        self.assertEqual(status, 200, payload)
+        self.assertFalse(payload["accepted"])
+
+
+class _ChapterFakeEngine(_FakeEngine):
+    render_gate: threading.Event | None = None
+    render_started = threading.Event()
+    generation_calls: list[dict] = []
+
+    def synthesize_stream(self, text: str, voice: Voice, cancel: threading.Event, instruct: str = "",
+                          generation=None):
+        type(self).synthesize_calls += 1
+        type(self).generation_calls.append(dict(generation) if generation else {})
+        type(self).render_started.set()
+        gate = type(self).render_gate
+        if gate is not None:
+            gate.wait(5.0)
+        for _ in range(2):
+            if cancel.is_set():
+                return
+            yield AudioChunk(pcm=b"\x02\x00" * 2400, sample_rate=24000)
+
+
+class ChapterApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls._patches = _isolated_voice_patches(Path(cls._tmp.name))
+        cls._patches += [
+            mock.patch("core.chapter_store.CACHE_DIR", Path(cls._tmp.name) / "cache"),
+            mock.patch("web.service.create_engine", side_effect=lambda model: _ChapterFakeEngine(model)),
+            mock.patch("core.playback.create_engine", side_effect=lambda model: _ChapterFakeEngine(model)),
+        ]
+        for patch in cls._patches:
+            patch.start()
+        cls.service = AppService()
+        model = next(m for m in cls.service.manager.models() if "de" in m.get("languages", []))
+        cls.model_id = model["id"]
+        cls._original_status = cls.service.manager.status
+
+        def fake_status(model_id: str) -> dict:
+            result = dict(cls._original_status(model_id))
+            if model_id == cls.model_id:
+                result["installed"] = True
+            return result
+
+        cls.service.manager.status = fake_status
+        cls.service.active_model_id = cls.model_id
+        cls.service.settings.set("active_model", cls.model_id, save=False)
+        cls.server = create_server(cls.service, host="127.0.0.1", port=0)
+        cls.port = cls.server.server_address[1]
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.token = cls.server.token
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _ChapterFakeEngine.render_gate = None
+        try:
+            cls.service.shutdown()
+        finally:
+            cls.server.shutdown()
+            cls.server.server_close()
+            for patch in reversed(cls._patches):
+                patch.stop()
+            cls._tmp.cleanup()
+
+    def setUp(self) -> None:
+        _ChapterFakeEngine.render_gate = None
+        _ChapterFakeEngine.render_started = threading.Event()
+        _ChapterFakeEngine.synthesize_calls = 0
+        _ChapterFakeEngine.generation_calls = []
+        self.wait_for(lambda: self.service.playback.state() == "idle" and self.service.state == "idle")
+
+    def wait_for(self, predicate, timeout: float = 6.0) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return
+            time.sleep(0.02)
+        self.fail("Bedingung nicht innerhalb des Timeouts erfüllt")
+
+    def post(self, path: str, body: dict | None = None, session: str | None = None):
+        return _http_json(self.base, "POST", path, body or {}, token=self.token,
+                          origin=self.base, session=session)
+
+    def get_chapters(self, session: str):
+        return _http_json(self.base, "GET", "/api/chapters", token=self.token,
+                          content_type="", session=session)
+
+    def chapter_state(self, owner: str, chapter_id: str) -> dict | None:
+        status, payload, _ = self.get_chapters(owner)
+        self.assertEqual(status, 200, payload)
+        return next((c for c in payload["chapters"] if c["chapter_id"] == chapter_id), None)
+
+    def wait_chapter(self, owner: str, chapter_id: str, state: str = "ready") -> dict:
+        deadline = time.time() + 6.0
+        last: dict | None = None
+        while time.time() < deadline:
+            status, payload, _ = self.get_chapters(owner)
+            self.assertEqual(status, 200, payload)
+            last = next((c for c in payload["chapters"] if c["chapter_id"] == chapter_id), None)
+            if last is not None and last["state"] == state:
+                return last
+            if last is not None and last["state"] == "failed":
+                self.fail(f"Kapitel fehlgeschlagen: {last}")
+            time.sleep(0.02)
+        self.fail(f"Kapitel nicht im Zustand {state}: {last}")
+
+    def next_chunk(self, utterance_id: str, after: int = 0, timeout: float = 5.0, session=None):
+        path = f"/api/audio/next?utterance={utterance_id}&after={after}&timeout={timeout}"
+        return _http_json(self.base, "GET", path, token=self.token, content_type="", session=session)
+
+    def _prepare(self, owner: str, text: str = "Hallo Welt. Zweiter Satz.\n\nDritter Absatz.",
+                 origin: int = 7) -> str:
+        status, payload, _ = self.post(
+            "/api/prepare", {"text": text, "origin": origin}, session=owner,
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["chapter_id"])
+        return str(payload["chapter_id"])
+
+    def test_prepare_list_replay_and_audio_session_isolation(self) -> None:
+        owner = secrets.token_hex(16)
+        other = secrets.token_hex(16)
+        chapter_id = self._prepare(owner, origin=13)
+        chapter = self.wait_chapter(owner, chapter_id)
+        self.assertEqual(chapter["origin"], 13)
+        self.assertEqual(chapter["segments"], 3)
+        self.assertEqual(chapter["starts"][0], 0)
+        self.assertEqual(len(chapter["starts"]), 3)
+        self.assertGreater(chapter["bytes"], 0)
+        self.assertGreater(chapter["seconds"], 0)
+        self.assertEqual(chapter["error"], "")
+        # Another session sees nothing and cannot access or abort the chapter.
+        status, payload, _ = self.get_chapters(other)
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["chapters"], [])
+        status, payload, _ = self.post("/api/replay", {
+            "chapter_id": chapter_id, "segment_index": 0, "speed": 1.0, "pauses_ms": {},
+        }, session=other)
+        self.assertEqual(status, 404, payload)
+        status, payload, _ = self.post("/api/cancel-chapter", {"chapter_id": chapter_id}, session=other)
+        self.assertEqual(status, 404, payload)
+        status, payload, _ = self.post("/api/delete-chapter", {"chapter_id": chapter_id}, session=other)
+        self.assertEqual(status, 404, payload)
+        self.assertEqual(self.wait_chapter(owner, chapter_id)["state"], "ready")
+
+        calls_before = _ChapterFakeEngine.synthesize_calls
+        status, payload, _ = self.post("/api/replay", {
+            "chapter_id": chapter_id, "segment_index": 1, "speed": 1.25,
+            "pauses_ms": {"sentence": 50, "line": 100, "paragraph": 200},
+        }, session=owner)
+        self.assertEqual(status, 200, payload)
+        utterance_id = payload["utterance_id"]
+        self.assertRegex(utterance_id, r"^[0-9a-f]{32}$")
+        self.wait_for(lambda: self.service.state == "playing")
+        # Replay secret and chapter id never appear in shared state.
+        _status, snap, _ = _http_json(self.base, "GET", "/api/state", token=self.token, content_type="")
+        raw_state = json.dumps(snap)
+        self.assertNotIn(utterance_id, raw_state)
+        self.assertNotIn(chapter_id, raw_state)
+        # Replay audio/next and finished require the owning session header.
+        status, payload, _ = self.next_chunk(utterance_id, 0, timeout=0.2, session=None)
+        self.assertEqual(status, 403, payload)
+        status, payload, _ = self.next_chunk(utterance_id, 0, timeout=0.2, session=other)
+        self.assertEqual(status, 403, payload)
+        status, payload, _ = self.post("/api/audio/finished", {"utterance_id": utterance_id},
+                                       session=None)
+        self.assertEqual(status, 403, payload)
+        status, payload, _ = self.post("/api/audio/finished", {"utterance_id": utterance_id},
+                                       session=other)
+        self.assertEqual(status, 403, payload)
+        seq = 0
+        chunks = 0
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            status, payload, _ = self.next_chunk(utterance_id, seq, timeout=1.0, session=owner)
+            self.assertEqual(status, 200, payload)
+            if payload.get("pending"):
+                continue
+            if payload.get("done"):
+                self.assertFalse(payload.get("cancelled"), payload)
+                self.assertFalse(payload.get("error"), payload)
+                break
+            seq = int(payload["seq"])
+            chunks += 1
+            self.assertTrue(payload.get("pcm"))
+        self.assertGreater(chunks, 0)
+        status, payload, _ = self.post("/api/audio/finished", {"utterance_id": utterance_id},
+                                       session=owner)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["accepted"])
+        self.wait_for(lambda: self.service.state == "idle")
+        self.assertEqual(_ChapterFakeEngine.synthesize_calls, calls_before,
+                         "Replay darf kein Modell laden oder synthetisieren")
+        _status, snap, _ = _http_json(self.base, "GET", "/api/state", token=self.token, content_type="")
+        self.assertNotIn(utterance_id, json.dumps(snap))
+        self.assertNotIn("utterance_id", json.dumps(snap))
+        self.assertNotIn(chapter_id, json.dumps(snap))
+        metrics = snap.get("last_metrics") or {}
+        self.assertNotIn("utterance_id", metrics)
+        self.assertNotIn("chapter_id", metrics)
+        # Owner can delete its chapter; afterwards it is gone.
+        status, payload, _ = self.post("/api/delete-chapter", {"chapter_id": chapter_id}, session=owner)
+        self.assertEqual(status, 200, payload)
+        status, payload, _ = self.get_chapters(owner)
+        self.assertEqual(payload["chapters"], [])
+
+    def test_foreign_owner_cannot_cancel_running_chapter(self) -> None:
+        owner = secrets.token_hex(16)
+        other = secrets.token_hex(16)
+        gate = threading.Event()
+        _ChapterFakeEngine.render_gate = gate
+        self.addCleanup(gate.set)
+        try:
+            chapter_id = self._prepare(owner)
+            self.assertTrue(_ChapterFakeEngine.render_started.wait(4.0))
+            self.wait_for(lambda: (self.chapter_state(owner, chapter_id) or {}).get("state") == "rendering")
+            status, payload, _ = self.post("/api/cancel-chapter", {"chapter_id": chapter_id}, session=other)
+            self.assertEqual(status, 404, payload)
+            time.sleep(0.1)
+            self.assertEqual(self.chapter_state(owner, chapter_id)["state"], "rendering")
+            status, payload, _ = self.post("/api/cancel-chapter", {"chapter_id": chapter_id}, session=owner)
+            self.assertEqual(status, 200, payload)
+            self.wait_for(lambda: (self.chapter_state(owner, chapter_id) or {}).get("state") == "cancelled")
+            gate.set()
+            time.sleep(0.1)
+            self.assertEqual(self.chapter_state(owner, chapter_id)["state"], "cancelled")
+            status, payload, _ = self.post("/api/replay", {
+                "chapter_id": chapter_id, "segment_index": 0, "speed": 1.0, "pauses_ms": {},
+            }, session=owner)
+            self.assertEqual(status, 409, payload)
+        finally:
+            _ChapterFakeEngine.render_gate = None
+            gate.set()
+
+    def test_prepare_busy_state_blocks_followups_and_stop(self) -> None:
+        owner = secrets.token_hex(16)
+        gate = threading.Event()
+        _ChapterFakeEngine.render_gate = gate
+        self.addCleanup(gate.set)
+        try:
+            chapter_id = self._prepare(owner)
+            self.assertTrue(_ChapterFakeEngine.render_started.wait(4.0))
+            self.wait_for(lambda: (self.chapter_state(owner, chapter_id) or {}).get("state") == "rendering")
+            # The service is busy while rendering, not idle for follow-up jobs.
+            status, snap, _ = _http_json(self.base, "GET", "/api/state", token=self.token, content_type="")
+            self.assertEqual(status, 200)
+            self.assertEqual(snap["state"], "loading")
+            self.assertFalse(snap["can_stop"])
+            status, payload, _ = self.post("/api/speak", {"text": "Hallo Welt."})
+            self.assertEqual(status, 409, payload)
+            status, payload, _ = self.post("/api/prepare", {"text": "Zweites Kapitel."}, session=owner)
+            self.assertEqual(status, 409, payload)
+            status, payload, _ = self.post("/api/replay", {
+                "chapter_id": chapter_id, "segment_index": 0, "speed": 1.0, "pauses_ms": {},
+            }, session=owner)
+            self.assertEqual(status, 409, payload)
+            # /api/stop must not abort the running render job.
+            status, payload, _ = self.post("/api/stop", {})
+            self.assertEqual(status, 409, payload)
+            time.sleep(0.1)
+            self.assertEqual(self.chapter_state(owner, chapter_id)["state"], "rendering")
+            gate.set()
+            self.wait_chapter(owner, chapter_id)
+            status, snap, _ = _http_json(self.base, "GET", "/api/state", token=self.token, content_type="")
+            self.assertEqual(status, 200)
+            self.assertEqual(snap["state"], "idle")
+            status, payload, _ = self.post("/api/speak", {"text": "Hallo Welt."})
+            self.assertEqual(status, 200, payload)
+            status, _payload, _ = self.post("/api/stop", {})
+            self.assertEqual(status, 200)
+            self.wait_for(lambda: self.service.state == "idle")
+        finally:
+            _ChapterFakeEngine.render_gate = None
+            gate.set()
+
+    def test_prepare_and_replay_validation(self) -> None:
+        owner = secrets.token_hex(16)
+        for origin in (-1, "5", True, 1.5):
+            status, payload, _ = self.post("/api/prepare", {"text": "Hallo Welt.", "origin": origin},
+                                           session=owner)
+            self.assertEqual(status, 400, payload)
+        status, payload, _ = self.post("/api/prepare", {"text": "   ", "origin": 0}, session=owner)
+        self.assertEqual(status, 400, payload)
+        status, payload, _ = self.post("/api/prepare", {
+            "text": "Hallo Welt.", "origin": 0, "pauses_ms": {"line": -1},
+        }, session=owner)
+        self.assertEqual(status, 400, payload)
+        status, payload, _ = self.post("/api/prepare", {
+            "text": "Hallo Welt.", "origin": 0, "generation": {"seed": 12},
+        }, session=owner)
+        self.assertEqual(status, 400, payload)
+        chapter_id = self._prepare(owner, "Hallo Welt. Zweiter Satz.", origin=0)
+        self.wait_chapter(owner, chapter_id)
+        for bad in (-1, 1.5, "0", True):
+            status, payload, _ = self.post("/api/replay", {
+                "chapter_id": chapter_id, "segment_index": bad, "speed": 1.0, "pauses_ms": {},
+            }, session=owner)
+            self.assertEqual(status, 400, payload)
+        status, payload, _ = self.post("/api/replay", {
+            "chapter_id": chapter_id, "segment_index": 5, "speed": 1.0, "pauses_ms": {},
+        }, session=owner)
+        self.assertEqual(status, 400, payload)
+        status, payload, _ = self.post("/api/replay", {
+            "chapter_id": chapter_id, "segment_index": 0, "speed": "abc", "pauses_ms": {},
+        }, session=owner)
+        self.assertEqual(status, 400, payload)
+        status, payload, _ = self.post("/api/replay", {
+            "chapter_id": chapter_id, "segment_index": 0, "speed": 1.0,
+            "pauses_ms": {"paragraph": -5},
+        }, session=owner)
+        self.assertEqual(status, 400, payload)
+        status, payload, _ = self.post("/api/replay", {
+            "chapter_id": "ch-unbekannt", "segment_index": 0, "speed": 1.0, "pauses_ms": {},
+        }, session=owner)
+        self.assertEqual(status, 404, payload)
+        status, payload, _ = self.post("/api/cancel-chapter", {"chapter_id": "ch-unbekannt"}, session=owner)
+        self.assertEqual(status, 404, payload)
+        status, payload, _ = self.post("/api/delete-chapter", {"chapter_id": "ch-unbekannt"}, session=owner)
+        self.assertEqual(status, 404, payload)
+        status, payload, _ = self.post("/api/prepare", {"text": "   "}, session=owner)
+        self.assertEqual(status, 400, payload)
+
+
+class ImportCloneOmniVoiceTests(unittest.TestCase):
+    MODEL_ID = "omnivoice-bf16"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        self.service = AppService()
+        self.addCleanup(self.service.shutdown)
+        self.service.active_model_id = self.MODEL_ID
+        self.service.settings.set("active_model", self.MODEL_ID, save=False)
+
+    def test_import_rejects_missing_transcript_for_omnivoice(self) -> None:
+        for ref_text in ("", "   "):
+            payload = {
+                "format": "realtts-clone",
+                "version": 1,
+                "name": "Ohne Transkript",
+                "ref_text": ref_text,
+                "original_name": "ref.wav",
+                "audio_base64": "AAAA",
+            }
+            with self.assertRaises(ApiError) as ctx:
+                self.service.import_clone(payload)
+            self.assertIn("Transkript", ctx.exception.message)
+            self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(clones.list_clones(), [])
+        with self.assertRaises(ApiError) as ctx:
+            self.service.import_clone([])
+        self.assertIn("Stimmendatei", ctx.exception.message)
+
+
+class ActivationRollbackTests(unittest.TestCase):
+    MODEL_A = "piper-de-kerstin-medium"
+    MODEL_B = "piper-de-thorsten"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        fail_ids = {self.MODEL_B}
+
+        class _LoadFailEngine(_FakeEngine):
+            def load(self, root, cancel=None) -> None:
+                if self.model.get("id") in fail_ids:
+                    raise RuntimeError("Testfehler beim Laden")
+                super().load(root, cancel=cancel)
+
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        self._patches += [
+            mock.patch("web.service.create_engine", side_effect=lambda model: _LoadFailEngine(model)),
+            mock.patch("core.playback.create_engine", side_effect=lambda model: _LoadFailEngine(model)),
+        ]
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+
+    def test_failed_activation_rolls_back_and_saves_previous_model(self) -> None:
+        service = AppService()
+        self.addCleanup(service.shutdown)
+        original_status = service.manager.status
+
+        def fake_status(model_id: str) -> dict:
+            result = dict(original_status(model_id))
+            if model_id in (self.MODEL_A, self.MODEL_B):
+                result["installed"] = True
+            return result
+
+        service.manager.status = fake_status
+        service.active_model_id = self.MODEL_A
+        service.settings.set("active_model", self.MODEL_A)
+
+        with self.assertLogs(level="WARNING") as logs:
+            service.activate_model(self.MODEL_B)
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not (service.state == "idle" and service.error_message):
+                time.sleep(0.02)
+
+        self.assertEqual(service.state, "idle")
+        self.assertEqual(service.active_model_id, self.MODEL_A)
+        snap = service.snapshot()
+        self.assertEqual(snap["state"], "idle")
+        self.assertEqual(snap["active_model"], self.MODEL_A)
+        self.assertEqual(snap["error"], "Modell konnte nicht geladen werden.")
+        self.assertNotIn("Testfehler beim Laden", json.dumps(snap))
+        self.assertNotIn("Testfehler beim Laden", "\n".join(logs.output))
+        self.assertEqual(service.settings.get("active_model"), self.MODEL_A)
+        self.assertEqual(settings_mod.Settings().get("active_model"), self.MODEL_A)
+
+
+class ModelRepairTests(unittest.TestCase):
+    MODEL_ID = "piper-de-kerstin-medium"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        self.service = AppService()
+        original_status = self.service.manager.status
+
+        def fake_status(model_id: str) -> dict:
+            result = dict(original_status(model_id))
+            if model_id == self.MODEL_ID:
+                result["installed"] = True
+            return result
+
+        self.service.manager.status = fake_status
+        self.service.active_model_id = self.MODEL_ID
+        self.service.settings.set("active_model", self.MODEL_ID, save=False)
+        self.service.tasks.start_download = mock.Mock(return_value=True)
+        self.service.playback.unload = mock.Mock()
+        self.server = create_server(self.service, host="127.0.0.1", port=0)
+        self.port = self.server.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.token = self.server.token
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self) -> None:
+        try:
+            self.service.shutdown()
+        finally:
+            self.server.shutdown()
+            self.server.server_close()
+            self.thread.join(timeout=5)
+
+    def post(self, path: str, body: dict | None = None):
+        return _http_json(self.base, "POST", path, body or {}, token=self.token, origin=self.base)
+
+    def test_installed_model_download_requires_repair_flag(self) -> None:
+        status, payload, _headers = self.post("/api/models/download", {"model_id": self.MODEL_ID})
+        self.assertEqual(status, 409, payload)
+        self.assertIn("installiert", payload["error"])
+        self.service.tasks.start_download.assert_not_called()
+
+    def test_repair_unloads_resets_verify_and_starts_download(self) -> None:
+        self.service.playback._loaded_model_id = self.MODEL_ID
+        self.service.verify_result = {
+            "model_id": self.MODEL_ID, "ok": False, "messages": ["SHA-256 stimmt nicht"],
+        }
+        self.service.error_message = "Integritätsprüfung fehlgeschlagen"
+        status, payload, _headers = self.post(
+            "/api/models/download", {"model_id": self.MODEL_ID, "repair": True},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.service.playback.unload.assert_called_once()
+        self.service.tasks.start_download.assert_called_once_with(self.MODEL_ID)
+        snap = self.service.snapshot()
+        self.assertIsNone(snap["verify_result"])
+        self.assertEqual(snap["error"], "")
+        self.assertEqual(snap["task"]["kind"], "download")
+        self.assertEqual(snap["task"]["model_id"], self.MODEL_ID)
+        self.service._on_download_finished(self.MODEL_ID)
+        self.assertIn("SHA-256 geprüft", self.service.snapshot()["status_message"])
+
+    def test_repair_flag_must_be_json_boolean(self) -> None:
+        for bad in ("false", "true", 1, 0, None, [], {}):
+            status, payload, _headers = self.post(
+                "/api/models/download", {"model_id": self.MODEL_ID, "repair": bad},
+            )
+            self.assertEqual(status, 400, bad)
+            self.assertFalse(payload["ok"])
+        self.service.tasks.start_download.assert_not_called()
+        status, payload, _headers = self.post(
+            "/api/models/download", {"model_id": self.MODEL_ID, "repair": False},
+        )
+        self.assertEqual(status, 409, payload)
+        self.assertIn("installiert", payload["error"])
+        self.service.tasks.start_download.assert_not_called()
+
+
+class _GatedUnloadEngine(_FakeEngine):
+    unload_started = threading.Event()
+    unload_gate: threading.Event | None = None
+
+    def unload(self) -> None:
+        type(self).unload_started.set()
+        gate = type(self).unload_gate
+        if gate is not None:
+            gate.wait(5.0)
+
+
+class RepairUnloadWaitTests(unittest.TestCase):
+    MODEL_ID = "piper-de-kerstin-medium"
+
+    def setUp(self) -> None:
+        _GatedUnloadEngine.load_started = threading.Event()
+        _GatedUnloadEngine.load_gate = None
+        _GatedUnloadEngine.unload_started = threading.Event()
+        _GatedUnloadEngine.unload_gate = None
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        self._patches += [
+            mock.patch("web.service.create_engine", side_effect=lambda model: _GatedUnloadEngine(model)),
+            mock.patch("core.playback.create_engine", side_effect=lambda model: _GatedUnloadEngine(model)),
+        ]
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        self.service = AppService()
+        self.addCleanup(self.service.shutdown)
+        original_status = self.service.manager.status
+
+        def fake_status(model_id: str) -> dict:
+            result = dict(original_status(model_id))
+            if model_id == self.MODEL_ID:
+                result["installed"] = True
+            return result
+
+        self.service.manager.status = fake_status
+        self.service.active_model_id = self.MODEL_ID
+        self.service.tasks.start_download = mock.Mock(return_value=True)
+
+    def test_repair_waits_for_synchronous_unload_before_download(self) -> None:
+        self.service.playback.preload(self.MODEL_ID)
+        deadline = time.time() + 5.0
+        while time.time() < deadline and self.service.playback.loaded_model_id() != self.MODEL_ID:
+            time.sleep(0.02)
+        self.assertEqual(self.service.playback.loaded_model_id(), self.MODEL_ID)
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        _GatedUnloadEngine.unload_gate = gate
+        _GatedUnloadEngine.unload_started.clear()
+        results: list[dict] = []
+        errors: list[BaseException] = []
+
+        def request_repair() -> None:
+            try:
+                results.append(self.service.start_download(self.MODEL_ID, repair=True))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        thread = threading.Thread(target=request_repair)
+        thread.start()
+        self.assertTrue(_GatedUnloadEngine.unload_started.wait(2.0))
+        time.sleep(0.15)
+        self.service.tasks.start_download.assert_not_called()
+        gate.set()
+        thread.join(5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [{"ok": True}])
+        self.assertIsNone(self.service.playback.loaded_model_id())
+        self.service.tasks.start_download.assert_called_once_with(self.MODEL_ID)
+
+
+class DeletePartialFailureTests(unittest.TestCase):
+    MODEL_ID = "fake-model"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        self.service = AppService()
+        self.addCleanup(self.service.shutdown)
+
+    def test_partial_delete_failure_invalidates_status_and_verify_cache(self) -> None:
+        service = self.service
+        fake_model = {
+            "id": self.MODEL_ID, "name": "Fake", "engine": "piper", "languages": ["de"],
+            "capabilities": {}, "files": [{"path": "models/fake/a.bin", "size": 4, "sha256": "x"}],
+        }
+        installed = {"value": True}
+        original_status = service.manager.status
+
+        def fake_status(model_id: str) -> dict:
+            if model_id == self.MODEL_ID:
+                return {"installed": installed["value"], "have": 4 if installed["value"] else 0,
+                        "total": 4, "complete_files": 1 if installed["value"] else 0,
+                        "part_files": 0, "file_count": 1}
+            return original_status(model_id)
+
+        def failing_delete(model_id: str) -> None:
+            installed["value"] = False  # first file already removed before the lock error
+            raise OSError("Datei gesperrt")
+
+        service.manager.models = lambda: [fake_model]
+        service.manager.has = lambda model_id: model_id == self.MODEL_ID
+        service.manager.get = lambda model_id: fake_model
+        service.manager.status = fake_status
+        service.manager.total_bytes = lambda model: 4
+        service.manager.delete = failing_delete
+        service.active_model_id = None
+        service._voices_cache[self.MODEL_ID] = [Voice(id="v", label="V", language="de", language_name="german")]
+        service.verify_result = {"model_id": self.MODEL_ID, "ok": True, "messages": ["a.bin: OK"]}
+        before = service.snapshot()
+        self.assertTrue(before["models"][0]["installed"])
+        self.assertIsNotNone(before["verify_result"])
+        with self.assertRaises(ApiError) as ctx:
+            service.delete_model(self.MODEL_ID)
+        self.assertEqual(ctx.exception.status, 500)
+        after = service.snapshot()
+        self.assertFalse(after["models"][0]["installed"])
+        self.assertIsNone(after["verify_result"])
+        self.assertNotIn(self.MODEL_ID, service._voices_cache)
+
+
+class RegistryErrorTests(unittest.TestCase):
+    MODEL_ID = "omnivoice-q8"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        self._patches.append(
+            mock.patch("web.service.create_engine", side_effect=lambda model: _FakeEngine(model)),
+        )
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        self.service = AppService()
+        self.addCleanup(self.service.shutdown)
+        self.service.active_model_id = self.MODEL_ID
+
+    def test_unreadable_registries_do_not_break_snapshot(self) -> None:
+        with mock.patch.object(clones, "list_clones", side_effect=clones.CloneError("kaputt")), \
+                mock.patch.object(designs, "list_designs", side_effect=designs.DesignError("kaputt")):
+            self.service._invalidate_clones()
+            self.service._invalidate_designs()
+            snap = self.service.snapshot()
+        info = snap["active_model_info"]
+        self.assertIsNotNone(info)
+        self.assertEqual(info["clones"], [])
+        self.assertEqual(info["designs"], [])
+
+    def test_english_catalog_fields_boot_id_and_labels(self) -> None:
+        snap = self.service.snapshot()
+        self.assertRegex(snap["boot_id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(snap["boot_id"], BOOT_ID)
+        self.assertEqual(snap["boot_id"], self.service.snapshot()["boot_id"])
+        kirstin = next(m for m in snap["models"] if m["id"] == "piper-de-kerstin-medium")
+        self.assertTrue(kirstin["license_note_en"])
+        self.assertEqual(kirstin["requires"]["notes_en"], "CPU, no NVIDIA driver required.")
+        self.assertEqual(kirstin["language_labels"], ["Deutsch"])
+        self.assertEqual(kirstin["language_labels_en"], ["German"])
+        for model in snap["models"]:
+            self.assertTrue(model["license_note_en"], model["id"])
+            self.assertTrue(model["requires"].get("notes_en"), model["id"])
+            self.assertEqual(len(model["language_labels_en"]), len(model["languages"]), model["id"])
+        info = snap["active_model_info"]
+        self.assertIsNotNone(info)
+        de = next(item for item in info["languages"] if item["code"] == "de")
+        self.assertEqual(de["label"], "Deutsch")
+        self.assertEqual(de["label_en"], "German")
+        self.assertEqual(snap["language_labels"]["de"], "Deutsch")
+        self.assertEqual(snap["language_labels_en"]["de"], "German")
+        self.assertIsNone(snap["voice_library_error"])
+
+    def test_corrupt_registry_reports_error_recovers_and_warns_once(self) -> None:
+        clones.CLONES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        clones.CLONES_FILE.write_text("{ kaputt", encoding="utf-8")
+        self.service._invalidate_clones()
+        with mock.patch("web.service.logging.warning") as warn:
+            snap1 = self.service.snapshot()
+            snap2 = self.service.snapshot()
+            self.assertEqual(warn.call_count, 1)
+        self.assertTrue(snap1["voice_library_error"])
+        self.assertEqual(snap1["voice_library_error"], snap2["voice_library_error"])
+        self.assertTrue(snap1["active_model_info"]["clones"] == [])
+        audio = Path(self._tmp.name) / "voices" / "qwen" / "clones" / "fixed.wav"
+        audio.parent.mkdir(parents=True, exist_ok=True)
+        audio.write_bytes(b"RIFF0000WAVE")
+        clones.CLONES_FILE.write_text(json.dumps({
+            "clones": [{
+                "id": "clone-fixed", "name": "Fix", "ref_text": "",
+                "file": "voices/qwen/clones/fixed.wav",
+            }],
+        }), encoding="utf-8")
+        snap3 = self.service.snapshot()
+        self.assertIsNone(snap3["voice_library_error"])
+        self.assertEqual([c["name"] for c in snap3["active_model_info"]["clones"]], ["Fix"])
+
+    def test_voice_list_error_is_retried_and_recovers(self) -> None:
+        class _FlakyVoicesEngine(_FakeEngine):
+            broken = True
+            calls = 0
+
+            def list_voices(self) -> list[Voice]:
+                type(self).calls += 1
+                if type(self).broken:
+                    raise RuntimeError("Stimmen kaputt")
+                return super().list_voices()
+
+        self.service._voices_cache.clear()
+        self.service._voices_errors.clear()
+        with mock.patch("web.service.create_engine", side_effect=lambda model: _FlakyVoicesEngine(model)):
+            with mock.patch("web.service.logging.warning") as warn:
+                snap1 = self.service.snapshot()
+                snap2 = self.service.snapshot()
+                self.assertEqual(warn.call_count, 1)
+            self.assertIn("Stimmen kaputt", snap1["voice_library_error"])
+            self.assertEqual(snap1["active_model_info"]["voices"], [])
+            self.assertIn("Stimmen kaputt", snap2["voice_library_error"])
+            calls_while_broken = _FlakyVoicesEngine.calls
+            _FlakyVoicesEngine.broken = False
+            snap3 = self.service.snapshot()
+            self.assertIsNone(snap3["voice_library_error"])
+            self.assertTrue(snap3["active_model_info"]["voices"])
+            self.assertGreater(_FlakyVoicesEngine.calls, calls_while_broken)
+
+
+class _MultiLangEngine(_FakeEngine):
+    def list_voices(self) -> list[Voice]:
+        return [
+            Voice(id="vivian:de", label="Vivian (DE)", language="de", language_name="german"),
+            Voice(id="vivian:en", label="Vivian (EN)", language="en", language_name="english"),
+        ]
+
+
+class SelectionLanguageTests(unittest.TestCase):
+    MODEL_ID = "qwen3-tts-0.6b-customvoice-q8"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        self._patches += [
+            mock.patch("web.service.create_engine", side_effect=lambda model: _MultiLangEngine(model)),
+            mock.patch("core.playback.create_engine", side_effect=lambda model: _MultiLangEngine(model)),
+        ]
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        self.service = AppService()
+        self.addCleanup(self.service.shutdown)
+        self.service.active_model_id = self.MODEL_ID
+        self.service.settings.set("active_model", self.MODEL_ID, save=False)
+
+    def test_language_only_selection_changes_voice_and_persists(self) -> None:
+        self.service.set_selection(voice_id="vivian:de", language="de")
+        self.service.set_selection(language="en")
+        selection = self.service.snapshot()["selection"]
+        self.assertEqual(selection["language"], "en")
+        self.assertEqual(selection["voice_id"], "vivian:en")
+        persisted = settings_mod.Settings()
+        self.assertEqual(persisted.get("language_by_model").get(self.MODEL_ID), "en")
+        self.assertEqual(persisted.selected_voice(self.MODEL_ID), "vivian:en")
+
+    def test_language_only_rejected_when_no_voice_in_language(self) -> None:
+        self.service.set_selection(voice_id="vivian:de", language="de")
+        self.service.set_selection(language="en")
+        with self.assertRaises(ApiError) as ctx:
+            self.service.set_selection(language="fr")
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertIn("Sprache", ctx.exception.message)
+        selection = self.service.snapshot()["selection"]
+        self.assertEqual(selection["language"], "en")
+        self.assertEqual(selection["voice_id"], "vivian:en")
+
+    def test_language_saved_even_when_remember_selection_returns_early(self) -> None:
+        self.service.settings.set("voice_by_model", {self.MODEL_ID: "vivian:de"})
+        self.service.settings.set("language_by_model", {})
+        self.service.set_selection(language="de")
+        persisted = settings_mod.Settings()
+        self.assertEqual(persisted.get("language_by_model").get(self.MODEL_ID), "de")
+        self.assertEqual(persisted.selected_voice(self.MODEL_ID), "vivian:de")
+
+
+class _HardeningEngine(_FakeEngine):
+    load_started: dict[int, threading.Event] = {}
+    load_gates: dict[int, threading.Event] = {}
+    load_calls: list[str] = []
+    load_fail: str | None = None
+    synth_started: dict[int, threading.Event] = {}
+    synth_gates: dict[int, threading.Event] = {}
+    synth_calls: list[dict] = []
+    synth_fail_at: dict[int, str] = {}
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.load_started = {}
+        cls.load_gates = {}
+        cls.load_calls = []
+        cls.load_fail = None
+        cls.synth_started = {}
+        cls.synth_gates = {}
+        cls.synth_calls = []
+        cls.synth_fail_at = {}
+
+    def list_voices(self) -> list[Voice]:
+        mid = self.model["id"]
+        return [Voice(id=f"{mid}:de", label="Fake DE", language="de", language_name="german")]
+
+    def load(self, root, cancel=None) -> None:
+        cls = type(self)
+        idx = len(cls.load_calls)
+        cls.load_calls.append(self.model["id"])
+        event = threading.Event()
+        event.set()
+        cls.load_started[idx] = event
+        gate = cls.load_gates.get(idx)
+        if gate is not None:
+            gate.wait(8.0)
+        if cancel is not None and cancel.is_set():
+            raise LoadCancelled("Modell-Laden abgebrochen: Stopp angefordert.")
+        if cls.load_fail:
+            raise RuntimeError(cls.load_fail)
+
+    def synthesize_stream(self, text: str, voice: Voice, cancel: threading.Event, instruct: str = "",
+                          generation=None):
+        cls = type(self)
+        idx = len(cls.synth_calls)
+        cls.synth_calls.append({"text": text, "voice": voice.id})
+        event = threading.Event()
+        event.set()
+        cls.synth_started[idx] = event
+        gate = cls.synth_gates.get(idx)
+        if gate is not None:
+            gate.wait(8.0)
+        if idx in cls.synth_fail_at:
+            raise RuntimeError(cls.synth_fail_at[idx])
+        for _ in range(cls.chunk_count):
+            if cancel.is_set():
+                return
+            yield AudioChunk(pcm=b"\x01\x00" * 2400, sample_rate=24000)
+
+
+class HardeningWebTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls._patches = _isolated_voice_patches(Path(cls._tmp.name))
+        cls._patches += [
+            mock.patch("core.chapter_store.CACHE_DIR", Path(cls._tmp.name) / "cache"),
+            mock.patch("web.service.create_engine", side_effect=lambda model: _HardeningEngine(model)),
+            mock.patch("core.playback.create_engine", side_effect=lambda model: _HardeningEngine(model)),
+        ]
+        for patch in cls._patches:
+            patch.start()
+        cls.service = AppService()
+        model = next(m for m in cls.service.manager.models() if "de" in m.get("languages", []))
+        cls.model_id = model["id"]
+        cls._original_status = cls.service.manager.status
+
+        def fake_status(model_id: str) -> dict:
+            result = dict(cls._original_status(model_id))
+            if model_id == cls.model_id:
+                result["installed"] = True
+            return result
+
+        cls.service.manager.status = fake_status
+        cls.service.active_model_id = cls.model_id
+        cls.service.settings.set("active_model", cls.model_id, save=False)
+        cls.server = create_server(cls.service, host="127.0.0.1", port=0)
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        cls.token = cls.server.token
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            cls.service.shutdown()
+        finally:
+            cls.server.shutdown()
+            cls.server.server_close()
+            cls.thread.join(timeout=5)
+            for patch in reversed(cls._patches):
+                patch.stop()
+            cls._tmp.cleanup()
+
+    def setUp(self) -> None:
+        _HardeningEngine.reset()
+        self.wait_for(lambda: self.service.playback.state() == "idle" and self.service.state == "idle")
+        with self.service._lock:
+            self.service._cancel_prepare_timer_locked()
+            self.service._active_job = None
+            self.service._loading_for_speak = False
+            self.service._loading_for_prepare = False
+            self.service.state = "idle"
+        self.service.playback.unload()
+        self.wait_for(lambda: self.service.playback.loaded_model_id() is None)
+        self.service.set_settings(volume=0.8, speed=1.0)
+        self.service.error_message = ""
+        self.service.status_message = "Bereit."
+        self.service.active_model_id = self.model_id
+        self.service.settings.set("active_model", self.model_id, save=False)
+        self.service._replay_utterances.clear()
+        self.service.PREPARE_ORPHAN_SECONDS = 300.0
+
+    def wait_for(self, predicate, timeout: float = 6.0) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.fail("Bedingung nicht innerhalb des Timeouts erfüllt")
+
+    def post(self, path: str, body: dict | None = None, session: str | None = None):
+        return _http_json(self.base, "POST", path, body or {}, token=self.token,
+                          origin=self.base, session=session)
+
+    def get(self, path: str, session: str | None = None):
+        return _http_json(self.base, "GET", path, token=self.token, content_type="", session=session)
+
+    def state(self) -> dict:
+        status, payload, _ = self.get("/api/state")
+        self.assertEqual(status, 200, payload)
+        return payload
+
+    def finish_audio(self, utterance_id: str, session: str | None = None, timeout: float = 6.0) -> None:
+        seq = 0
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            status, payload, _ = self.get(
+                f"/api/audio/next?utterance={utterance_id}&after={seq}&timeout=1", session=session,
+            )
+            self.assertEqual(status, 200, payload)
+            if payload.get("pending"):
+                continue
+            if payload.get("done"):
+                status, finished, _ = self.post(
+                    "/api/audio/finished", {"utterance_id": utterance_id}, session=session,
+                )
+                self.assertEqual(status, 200, finished)
+                return
+            seq = int(payload["seq"])
+        self.fail("Audio wurde nicht rechtzeitig fertig")
+
+    def _chapter_state(self, owner: str, chapter_id: str) -> str | None:
+        for item in self.service.playback.chapters.list(owner):
+            if item.get("chapter_id") == chapter_id:
+                return item.get("state")
+        return None
+
+    # -- finding 7 -----------------------------------------------------------
+    def test_prepare_releases_only_after_worker_idle(self) -> None:
+        owner = secrets.token_hex(16)
+        gate1, gate2 = threading.Event(), threading.Event()
+        self.addCleanup(gate1.set)
+        self.addCleanup(gate2.set)
+        _HardeningEngine.load_gates = {0: gate1, 1: gate2}
+        rid = secrets.token_hex(16)
+        status, prep, _ = self.post(
+            "/api/prepare", {"text": "Hallo Welt. Zweiter Satz.", "request_id": rid}, session=owner,
+        )
+        self.assertEqual(status, 200, prep)
+        chapter_id = prep["chapter_id"]
+        self.wait_for(lambda: 0 in _HardeningEngine.load_started)
+        status, cancelled, _ = self.post("/api/cancel-chapter", {"chapter_id": chapter_id}, session=owner)
+        self.assertEqual(status, 200, cancelled)
+        # Not released early: the worker is still unwinding the cancelled load.
+        snap = self.state()
+        self.assertEqual(snap["state"], "loading")
+        self.assertFalse(snap["can_stop"])
+        status, blocked, _ = self.post(
+            "/api/speak", {"text": "Neuer Text.", "request_id": secrets.token_hex(16)}, session=owner,
+        )
+        self.assertEqual(status, 409, blocked)
+        gate1.set()
+        self.wait_for(lambda: self.service.state == "idle")
+        snap = self.state()
+        self.assertEqual(snap["state"], "idle")
+        self.assertEqual(snap["status_message"], "Kapitelvorbereitung abgebrochen.")
+        self.assertEqual(self._chapter_state(owner, chapter_id), "cancelled")
+
+        speak_rid = secrets.token_hex(16)
+        status, spoken, _ = self.post(
+            "/api/speak", {"text": "Neuer Text.", "request_id": speak_rid}, session=owner,
+        )
+        self.assertEqual(status, 200, spoken)
+        self.wait_for(lambda: 1 in _HardeningEngine.load_started)
+        snap = self.state()
+        self.assertEqual(snap["state"], "loading")
+        self.assertTrue(snap["can_stop"])
+        status, stopped, _ = self.post("/api/stop", {"request_id": speak_rid}, session=owner)
+        self.assertEqual(status, 200, stopped)
+        self.assertTrue(stopped["accepted"])
+        gate2.set()
+        self.wait_for(lambda: self.service.state == "idle")
+
+    def test_prepare_final_status_success_failure_and_private_error(self) -> None:
+        owner = secrets.token_hex(16)
+        status, spoken, _ = self.post("/api/speak", {"text": "Warm up."})
+        self.assertEqual(status, 200, spoken)
+        self.wait_for(lambda: self.service.state == "playing")
+        self.finish_audio(spoken["utterance_id"])
+        self.wait_for(lambda: self.service.state == "idle")
+
+        status, prep, _ = self.post("/api/prepare", {"text": "Hallo Welt. Zweiter Satz."}, session=owner)
+        self.assertEqual(status, 200, prep)
+        self.wait_for(lambda: self.service.state == "idle" and self.service.playback.state() == "idle")
+        snap = self.state()
+        self.assertEqual(snap["status_message"], "Kapitelvorbereitung beendet.")
+        self.assertEqual(snap["error"], "")
+        self.assertEqual(self._chapter_state(owner, prep["chapter_id"]), "ready")
+
+        private = "PRIVATE-SYNTH-TOKEN-4711"
+        _HardeningEngine.synth_fail_at = {len(_HardeningEngine.synth_calls): private}
+        with self.assertLogs(level="ERROR") as logs:
+            status, failed, _ = self.post("/api/prepare", {"text": "Fehlerfall. Zweiter Satz."}, session=owner)
+            self.assertEqual(status, 200, failed)
+            self.wait_for(lambda: self.service.state == "idle" and self.service.playback.state() == "idle")
+        snap = self.state()
+        self.assertEqual(snap["state"], "idle")
+        self.assertEqual(snap["status_message"], "Kapitelvorbereitung fehlgeschlagen.")
+        self.assertEqual(snap["error"], "Kapitelvorbereitung fehlgeschlagen.")
+        self.assertNotIn(private, json.dumps(snap))
+        self.assertNotIn(private, "\n".join(logs.output))
+        self.assertEqual(self._chapter_state(owner, failed["chapter_id"]), "failed")
+        status, chapters, _ = self.get("/api/chapters", session=owner)
+        self.assertEqual(status, 200, chapters)
+        failed_item = next(c for c in chapters["chapters"] if c["chapter_id"] == failed["chapter_id"])
+        self.assertIn(private, failed_item["error"])
+
+    # -- finding 10 ----------------------------------------------------------
+    def test_private_playback_error_not_in_logs_or_shared_snapshot(self) -> None:
+        private = "PRIVATE-PLAYBACK-TOKEN-815"
+        _HardeningEngine.synth_fail_at = {0: private}
+        with self.assertLogs(level="ERROR") as logs:
+            status, spoken, _ = self.post("/api/speak", {"text": "Hallo Welt."})
+            self.assertEqual(status, 200, spoken)
+            self.wait_for(lambda: self.service.state == "idle" and self.service.error_message)
+        snap = self.state()
+        self.assertEqual(snap["error"], "Wiedergabe fehlgeschlagen.")
+        self.assertEqual(snap["status_message"], "Wiedergabe fehlgeschlagen.")
+        self.assertNotIn(private, json.dumps(snap))
+        self.assertNotIn(private, "\n".join(logs.output))
+
+    # -- finding 8 -----------------------------------------------------------
+    def test_settings_validation_is_atomic_and_strict(self) -> None:
+        for body in (
+            {"speed": True, "volume": False},
+            {"volume": "laut", "speed": 1.5},
+            {"volume": 0.5, "speed": "schnell"},
+            {"volume": None, "speed": "nan"},
+        ):
+            status, payload, _ = self.post("/api/settings", body)
+            self.assertEqual(status, 400, (body, payload))
+            self.assertEqual(self.state()["settings"], {"volume": 0.8, "speed": 1.0})
+        raw = b'{"speed": NaN, "volume": 0.5}'
+        status, payload, _ = _http_json(
+            self.base, "POST", "/api/settings", None, token=self.token, origin=self.base,
+            raw_body=raw, content_type="application/json",
+        )
+        self.assertEqual(status, 400, payload)
+        self.assertEqual(self.state()["settings"], {"volume": 0.8, "speed": 1.0})
+        status, payload, _ = self.post("/api/speak", {"text": "Hallo.", "speed": 1.5, "volume": "laut"})
+        self.assertEqual(status, 400, payload)
+        self.assertEqual(self.state()["state"], "idle")
+        self.assertEqual(self.state()["settings"], {"volume": 0.8, "speed": 1.0})
+        self.assertAlmostEqual(self.service.playback.current_speed(), 1.0)
+        status, payload, _ = self.post("/api/settings", {"volume": 0.4, "speed": 1.25})
+        self.assertEqual(status, 200, payload)
+        self.assertAlmostEqual(payload["settings"]["volume"], 0.4)
+        self.assertAlmostEqual(payload["settings"]["speed"], 1.25)
+
+    # -- finding 9 -----------------------------------------------------------
+    def test_failed_reload_of_active_model_keeps_selection(self) -> None:
+        private = "PRIVATE-LOAD-TOKEN-911"
+        self.assertIsNone(self.service.playback.loaded_model_id())
+        _HardeningEngine.load_fail = private
+        with self.assertLogs(level="WARNING") as logs:
+            status, payload, _ = self.post("/api/models/activate", {"model_id": self.model_id})
+            self.assertEqual(status, 200, payload)
+            self.wait_for(lambda: self.service.state == "idle" and self.service.error_message)
+        snap = self.state()
+        self.assertEqual(snap["active_model"], self.model_id)
+        self.assertIsNone(snap["loaded_model"])
+        self.assertEqual(snap["error"], "Modell konnte nicht geladen werden.")
+        self.assertNotIn(private, json.dumps(snap))
+        self.assertNotIn(private, "\n".join(logs.output))
+        self.assertEqual(self.service.settings.get("active_model"), self.model_id)
+        _HardeningEngine.load_fail = None
+        status, payload, _ = self.post("/api/models/activate", {"model_id": self.model_id})
+        self.assertEqual(status, 200, payload)
+        self.wait_for(lambda: self.service.state == "idle")
+        self.assertEqual(self.state()["loaded_model"], self.model_id)
+
+    # -- 12 / 13: request_id, scoped stop, orphan lease ----------------------
+    def test_request_id_validation_and_scoped_stop_speak(self) -> None:
+        owner, other = secrets.token_hex(16), secrets.token_hex(16)
+        bad_requests = [
+            ("/api/speak", {"text": "Hallo.", "request_id": "kurz"}, owner),
+            ("/api/speak", {"text": "Hallo.", "request_id": secrets.token_hex(16)}, None),
+            ("/api/prepare", {"text": "Hallo.", "request_id": "x"}, owner),
+            ("/api/replay", {"chapter_id": "egal", "segment_index": 0, "request_id": "x"}, owner),
+        ]
+        for path, body, session in bad_requests:
+            status, payload, _ = self.post(path, body, session=session)
+            self.assertEqual(status, 400, (path, body, payload))
+
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        _HardeningEngine.load_gates = {0: gate}
+        rid = secrets.token_hex(16)
+        status, spoken, _ = self.post(
+            "/api/speak", {"text": "Hallo Welt.", "request_id": rid}, session=owner,
+        )
+        self.assertEqual(status, 200, spoken)
+        self.wait_for(lambda: 0 in _HardeningEngine.load_started)
+        for body, session in (
+            ({"request_id": secrets.token_hex(16)}, owner),
+            ({"request_id": rid}, other),
+            ({"request_id": rid}, None),
+            ({"request_id": "falsch"}, owner),
+        ):
+            status, payload, _ = self.post("/api/stop", body, session=session)
+            if session is None or body["request_id"] == "falsch":
+                self.assertEqual(status, 400, (body, session, payload))
+            else:
+                self.assertEqual(status, 200, (body, session, payload))
+                self.assertFalse(payload["accepted"])
+            self.assertEqual(self.service.state, "loading")
+        status, stopped, _ = self.post("/api/stop", {"request_id": rid}, session=owner)
+        self.assertEqual(status, 200, stopped)
+        self.assertTrue(stopped["accepted"])
+        gate.set()
+        self.wait_for(lambda: self.service.state == "idle")
+        status, stale, _ = self.post("/api/stop", {"request_id": rid}, session=owner)
+        self.assertEqual(status, 200, stale)
+        self.assertFalse(stale["accepted"])
+
+        # Legacy manual /stop without request_id remains global-compatible.
+        _HardeningEngine.reset()
+        gate2 = threading.Event()
+        self.addCleanup(gate2.set)
+        _HardeningEngine.load_gates = {0: gate2}
+        status, legacy, _ = self.post("/api/speak", {"text": "Legacy."})
+        self.assertEqual(status, 200, legacy)
+        self.wait_for(lambda: 0 in _HardeningEngine.load_started)
+        status, stopped, _ = self.post("/api/stop", {})
+        self.assertEqual(status, 200, stopped)
+        self.assertTrue(stopped["accepted"])
+        gate2.set()
+        self.wait_for(lambda: self.service.state == "idle")
+
+    def test_scoped_stop_prepare_orphan_lease_and_legacy_independence(self) -> None:
+        owner, other = secrets.token_hex(16), secrets.token_hex(16)
+        self.service.PREPARE_ORPHAN_SECONDS = 0.5
+        # Life sign from the same session keeps a browser prepare alive.
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        _HardeningEngine.synth_gates = {0: gate}
+        rid_keep = secrets.token_hex(16)
+        status, prep, _ = self.post(
+            "/api/prepare", {"text": "Kapitel. Zweiter Satz.", "request_id": rid_keep}, session=owner,
+        )
+        self.assertEqual(status, 200, prep)
+        cid_keep = prep["chapter_id"]
+        self.wait_for(lambda: 0 in _HardeningEngine.synth_started)
+        time.sleep(0.3)
+        status, listed, _ = self.get("/api/chapters", session=owner)
+        self.assertEqual(status, 200, listed)
+        time.sleep(0.3)
+        self.assertEqual(self._chapter_state(owner, cid_keep), "rendering")
+        # Stop the renewal; the lease now expires and cancels the orphaned job.
+        time.sleep(0.55)
+        self.assertEqual(self._chapter_state(owner, cid_keep), "cancelled")
+        self.assertEqual(self.service.state, "loading")
+        gate.set()
+        self.wait_for(lambda: self.service.state == "idle")
+        self.assertEqual(self.state()["status_message"], "Kapitelvorbereitung abgebrochen.")
+        self.assertIsNone(self.service._prepare_timer)
+
+        # A foreign session does not renew the lease; an explicit scoped stop works.
+        self.service.PREPARE_ORPHAN_SECONDS = 0.5
+        _HardeningEngine.reset()
+        gate2 = threading.Event()
+        self.addCleanup(gate2.set)
+        _HardeningEngine.synth_gates = {0: gate2}
+        rid_stop = secrets.token_hex(16)
+        status, prep2, _ = self.post(
+            "/api/prepare", {"text": "Kapitel Zwei.", "request_id": rid_stop}, session=owner,
+        )
+        self.assertEqual(status, 200, prep2)
+        cid2 = prep2["chapter_id"]
+        self.wait_for(lambda: 0 in _HardeningEngine.synth_started)
+        status, foreign, _ = self.get("/api/chapters", session=other)
+        self.assertEqual(status, 200, foreign)
+        status, no_stop, _ = self.post("/api/stop", {"request_id": rid_stop}, session=other)
+        self.assertEqual(status, 200, no_stop)
+        self.assertFalse(no_stop["accepted"])
+        self.assertEqual(self._chapter_state(owner, cid2), "rendering")
+        status, manual, _ = self.post("/api/stop", {})
+        self.assertEqual(status, 409, manual)
+        status, stopped, _ = self.post("/api/stop", {"request_id": rid_stop}, session=owner)
+        self.assertEqual(status, 200, stopped)
+        self.assertTrue(stopped["accepted"])
+        self.assertEqual(self._chapter_state(owner, cid2), "cancelled")
+        self.assertEqual(self.service.state, "loading")
+        gate2.set()
+        self.wait_for(lambda: self.service.state == "idle")
+        self.assertEqual(self.state()["status_message"], "Kapitelvorbereitung abgebrochen.")
+
+        # Legacy prepare without request_id has no orphan lease and stays independent.
+        self.service.PREPARE_ORPHAN_SECONDS = 0.2
+        _HardeningEngine.reset()
+        gate3 = threading.Event()
+        self.addCleanup(gate3.set)
+        _HardeningEngine.synth_gates = {0: gate3}
+        status, legacy, _ = self.post("/api/prepare", {"text": "Legacy Kapitel."}, session=owner)
+        self.assertEqual(status, 200, legacy)
+        self.wait_for(lambda: 0 in _HardeningEngine.synth_started)
+        time.sleep(0.4)
+        self.assertEqual(self._chapter_state(owner, legacy["chapter_id"]), "rendering")
+        self.assertIsNone(self.service._prepare_timer)
+        gate3.set()
+        self.wait_for(lambda: self.service.state == "idle")
+        self.assertEqual(self._chapter_state(owner, legacy["chapter_id"]), "ready")
+        self.assertEqual(self.state()["status_message"], "Kapitelvorbereitung beendet.")
+
+    def test_stale_pagehide_stop_does_not_abort_new_job(self) -> None:
+        owner = secrets.token_hex(16)
+        old_rid = secrets.token_hex(16)
+        gate1 = threading.Event()
+        self.addCleanup(gate1.set)
+        _HardeningEngine.synth_gates = {0: gate1}
+        status, prep, _ = self.post(
+            "/api/prepare", {"text": "Altes Kapitel.", "request_id": old_rid}, session=owner,
+        )
+        self.assertEqual(status, 200, prep)
+        self.wait_for(lambda: 0 in _HardeningEngine.synth_started)
+        gate1.set()
+        self.wait_for(lambda: self.service.state == "idle")
+        self.assertEqual(self._chapter_state(owner, prep["chapter_id"]), "ready")
+
+        _HardeningEngine.reset()
+        gate2 = threading.Event()
+        self.addCleanup(gate2.set)
+        _HardeningEngine.synth_gates = {0: gate2}
+        new_rid = secrets.token_hex(16)
+        status, spoken, _ = self.post(
+            "/api/speak", {"text": "Neuer Auftrag.", "request_id": new_rid}, session=owner,
+        )
+        self.assertEqual(status, 200, spoken)
+        self.wait_for(lambda: 0 in _HardeningEngine.synth_started)
+        self.wait_for(lambda: self.service.state == "playing")
+        # Delayed pagehide from the old job must be a no-op for the new job.
+        status, late, _ = self.post("/api/stop", {"request_id": old_rid}, session=owner)
+        self.assertEqual(status, 200, late)
+        self.assertFalse(late["accepted"])
+        snap = self.state()
+        self.assertEqual(snap["state"], "playing")
+        self.assertTrue(snap["can_stop"])
+        status, stopped, _ = self.post("/api/stop", {"request_id": new_rid}, session=owner)
+        self.assertEqual(status, 200, stopped)
+        self.assertTrue(stopped["accepted"])
+        gate2.set()
+        self.wait_for(lambda: self.service.state == "idle")
+
+    # -- 20: compatibility probe ---------------------------------------------
+    def test_chapter_compatible_endpoint_and_explicit_replay_unchanged(self) -> None:
+        owner = secrets.token_hex(16)
+        calls = []
+
+        def fake_compatible(owner_arg, chapter_id, model, voice_id):
+            calls.append((owner_arg, chapter_id, model, voice_id))
+            return chapter_id == "ch-good"
+
+        had_attr = "compatible" in self.service.playback.chapters.__dict__
+        old_attr = self.service.playback.chapters.__dict__.get("compatible")
+        self.service.playback.chapters.compatible = fake_compatible
+        self.addCleanup(
+            lambda: setattr(self.service.playback.chapters, "compatible", old_attr)
+            if had_attr else self.service.playback.chapters.__dict__.pop("compatible", None)
+        )
+        status, payload, _ = self.post(
+            "/api/chapter-compatible", {"chapter_id": "ch-good", "voice_id": f"{self.model_id}:de"},
+            session=owner,
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["compatible"], True)
+        expected_model = self.service.manager.get(self.model_id)
+        self.assertEqual(calls[-1][0], owner)
+        self.assertEqual(calls[-1][1], "ch-good")
+        self.assertEqual(calls[-1][2], expected_model)
+        self.assertEqual(calls[-1][3], f"{self.model_id}:de")
+        status, payload, _ = self.post(
+            "/api/chapter-compatible", {"chapter_id": "ch-bad", "voice_id": f"{self.model_id}:de"},
+            session=owner,
+        )
+        self.assertEqual((status, payload["compatible"]), (200, False))
+        before = len(calls)
+        status, payload, _ = self.post("/api/chapter-compatible", {"chapter_id": "ch-good"}, session=owner)
+        self.assertEqual((status, payload["compatible"]), (200, True))
+        self.assertEqual(calls[before][3], f"{self.model_id}:de")
+        before = len(calls)
+        status, payload, _ = self.post(
+            "/api/chapter-compatible", {"chapter_id": "ch-good", "voice_id": "gibt-es-nicht"},
+            session=owner,
+        )
+        self.assertEqual((status, payload["compatible"]), (200, False))
+        self.assertEqual(len(calls), before)
+        status, payload, _ = self.post("/api/chapter-compatible", {"chapter_id": ""}, session=owner)
+        self.assertEqual(status, 400, payload)
+        status, payload, _ = self.post(
+            "/api/chapter-compatible", {"chapter_id": "ch-good"}, session="falsch",
+        )
+        self.assertEqual(status, 400, payload)
+
+        # Explicit replay does not consult compatibility and still works.
+        status, prep, _ = self.post("/api/prepare", {"text": "Hallo Welt. Zweiter Satz."}, session=owner)
+        self.assertEqual(status, 200, prep)
+        self.wait_for(lambda: self.service.state == "idle" and self.service.playback.state() == "idle")
+        status, replayed, _ = self.post(
+            "/api/replay", {"chapter_id": prep["chapter_id"], "segment_index": 0, "speed": 1.0, "pauses_ms": {}},
+            session=owner,
+        )
+        self.assertEqual(status, 200, replayed)
+        self.wait_for(lambda: self.service.state == "playing")
+        self.finish_audio(replayed["utterance_id"], session=owner)
+        self.wait_for(lambda: self.service.state == "idle")
+        # Real public chapters.compatible API: same take/voice is compatible; foreign or wrong voice is not.
+        self.service.playback.chapters.__dict__.pop("compatible", None)
+        voice = self.state()["selection"]["voice_id"]
+        status, payload, _ = self.post(
+            "/api/chapter-compatible", {"chapter_id": prep["chapter_id"], "voice_id": voice}, session=owner,
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["compatible"])
+        status, payload, _ = self.post(
+            "/api/chapter-compatible", {"chapter_id": prep["chapter_id"], "voice_id": voice},
+            session=secrets.token_hex(16),
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertFalse(payload["compatible"])
+        saved_active = self.service.active_model_id
+        self.service.active_model_id = None
+        try:
+            status, payload, _ = self.post(
+                "/api/chapter-compatible", {"chapter_id": prep["chapter_id"], "voice_id": voice},
+                session=owner,
+            )
+            self.assertEqual(status, 200, payload)
+            self.assertFalse(payload["compatible"])
+        finally:
+            self.service.active_model_id = saved_active
+
+    # -- replay verification outside the service lock ------------------------
+    def test_replay_verification_outside_lock_cancel_before_response(self) -> None:
+        owner = secrets.token_hex(16)
+        status, prep, _ = self.post("/api/prepare", {"text": "Hallo Welt. Zweiter Satz."}, session=owner)
+        self.assertEqual(status, 200, prep)
+        self.wait_for(lambda: self.service.state == "idle" and self.service.playback.state() == "idle")
+        chapter_id = prep["chapter_id"]
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        original = self.service.playback.replay
+
+        def blocking_replay(owner_arg, cid, index, speed, pauses, uid, cancel=None):
+            started.set()
+            while not release.is_set():
+                if cancel is not None and cancel.is_set():
+                    raise ValueError("Wiedergabe abgebrochen.")
+                time.sleep(0.005)
+            if cancel is not None and cancel.is_set():
+                raise ValueError("Wiedergabe abgebrochen.")
+            return original(owner_arg, cid, index, speed, pauses, uid)
+
+        self.service.playback.replay = blocking_replay
+        try:
+            rid = secrets.token_hex(16)
+            out: dict = {}
+
+            def do_replay():
+                out["response"] = self.post(
+                    "/api/replay",
+                    {"chapter_id": chapter_id, "segment_index": 0, "speed": 1.0, "pauses_ms": {},
+                     "request_id": rid},
+                    session=owner,
+                )
+
+            thread = threading.Thread(target=do_replay)
+            thread.start()
+            self.wait_for(started.is_set)
+            snap = self.state()
+            self.assertEqual(snap["state"], "loading")
+            self.assertTrue(snap["can_stop"])
+            t0 = time.time()
+            status, busy, _ = self.post("/api/speak", {"text": "Konkurrenz."})
+            self.assertEqual(status, 409, busy)
+            self.assertLess(time.time() - t0, 1.0, "service lock must be released during replay verification")
+            status, wrong, _ = self.post(
+                "/api/stop", {"request_id": rid}, session=secrets.token_hex(16),
+            )
+            self.assertEqual(status, 200, wrong)
+            self.assertFalse(wrong["accepted"])
+            t0 = time.time()
+            status, stopped, _ = self.post("/api/stop", {"request_id": rid}, session=owner)
+            self.assertEqual(status, 200, stopped)
+            self.assertTrue(stopped["accepted"])
+            self.assertLess(time.time() - t0, 1.0, "scoped stop must not wait for verification")
+            thread.join(4.0)
+            self.assertFalse(thread.is_alive(), "replay request must end after cancel")
+            status, payload, _ = out["response"]
+            self.assertEqual(status, 409, payload)
+            self.assertIn("abgebrochen", payload["error"])
+            self.wait_for(lambda: self.service.state == "idle")
+            snap = self.state()
+            self.assertEqual(snap["status_message"], "Wiedergabe gestoppt.")
+            self.assertEqual(snap["error"], "")
+            self.assertIsNone(self.service._active_job)
+            self.assertEqual(self._chapter_state(owner, chapter_id), "ready")
+        finally:
+            del self.service.playback.replay
+
+        status, replayed, _ = self.post(
+            "/api/replay", {"chapter_id": chapter_id, "segment_index": 0, "speed": 1.0, "pauses_ms": {}},
+            session=owner,
+        )
+        self.assertEqual(status, 200, replayed)
+        self.wait_for(lambda: self.service.state == "playing")
+        self.finish_audio(replayed["utterance_id"], session=owner)
+        self.wait_for(lambda: self.service.state == "idle")
+
+    def test_replay_failure_cleans_state_without_private_message(self) -> None:
+        owner = secrets.token_hex(16)
+        private = "PRIVATE-REPLAY-TOKEN-314"
+        status, prep, _ = self.post("/api/prepare", {"text": "Hallo Welt. Zweiter Satz."}, session=owner)
+        self.assertEqual(status, 200, prep)
+        self.wait_for(lambda: self.service.state == "idle" and self.service.playback.state() == "idle")
+        original = self.service.playback.replay
+
+        def failing_replay(*args, **kwargs):
+            raise RuntimeError(private)
+
+        self.service.playback.replay = failing_replay
+        try:
+            with self.assertLogs(level="ERROR") as logs:
+                status, payload, _ = self.post(
+                    "/api/replay",
+                    {"chapter_id": prep["chapter_id"], "segment_index": 0, "speed": 1.0, "pauses_ms": {},
+                     "request_id": secrets.token_hex(16)},
+                    session=owner,
+                )
+            self.assertEqual(status, 500, payload)
+            self.assertEqual(payload["error"], "Kapitel konnte nicht abgespielt werden.")
+            self.assertNotIn(private, json.dumps(payload))
+            self.assertNotIn(private, "\n".join(logs.output))
+            snap = self.state()
+            self.assertEqual(snap["state"], "idle")
+            self.assertEqual(snap["status_message"], "Kapitel konnte nicht abgespielt werden.")
+            self.assertEqual(snap["error"], "Kapitel konnte nicht abgespielt werden.")
+            self.assertNotIn(private, json.dumps(snap))
+            self.assertIsNone(self.service._active_job)
+        finally:
+            self.service.playback.replay = original
+
+
+class DeleteRemnantsTests(unittest.TestCase):
+    MODEL_ID = "fake-remnant-model"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._patches = _isolated_voice_patches(Path(self._tmp.name))
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        self.service = AppService()
+        self.addCleanup(self.service.shutdown)
+        self.fake_model = {
+            "id": self.MODEL_ID, "name": "Fake", "engine": "piper", "languages": ["de"],
+            "capabilities": {}, "files": [{"path": "models/fake/a.bin", "size": 4, "sha256": "x"}],
+        }
+        self.deleted: list[str] = []
+        self.status = {"installed": False, "have": 0, "total": 4, "complete_files": 0,
+                       "part_files": 0, "file_count": 1}
+        service = self.service
+        service.manager.models = lambda: [self.fake_model]
+        service.manager.has = lambda model_id: model_id == self.MODEL_ID
+        service.manager.get = lambda model_id: self.fake_model
+        service.manager.status = lambda model_id: dict(self.status)
+        service.manager.total_bytes = lambda model: 4
+        service.manager.delete = lambda model_id: self.deleted.append(model_id)
+        service.active_model_id = None
+
+    def test_delete_partial_remnants_allowed_but_active_model_and_empty_stay_blocked(self) -> None:
+        service = self.service
+        for status in (
+            {"installed": False, "have": 4, "part_files": 0},
+            {"installed": False, "have": 0, "part_files": 1},
+            {"installed": True, "have": 4, "part_files": 0},
+        ):
+            self.status = {**self.status, **status}
+            self.deleted.clear()
+            self.assertEqual(service.delete_model(self.MODEL_ID), {"ok": True})
+            self.assertEqual(self.deleted, [self.MODEL_ID])
+            self.assertIn("gelöscht", service.status_message)
+
+        self.status = {**self.status, "installed": False, "have": 0, "part_files": 0}
+        self.deleted.clear()
+        with self.assertRaises(ApiError) as ctx:
+            service.delete_model(self.MODEL_ID)
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(self.deleted, [])
+
+        self.status = {**self.status, "installed": True, "have": 4}
+        service.active_model_id = self.MODEL_ID
+        with self.assertRaises(ApiError) as ctx:
+            service.delete_model(self.MODEL_ID)
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn("aktive Modell", ctx.exception.message)
+        self.assertEqual(self.deleted, [])
+
+    def test_delete_loaded_inactive_model_waits_for_confirmed_unload_outside_lock(self) -> None:
+        service = self.service
+        self.status = {**self.status, "installed": True, "have": 4, "part_files": 0}
+        service.playback._loaded_model_id = self.MODEL_ID
+        events: list[tuple] = []
+
+        def fake_unload(wait=False):
+            events.append(("unload", wait))
+            # Simulate the worker's on_status callback needing the service lock.
+            acquired = threading.Event()
+
+            def callback():
+                with service._lock:
+                    acquired.set()
+
+            worker_callback = threading.Thread(target=callback)
+            worker_callback.start()
+            worker_callback.join(0.5)
+            if not acquired.is_set():
+                return False
+            events.append(("unloaded",))
+            service.playback._loaded_model_id = None
+            return True
+
+        def fake_delete(model_id):
+            events.append(("delete", model_id))
+            self.deleted.append(model_id)
+
+        service.playback.unload = fake_unload
+        service.manager.delete = fake_delete
+        self.assertEqual(service.delete_model(self.MODEL_ID), {"ok": True})
+        self.assertEqual(events, [("unload", True), ("unloaded",), ("delete", self.MODEL_ID)])
+        self.assertEqual(self.deleted, [self.MODEL_ID])
+        self.assertIsNone(service.playback.loaded_model_id())
+        self.assertIn("gelöscht", service.status_message)
+
+    def test_delete_aborts_when_unload_refused(self) -> None:
+        service = self.service
+        self.status = {**self.status, "installed": True, "have": 4, "part_files": 0}
+        service.playback._loaded_model_id = self.MODEL_ID
+        service.playback.unload = mock.Mock(return_value=False)
+        with self.assertRaises(ApiError) as ctx:
+            service.delete_model(self.MODEL_ID)
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn("entladen", ctx.exception.message)
+        service.playback.unload.assert_called_once_with(wait=True)
+        self.assertEqual(self.deleted, [])
+        self.assertEqual(service.playback.loaded_model_id(), self.MODEL_ID)
+        self.assertEqual(self.status["installed"], True)
+
+    def test_delete_oserror_message_and_log_do_not_leak_private_paths(self) -> None:
+        service = self.service
+        self.status = {**self.status, "installed": True, "have": 4, "part_files": 0}
+        private = r"C:\Users\private-user\secret\model.bin"
+
+        def failing_delete(model_id):
+            raise OSError(f"[WinError 32] Datei gesperrt: {private}")
+
+        service.manager.delete = failing_delete
+        with self.assertLogs(level="ERROR") as logs:
+            with self.assertRaises(ApiError) as ctx:
+                service.delete_model(self.MODEL_ID)
+        self.assertEqual(ctx.exception.status, 500)
+        self.assertNotIn(private, ctx.exception.message)
+        self.assertNotIn("Users", ctx.exception.message)
+        self.assertIn("gelöscht werden", ctx.exception.message)
+        self.assertNotIn(private, "\n".join(logs.output))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
