@@ -204,6 +204,45 @@ class SegmentationTests(unittest.TestCase):
     def test_empty_and_whitespace(self) -> None:
         self.assertEqual(segmentation.split_text("   \n\t  "), [])
 
+    def test_paragraph_spans_split_at_blank_lines_and_collapse_whitespace(self) -> None:
+        raw = (
+            "  Eins. Zwei. Drei.  \r\n\r\n\r\n"
+            "Vierte\tZeile\r\nund fünfte.  \r\n  \r\n  \r"
+            "Sechster Absatz. \n"
+        )
+        normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+        spans = segmentation.split_paragraph_spans(raw)
+        self.assertEqual(
+            [part for part, _start, _end in spans],
+            ["Eins. Zwei. Drei.", "Vierte Zeile und fünfte.", "Sechster Absatz."],
+        )
+        for part, start, end in spans:
+            self.assertEqual(part, " ".join(normalized[start:end].split()))
+            self.assertFalse(normalized[start].isspace())
+            self.assertFalse(normalized[end - 1].isspace())
+        for left, right in zip(spans, spans[1:]):
+            self.assertLess(left[2], right[1])
+        # A single newline stays inside one paragraph; 'Eins. Zwei. Drei.' is one whole paragraph.
+        self.assertEqual(segmentation.split_paragraph_spans("Eins. Zwei. Drei."), [("Eins. Zwei. Drei.", 0, 17)])
+        self.assertEqual(segmentation.split_paragraph_spans("Zeile eins\nZeile zwei"), [("Zeile eins Zeile zwei", 0, 21)])
+        self.assertEqual(segmentation.split_paragraph_spans("   \n\t  "), [])
+        self.assertEqual(segmentation.split_paragraph_spans("\r\n\r\n"), [])
+        multi = "A\n\n\n \nB"
+        self.assertEqual([span[0] for span in segmentation.split_paragraph_spans(multi)], ["A", "B"])
+
+    def test_paragraph_spans_offsets_and_boundaries(self) -> None:
+        text = "Erster Absatz.\r\n\r\nZweiter Absatz.\n \t \nDritter Absatz."
+        spans = segmentation.split_paragraph_spans(text)
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        self.assertEqual([span[0] for span in spans], ["Erster Absatz.", "Zweiter Absatz.", "Dritter Absatz."])
+        for part, start, end in spans:
+            self.assertEqual(normalized[start:end], part)
+        self.assertEqual(segmentation.boundaries(text, spans), ["paragraph", "paragraph", ""])
+        self.assertEqual(
+            [segmentation.boundary_after(normalized, spans, index) for index in range(len(spans))],
+            ["paragraph", "paragraph", ""],
+        )
+
     def test_spans_align_with_segments_and_source_text(self) -> None:
         text = "  Erster Satz!   Zweiter\tSatz mit   Lücken.\n\nDritter Absatz, " + "mit vielen Wörtern " * 14 + "Ende. "
         spans = segmentation.split_text_spans(text, max_chars=100, first_max_chars=60)

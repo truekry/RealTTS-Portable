@@ -6,6 +6,7 @@ The service uses the portable folder's config/models.json and settings; test set
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -18,6 +19,8 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import wave
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -59,6 +62,7 @@ def _isolated_voice_patches(root: Path) -> list:
         mock.patch.object(settings_mod, "SETTINGS_FILE", root / "config" / "settings.json"),
         mock.patch.object(playback_mod, "LOGS_DIR", root / "logs"),
         mock.patch.object(playback_mod, "METRICS_FILE", root / "logs" / "metrics.jsonl"),
+        mock.patch("core.paths.CACHE_DIR", root / "cache"),
     ]
 
 
@@ -1147,9 +1151,9 @@ class ChapterApiTests(unittest.TestCase):
         chapter_id = self._prepare(owner, origin=13)
         chapter = self.wait_chapter(owner, chapter_id)
         self.assertEqual(chapter["origin"], 13)
-        self.assertEqual(chapter["segments"], 3)
+        self.assertEqual(chapter["segments"], 2)
         self.assertEqual(chapter["starts"][0], 0)
-        self.assertEqual(len(chapter["starts"]), 3)
+        self.assertEqual(len(chapter["starts"]), 2)
         self.assertGreater(chapter["bytes"], 0)
         self.assertGreater(chapter["seconds"], 0)
         self.assertEqual(chapter["error"], "")
@@ -1343,6 +1347,215 @@ class ChapterApiTests(unittest.TestCase):
         self.assertEqual(status, 404, payload)
         status, payload, _ = self.post("/api/prepare", {"text": "   "}, session=owner)
         self.assertEqual(status, 400, payload)
+
+
+class PreparedFilesApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls._patches = _isolated_voice_patches(Path(cls._tmp.name))
+        cls._patches += [
+            mock.patch("core.chapter_store.CACHE_DIR", Path(cls._tmp.name) / "cache"),
+            mock.patch("web.service.create_engine", side_effect=lambda model: _ChapterFakeEngine(model)),
+            mock.patch("core.playback.create_engine", side_effect=lambda model: _ChapterFakeEngine(model)),
+        ]
+        for patch in cls._patches:
+            patch.start()
+        cls.service = AppService()
+        model = next(m for m in cls.service.manager.models() if "de" in m.get("languages", []))
+        cls.model_id = model["id"]
+        cls._original_status = cls.service.manager.status
+
+        def fake_status(model_id: str) -> dict:
+            result = dict(cls._original_status(model_id))
+            if model_id == cls.model_id:
+                result["installed"] = True
+            return result
+
+        cls.service.manager.status = fake_status
+        cls.service.active_model_id = cls.model_id
+        cls.service.settings.set("active_model", cls.model_id, save=False)
+        cls.server = create_server(cls.service, host="127.0.0.1", port=0)
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        cls.token = cls.server.token
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _ChapterFakeEngine.render_gate = None
+        try:
+            cls.service.shutdown()
+        finally:
+            cls.server.shutdown()
+            cls.server.server_close()
+            cls.thread.join(timeout=5)
+            for patch in reversed(cls._patches):
+                patch.stop()
+            cls._tmp.cleanup()
+
+    def setUp(self) -> None:
+        _ChapterFakeEngine.render_gate = None
+        _ChapterFakeEngine.render_started = threading.Event()
+        _ChapterFakeEngine.synthesize_calls = 0
+        _ChapterFakeEngine.generation_calls = []
+        self.wait_for(lambda: self.service.playback.state() == "idle" and self.service.state == "idle")
+
+    def wait_for(self, predicate, timeout: float = 6.0) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return
+            time.sleep(0.02)
+        self.fail("Bedingung nicht innerhalb des Timeouts erfüllt")
+
+    def post(self, path: str, body: dict | None = None, *, token="default", session=None,
+             origin: str | None = "", content_type: str = "application/json"):
+        header_token = self.token if token == "default" else token
+        return _http_json(self.base, "POST", path, body or {}, token=header_token,
+                          origin=self.base if origin == "" else origin, session=session,
+                          content_type=content_type)
+
+    def wait_chapter(self, owner: str, chapter_id: str) -> dict:
+        deadline = time.time() + 6.0
+        last = None
+        while time.time() < deadline:
+            status, payload, _ = _http_json(
+                self.base, "GET", "/api/chapters", token=self.token, content_type="", session=owner,
+            )
+            self.assertEqual(status, 200, payload)
+            last = next((c for c in payload["chapters"] if c["chapter_id"] == chapter_id), None)
+            if last is not None and last["state"] == "ready":
+                return last
+            if last is not None and last["state"] == "failed":
+                self.fail(f"Kapitel fehlgeschlagen: {last}")
+            time.sleep(0.02)
+        self.fail(f"Kapitel nicht fertig: {last}")
+
+    def _prepare_file(self, text: str):
+        owner = secrets.token_hex(16)
+        status, payload, _ = self.post("/api/prepare", {"text": text}, session=owner)
+        self.assertEqual(status, 200, payload)
+        chapter = self.wait_chapter(owner, payload["chapter_id"])
+        self.assertEqual(chapter["segments"], len(text.split("\n\n")))
+        status, listing, _ = _http_json(
+            self.base, "GET", "/api/files", token=self.token, content_type="",
+        )
+        self.assertEqual(status, 200, listing)
+        marker = text.split()[0].strip(".")
+        return next(entry for entry in listing["files"] if marker in entry["preview"])
+
+    def test_files_list_audio_download_delete_and_auth(self) -> None:
+        marker = "DATEI" + secrets.token_hex(4)
+        text = f"{marker}. Zweiter Satz.\n\nDritter Absatz mit {marker}."
+        owner = secrets.token_hex(16)
+        status, prep, _ = self.post("/api/prepare", {"text": text}, session=owner)
+        self.assertEqual(status, 200, prep)
+        chapter = self.wait_chapter(owner, prep["chapter_id"])
+        self.assertEqual(chapter["segments"], 2)
+
+        status, listing, _ = _http_json(
+            self.base, "GET", "/api/files", token=self.token, content_type="",
+            session=secrets.token_hex(16),  # no owner binding
+        )
+        self.assertEqual(status, 200, listing)
+        entry = next(item for item in listing["files"] if marker in item["preview"])
+        self.assertEqual(
+            set(entry),
+            {"id", "title", "preview", "created_at", "duration_seconds", "size_bytes"},
+        )
+        self.assertRegex(entry["id"], r"^file-[0-9a-f]{16}$")
+        self.assertEqual(entry["title"], f"{marker}. Zweiter Satz. Dritter Absatz mit {marker}.")
+        self.assertEqual(entry["preview"], entry["title"])
+        datetime.fromisoformat(entry["created_at"])
+        self.assertAlmostEqual(entry["duration_seconds"], 9600 / 24000, places=6)
+        self.assertGreater(entry["size_bytes"], 0)
+
+        # Auth / host checks for all new endpoints.
+        for path in ("/api/files", f"/api/files/audio?id={entry['id']}"):
+            for token in (None, "falsch"):
+                status, payload, _ = _http_json(self.base, "GET", path, token=token, content_type="")
+                self.assertEqual(status, 403, (path, token, payload))
+                self.assertFalse(payload["ok"])
+            status, payload, _ = _http_json(
+                self.base, "GET", path, token=self.token, content_type="", host="evil.example",
+            )
+            self.assertEqual(status, 403, (path, payload))
+        for token in (None, "falsch"):
+            status, payload, _ = self.post(
+                "/api/files/delete", {"file_id": entry["id"]}, token=token,
+            )
+            self.assertEqual(status, 403, (token, payload))
+        status, payload, _ = self.post(
+            "/api/files/delete", {"file_id": entry["id"]}, origin="https://evil.example",
+        )
+        self.assertEqual(status, 403, payload)
+
+        status, headers, raw = _http_request(
+            self.base, "GET", f"/api/files/audio?id={entry['id']}", token=self.token,
+            content_type="",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "audio/wav")
+        self.assertTrue(headers.get("Content-Disposition", "").startswith(f'inline; filename="{entry["id"]}.wav"'))
+        with wave.open(io.BytesIO(raw), "rb") as reader:
+            self.assertEqual((reader.getnchannels(), reader.getsampwidth()), (1, 2))
+            self.assertEqual(reader.getframerate(), 24000)
+            self.assertEqual(reader.getnframes(), 9600)
+            self.assertEqual(reader.readframes(9600), b"\x02\x00" * 9600)
+        self.assertEqual(len(raw), entry["size_bytes"])
+
+        status, headers, raw_download = _http_request(
+            self.base, "GET", f"/api/files/audio?id={entry['id']}&download=1", token=self.token,
+            content_type="", session=secrets.token_hex(16),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "audio/wav")
+        self.assertTrue(headers.get("Content-Disposition", "").startswith("attachment;"))
+        self.assertIn(f'filename="{entry["id"]}.wav"', headers.get("Content-Disposition", ""))
+        self.assertEqual(raw_download, raw)
+
+        status, payload, _ = self.post(
+            "/api/files/delete", {"file_id": entry["id"]}, session=secrets.token_hex(16),
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload, {"ok": True})
+        status, listing, _ = _http_json(self.base, "GET", "/api/files", token=self.token, content_type="")
+        self.assertEqual(status, 200, listing)
+        self.assertNotIn(entry["id"], [item["id"] for item in listing["files"]])
+        status, payload, _ = _http_json(
+            self.base, "GET", f"/api/files/audio?id={entry['id']}", token=self.token, content_type="",
+        )
+        self.assertEqual(status, 404, payload)
+        status, payload, _ = self.post("/api/files/delete", {"file_id": entry["id"]})
+        self.assertEqual(status, 404, payload)
+
+    def test_files_unknown_and_invalid_ids(self) -> None:
+        entry = self._prepare_file("Gueltiger Text.")
+        unknown = "file-" + "0" * 16
+        status, payload, _ = _http_json(
+            self.base, "GET", f"/api/files/audio?id={unknown}", token=self.token, content_type="",
+        )
+        self.assertEqual(status, 404, payload)
+        self.assertNotIn("Gueltiger Text", json.dumps(payload))
+        status, payload, _ = self.post("/api/files/delete", {"file_id": unknown})
+        self.assertEqual(status, 404, payload)
+        for bad in ("../outside", "file-123", "file-" + "z" * 16, "file-../../x", "x" * 40):
+            status, payload, _ = _http_json(
+                self.base, "GET", f"/api/files/audio?id={bad}", token=self.token, content_type="",
+            )
+            self.assertEqual(status, 400, (bad, payload))
+            status, payload, _ = self.post("/api/files/delete", {"file_id": bad})
+            self.assertEqual(status, 400, (bad, payload))
+        status, payload, _ = _http_json(
+            self.base, "GET", "/api/files/audio", token=self.token, content_type="",
+        )
+        self.assertEqual(status, 400, payload)
+        status, payload, _ = self.post("/api/files/delete", {})
+        self.assertEqual(status, 400, payload)
+        status, payload, _ = self.post("/api/files/delete", {"file_id": entry["id"]})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self.service.list_files()["files"], [])
 
 
 class ImportCloneOmniVoiceTests(unittest.TestCase):

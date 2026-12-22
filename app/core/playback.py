@@ -19,7 +19,7 @@ from collections import deque
 from contextlib import nullcontext
 
 from engines.registry import create_engine
-from . import chapter_store, pacing, performance, pronunciation, segmentation
+from . import chapter_store, pacing, performance, prepared_files, pronunciation, segmentation
 from . import generation as generation_options
 from .audio import OUTPUT_RATE, ChunkProcessor
 from .paths import LOGS_DIR, METRICS_FILE, ROOT
@@ -465,6 +465,7 @@ class PlaybackController:
         self._state_lock = threading.Lock()
         self._state = "idle"
         self._chapters_store = chapter_store.ChapterStore()
+        self.prepared_files = prepared_files.PreparedFileStore()
         self.chapters = _ChaptersView(self)
         self._prepare_lock = threading.Lock()
         self._prepare_jobs: dict[str, tuple[str, dict]] = {}
@@ -1920,12 +1921,7 @@ class PlaybackController:
                 mark_failed("Die gewählte Stimme ist für das aktive Modell nicht verfügbar.")
                 return
             model = self._models[model_id]
-            seg = model.get("segmentation") or {}
-            segments = split_text_spans(
-                text,
-                max_chars=int(seg.get("max_chars", 220)),
-                first_max_chars=int(seg.get("first_max_chars", 140)),
-            )
+            segments = segmentation.split_paragraph_spans(text)
             if not segments:
                 mark_failed("Bitte zuerst einen Text zum Vorlesen eingeben.")
                 return
@@ -1948,6 +1944,7 @@ class PlaybackController:
             )
             tracks_chapter_backend = hasattr(adapter, "chapter_backend")
             prepared_backends: set[str] = set()
+            prepared_chunks: list[tuple[bytes, int]] = []
             stopped = False
             for index, (segment, _seg_start, _seg_end) in enumerate(segments):
                 if aborted():
@@ -1981,6 +1978,7 @@ class PlaybackController:
                 if not chunks:
                     raise RuntimeError("Synthese lieferte keine Audiodaten.")
                 self._chapters_store.append(chapter_id, index, chunks)
+                prepared_chunks.extend(chunks)
                 if tracks_chapter_backend:
                     prepared_backends.add(_chapter_backend_value(
                         getattr(adapter, "chapter_backend", "unknown")
@@ -1994,6 +1992,11 @@ class PlaybackController:
             if stopped or aborted():
                 mark_cancelled()
                 return
+            # Persist before finish so a visible ready chapter always has its prepared file.
+            try:
+                self.prepared_files.save(text, prepared_chunks)
+            except Exception as exc:  # noqa: BLE001 - chapter stays ready if file persistence fails
+                _log_error("prepared-file-save", exc)
             if tracks_chapter_backend:
                 if len(prepared_backends) == 1 and "unknown" not in prepared_backends:
                     prepared_backend = next(iter(prepared_backends))

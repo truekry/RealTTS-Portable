@@ -917,6 +917,41 @@ class AppService:
                 self._cancel_prepare_timer_locked()
         return {"ok": True}
 
+    # -- persistent prepared files ------------------------------------------------------
+    _FILE_PUBLIC_FIELDS = (
+        "id", "title", "preview", "created_at", "duration_seconds", "size_bytes",
+    )
+
+    def list_files(self) -> dict:
+        files = [
+            {key: entry.get(key) for key in self._FILE_PUBLIC_FIELDS}
+            for entry in self.playback.prepared_files.list()
+        ]
+        return {"files": files}
+
+    def get_file_audio(self, file_id) -> bytes:
+        file_id = str(file_id or "").strip()
+        if not file_id:
+            raise ApiError("file_id fehlt.")
+        try:
+            audio_bytes = self.playback.prepared_files.get_audio(file_id)
+        except ValueError:
+            raise ApiError("Ungültige Datei-ID.") from None
+        if audio_bytes is None:
+            raise ApiError("Datei nicht gefunden.", 404)
+        return audio_bytes
+
+    def delete_file(self, file_id) -> dict:
+        if not isinstance(file_id, str) or not file_id.strip():
+            raise ApiError("file_id fehlt.")
+        try:
+            deleted = self.playback.prepared_files.delete(file_id.strip())
+        except ValueError:
+            raise ApiError("Ungültige Datei-ID.") from None
+        if not deleted:
+            raise ApiError("Datei nicht gefunden.", 404)
+        return {"ok": True}
+
     def _remember_replay_utterance(self, utterance_id: str, owner: str) -> None:
         with self._lock:
             # Keep the map small: only the most recent replay utterances matter.

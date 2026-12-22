@@ -750,7 +750,7 @@
 
   function playbackMode(value) {
     const mode = String(value || "");
-    return mode === "balanced" || mode === "audiobook" ? mode : "live";
+    return mode === "balanced" ? "balanced" : "live";
   }
 
   function parsePauseMillis(raw) {

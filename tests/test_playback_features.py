@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import copy
+import io
 import math
 import queue
 import sys
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -534,6 +536,7 @@ class PlaybackFeatureTests(unittest.TestCase):
             mock.patch.object(playback, "create_engine", side_effect=self.factory.make),
             mock.patch.object(playback, "LOGS_DIR", root),
             mock.patch.object(playback, "METRICS_FILE", root / "metrics.jsonl"),
+            mock.patch("core.paths.CACHE_DIR", root / "cache"),
             mock.patch.object(playback, "performance", self.performance),
             mock.patch.object(playback, "pacing", self.pacing),
             self._chapter_patch,
@@ -898,7 +901,7 @@ class PlaybackFeatureTests(unittest.TestCase):
     def test_prepare_stores_raw_chunks_and_replay_reuses_without_generation(self) -> None:
         controller = self._controller()
         self.factory.config.update(sample_rate=16000, chunk_frames=1600, chunks_per_call=2, base_fill=0x0099)
-        text = "Eins. Zwei. Drei."
+        text = "Eins. Zwei. Drei.\n\nVier. Fünf."
         origin = {"document": "doc-1", "base": 0}
         chapter_id = controller.prepare("owner-a", origin, "fake", text, "fake:de",
                                         instruct="ruhig", generation={"seed": 5})
@@ -908,19 +911,45 @@ class PlaybackFeatureTests(unittest.TestCase):
         model_arg, voice_arg, instruct_arg, lang_arg, text_arg, spoken_arg, generation_arg = self.identity_calls[0]
         self.assertEqual(model_arg["id"], "fake")
         self.assertEqual((voice_arg, instruct_arg, lang_arg, text_arg), ("fake:de", "ruhig", "de", text))
-        self.assertEqual(spoken_arg, [s[0] for s in segmentation.split_text_spans(text)])
+        paragraphs = [s[0] for s in segmentation.split_paragraph_spans(text)]
+        self.assertEqual(spoken_arg, paragraphs)
         self.assertEqual(generation_arg, {"seed": 5})
         self.assertEqual(chapter["identity"], {"version": 1, "marker": "fake"})
-        self.assertEqual(chapter["boundaries"], segmentation.boundaries(text, segmentation.split_text_spans(text)))
-        self.assertEqual(len(chapter["segments"]), 3)
+        self.assertEqual(chapter["boundaries"], ["paragraph", ""])
+        self.assertEqual(chapter["boundaries"], segmentation.boundaries(text, segmentation.split_paragraph_spans(text)))
+        self.assertEqual(len(chapter["segments"]), 2)
+        self.assertEqual(len(engine.calls), 2)
         for index, call in enumerate(engine.calls):
+            self.assertEqual(call["text"], paragraphs[index])
             self.assertTrue(call["has_generation"])
             self.assertEqual(call["generation"]["seed"], 5)
+            self.assertEqual(len(call["yielded"]), 2)
             self.assertEqual(chapter["segments"][index], call["yielded"])
             self.assertTrue(all(rate == 16000 for _pcm, rate in chapter["segments"][index]))
         self.assertEqual(self.store.finish_calls, [chapter_id])
         self.assertTrue(self.performance.events("playback.prepare"))
         self.assertEqual(self._silence_lengths([]), [])
+
+        # A complete mono s16le WAV of all paragraphs is persisted after prepare.
+        files = controller.prepared_files.list()
+        self.assertEqual(len(files), 1)
+        entry = files[0]
+        self.assertRegex(entry["id"], r"^file-[0-9a-f]{16}$")
+        self.assertEqual(entry["title"], "Eins. Zwei. Drei. Vier. Fünf.")
+        self.assertEqual(entry["preview"], "Eins. Zwei. Drei. Vier. Fünf.")
+        self.assertEqual(entry["sample_rate"], 16000)
+        self.assertAlmostEqual(entry["duration_seconds"], 0.4, places=6)
+        wav = controller.prepared_files.get_audio(entry["id"])
+        self.assertIsNotNone(wav)
+        self.assertEqual(entry["size_bytes"], len(wav))
+        with wave.open(io.BytesIO(wav), "rb") as reader:
+            self.assertEqual((reader.getnchannels(), reader.getsampwidth()), (1, 2))
+            self.assertEqual(reader.getframerate(), 16000)
+            self.assertEqual(reader.getnframes(), 6400)
+            self.assertEqual(
+                reader.readframes(reader.getnframes()),
+                b"".join(pcm for call in engine.calls for pcm, _rate in call["yielded"]),
+            )
 
         loads_before = engine.loads
         calls_before = len(engine.calls)
@@ -937,17 +966,15 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertEqual(self.store.pins.get(chapter_id, 0), 0)
         speech = self._speech_chunks(chunks)
         metas = [c["meta"] for c in speech]
-        spans = segmentation.split_text_spans(text)
-        self.assertEqual([m["index"] for m in metas], [1, 1, 2, 2])
-        self.assertTrue(all((m["text"], m["start"], m["end"]) == spans[1] for m in metas[:2]))
-        self.assertTrue(all((m["text"], m["start"], m["end"]) == spans[2] for m in metas[2:]))
+        spans = segmentation.split_paragraph_spans(text)
+        self.assertEqual([m["index"] for m in metas], [1, 1])
+        self.assertTrue(all((m["text"], m["start"], m["end"]) == spans[1] for m in metas))
         # Whole-text offsets: the replayed subset is not rebased to zero.
         self.assertGreater(metas[0]["start"], 0)
-        self.assertEqual(self._silence_lengths(chunks), [4800])  # sentence 100 ms, starting segment omits prior pause
+        self.assertEqual(self._silence_lengths(chunks), [])  # starting segment omits prior pause
         resampled = [
             audio.resample_pcm16(pcm, rate, audio.OUTPUT_RATE)
-            for segment_index in (1, 2)
-            for pcm, rate in engine.calls[segment_index]["yielded"]
+            for pcm, rate in engine.calls[1]["yielded"]
         ]
         raw_speech = b"".join(resampled)
         self.assertEqual(b"".join(c["pcm"] for c in speech), raw_speech)
@@ -955,12 +982,12 @@ class PlaybackFeatureTests(unittest.TestCase):
 
         # Changing only the pause policy requires zero generation calls again.
         self.events.clear()
-        uid2 = controller.replay("owner-a", chapter_id, 0, 1.0, {"sentence": 0}, "rep-2")
+        uid2 = controller.replay("owner-a", chapter_id, 0, 1.0, {"paragraph": 100}, "rep-2")
         chunks2 = self._drain(controller, uid2)
         self._wait_done(controller)
         self.assertEqual(len(engine.calls), calls_before)
-        self.assertEqual(self._silence_lengths(chunks2), [])
-        self.assertEqual([c["meta"]["index"] for c in self._speech_chunks(chunks2)], [0, 0, 1, 1, 2, 2])
+        self.assertEqual(self._silence_lengths(chunks2), [4800])
+        self.assertEqual([c["meta"]["index"] for c in self._speech_chunks(chunks2)], [0, 0, 1, 1])
 
         with self.assertRaises(ValueError):
             controller.replay("owner-a", chapter_id, 9, 1.0, None, "bad-1")
@@ -971,6 +998,43 @@ class PlaybackFeatureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             controller.replay("owner-a", chapter_id, 0, 1.0, {"sentence": -5}, "bad-4")
         self.assertEqual(len(engine.calls), calls_before)
+
+    def test_prepare_synthesizes_whole_paragraph_in_one_adapter_call(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(
+            sample_rate=24000, chunk_frames=480, chunks_per_call=3, base_fill=0x00E1,
+        )
+        text = "  Eins. Zwei.\nDrei.  \r\n\r\nVier."
+        chapter_id = controller.prepare("owner", {}, "fake", text, "fake:de")
+        chapter = self._wait_chapter("owner", chapter_id, "ready")
+        engine = self._engine()
+        self.assertEqual([call["text"] for call in engine.calls], ["Eins. Zwei. Drei.", "Vier."])
+        self.assertEqual(len(chapter["segments"]), 2)
+        for index, call in enumerate(engine.calls):
+            self.assertEqual(len(call["yielded"]), 3)
+            self.assertEqual(chapter["segments"][index], call["yielded"])
+        self.assertEqual(chapter["boundaries"], ["paragraph", ""])
+        self.assertEqual(
+            chapter["spans"],
+            segmentation.split_paragraph_spans(text),
+        )
+        self.assertEqual(len(controller.prepared_files.list()), 1)
+
+    def test_prepared_file_survives_controller_shutdown_and_new_store_instance(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x00E2)
+        chapter_id = controller.prepare("owner", {}, "fake", "Bleibt erhalten.", "fake:de")
+        self._wait_chapter("owner", chapter_id, "ready")
+        files = controller.prepared_files.list()
+        self.assertEqual(len(files), 1)
+        file_id = files[0]["id"]
+        audio = controller.prepared_files.get_audio(file_id)
+        self.assertIsNotNone(audio)
+        controller.shutdown()
+        self._controllers.remove(controller)
+        reopened = playback.prepared_files.PreparedFileStore()
+        self.assertEqual(reopened.list(), files)
+        self.assertEqual(reopened.get_audio(file_id), audio)
 
     def test_prepare_cancel_delete_and_failure(self) -> None:
         controller = self._controller()
@@ -988,11 +1052,13 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertEqual(len(self._engine().calls), 1)
         self.assertEqual(self.store.finish_calls, [])
         self.assertEqual(self.store.fail_calls, [])
+        self.assertEqual(controller.prepared_files.list(), [])
 
         # Ready chapter can be deleted; a failed preparation reports sanitized failure text.
         self._engine().config = {"chunk_frames": 480, "chunks_per_call": 1, "base_fill": 0x00AB}
         ready_id = controller.prepare("owner", {}, "fake", "Eins.", "fake:de")
         self._wait_chapter("owner", ready_id, "ready")
+        self.assertEqual(len(controller.prepared_files.list()), 1)
         controller.chapters.delete("owner", ready_id)
         self.assertNotIn(ready_id, self.store.chapters)
         remaining = controller.chapters.list("owner")
@@ -1007,6 +1073,7 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertEqual(failed["error"], "kaputt mit text")
         self.assertNotIn("Geheimer", failed["error"])
         self.assertEqual(self.store.finish_calls, [ready_id])
+        self.assertEqual(len(controller.prepared_files.list()), 1)
 
     def test_prepare_real_chapter_store_roundtrip(self) -> None:
         real_store_holder: list[real_chapter_store.ChapterStore] = []
@@ -1028,7 +1095,7 @@ class PlaybackFeatureTests(unittest.TestCase):
         try:
             controller = self._controller()
             self.factory.config.update(sample_rate=24000, chunk_frames=2400, chunks_per_call=1, base_fill=0x00AC)
-            text = "Erster Satz. Zweiter Satz."
+            text = "Erster Satz.\n\nZweiter Satz."
             chapter_id = controller.prepare("owner-r", {"base": 0}, "fake", text, "fake:de")
             self._wait_for(
                 lambda: any(c["chapter_id"] == chapter_id and c["state"] == "ready"
@@ -1074,7 +1141,7 @@ class PlaybackFeatureTests(unittest.TestCase):
                     chapter_backends=list(values),
                 )
                 controller = self._controller()
-                chapter_id = controller.prepare("owner", {}, "fake", "Eins. Zwei.", "fake:de")
+                chapter_id = controller.prepare("owner", {}, "fake", "Eins.\n\nZwei.", "fake:de")
                 self._wait_chapter("owner", chapter_id, "ready")
                 engine = self._engine()
                 self.assertEqual([call["text"] for call in engine.calls], ["Eins.", "Zwei."])
@@ -1308,8 +1375,8 @@ class PlaybackFeatureTests(unittest.TestCase):
         self._wait_for(lambda: failing.state() == "idle", 3.0, "prepare error idle")
 
     def test_live_and_replay_pcm_match_for_identical_deterministic_chunks(self) -> None:
-        text = "Eins. Zwei. Drei."
-        pauses = {"sentence": 100, "line": 0, "paragraph": 0}
+        text = "Eins.\n\nZwei.\n\nDrei."
+        pauses = {"sentence": 0, "line": 0, "paragraph": 100}
         self.factory.config.update(
             sample_rate=24000, chunk_frames=1200, chunks_per_call=2, base_fill=0x00C1,
         )
@@ -1617,15 +1684,15 @@ class PlaybackFeatureTests(unittest.TestCase):
 
         def fake_boundaries(text, spans):
             seen.append((text, list(spans)))
-            return ["line", ""]
+            return ["paragraph", ""]
 
         with mock.patch.object(segmentation, "boundaries", side_effect=fake_boundaries), \
                 mock.patch.object(segmentation, "boundary_after", side_effect=AssertionError("prepare uses boundaries")):
-            chapter_id = controller.prepare("owner", 0, "fake", "Eins.\r\nZwei.", "fake:de")
+            chapter_id = controller.prepare("owner", 0, "fake", "Eins.\r\n\r\nZwei.", "fake:de")
             chapter = self._wait_chapter("owner", chapter_id, "ready")
         self.assertTrue(seen)
         self.assertEqual(len(chapter["spans"]), 2)
-        self.assertEqual(chapter["boundaries"], ["line", ""])
+        self.assertEqual(chapter["boundaries"], ["paragraph", ""])
         self.assertEqual(len(self.identity_calls), 1)
 
     def test_chapters_view_compatible_forwards_to_store(self):

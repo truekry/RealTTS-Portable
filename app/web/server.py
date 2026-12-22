@@ -68,6 +68,7 @@ _POST_ROUTES = {
     ),
     "/api/cancel-chapter": lambda s, d, o: s.cancel_chapter(o, str(d.get("chapter_id") or "")),
     "/api/delete-chapter": lambda s, d, o: s.delete_chapter(o, str(d.get("chapter_id") or "")),
+    "/api/files/delete": lambda s, d: s.delete_file(d.get("file_id")),
     "/api/pause": lambda s, d: s.pause_playback(),
     "/api/resume": lambda s, d: s.resume_playback(),
     "/api/stop": lambda s, d, o: s.stop_playback(d.get("request_id"), o),
@@ -231,6 +232,20 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise ApiError("Ungültige Anfrage (JSON-Objekt erwartet).", 400)
         return data
 
+    def _require_token(self) -> None:
+        if not self._token_ok():
+            raise ApiError("Ungültiges oder fehlendes App-Token. Bitte die Seite neu laden.", 403)
+
+    def _send_file_audio(self, parsed) -> None:
+        query = parse_qs(parsed.query)
+        file_id = (query.get("id") or [""])[0]
+        download = (query.get("download") or [""])[0].strip().lower() in ("1", "true", "yes")
+        audio_bytes = self.app.service.get_file_audio(file_id)
+        disposition = "attachment" if download else "inline"
+        self._send(200, audio_bytes, "audio/wav", extra={
+            "Content-Disposition": f'{disposition}; filename="{file_id}.wav"',
+        })
+
     # -- GET -----------------------------------------------------------------------
     def do_GET(self) -> None:  # noqa: N802 - stdlib API
         parsed = urlparse(self.path)
@@ -295,6 +310,14 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, self.app.service.list_chapters(
                     self.headers.get("X-Chapter-Session"),
                 ))
+                return
+            if path == "/api/files":
+                self._require_token()
+                self._send_json(200, self.app.service.list_files())
+                return
+            if path == "/api/files/audio":
+                self._require_token()
+                self._send_file_audio(parsed)
                 return
             if path.startswith("/api/"):
                 self._error(404, "Unbekannter API-Endpunkt.")

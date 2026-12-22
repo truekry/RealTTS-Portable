@@ -9,11 +9,11 @@
     audioBufferDecision, playbackPauseDecision, snapshotPlayerAction, shouldSendFinish,
     modelDetailSignature, editedVoiceSpeedTarget,
     utf16ToCp, normalizeNewlines, selectionLeftEdge, selectionSuffix, makeChapterSession,
-    makeRequestId, isChapterCompatibleResponse, modelCleanupState,
+    makeRequestId, modelCleanupState,
     playbackMode, parsePauseMillis, parsePauses, serializePauseSettings, parseStoredPauseSettings,
     generationCapabilitiesFor, visibleAdvancedControls, validateGeneration,
     startupPlan, feedbackReport, scheduleGap, shouldOfferPreparation, estimateRemainingSeconds,
-    chapterMatchesRequest, chapterSnapshot, chapterUsable, cursorChapterOffset, findChapterForCursor,
+    chapterSnapshot, chapterUsable,
     normalizePronunciation, staleChapterSnapshotIds,
   } = globalThis.RealTTSHelpers;
 
@@ -37,6 +37,7 @@
       "nav.read": "Read aloud",
       "nav.voices": "Clone & Design",
       "nav.pronunciation": "Pronunciation Dictionary",
+      "nav.files": "Files",
       "nav.settings": "Settings",
       "github.title": "RealTTS Portable on GitHub",
       "library.title": "Model library",
@@ -290,13 +291,11 @@
       "error.playback": "Audio playback failed: {error}",
       "editor.pauseSummary": "Pauses: sentence {sentence} ms · line {line} ms · paragraph {paragraph} ms",
       "transport.readHere": "Read from here",
-      "mode.label": "Playback mode",
-      "mode.live": "Live (default)",
-      "mode.balanced": "Balanced (experimental)",
-      "mode.audiobook": "Audiobook (prepare & replay)",
+      "mode.liveShort": "Live",
+      "mode.balancedShort": "Balanced",
+      "mode.toggleAria": "Playback mode: {mode}. Activate to switch.",
       "mode.hintLive": "Standard playback with existing buffering and on-demand synthesis.",
       "mode.hintBalanced": "Experimental adaptive startup and safe GPU pacing when telemetry is available. Unknown voices keep the configured buffer.",
-      "mode.hintAudiobook": "Prepare the current chapter once, then replay it losslessly without loading the engine again.",
       "advanced.title": "Advanced voice settings",
       "advanced.hint": "Only options verified for the active model and backend are shown. Unset values keep the engine defaults.",
       "advanced.reset": "Reset",
@@ -322,10 +321,9 @@
       "settings.pauseMs": "ms",
       "chapter.title": "Audiobook chapters",
       "chapter.hint": "Prepare the current text once for lossless replay without loading the model again. Chapter snapshots stay in this tab only.",
-      "chapter.prepare": "Prepare chapter",
-      "chapter.preparing": "Preparing chapter …",
-      "chapter.preparedToast": "Chapter preparation started.",
-      "chapter.autoPreparedHint": "No matching prepared chapter yet – preparing the current text. Press Read aloud again when it is ready.",
+      "chapter.prepare": "Prepare text",
+      "chapter.preparing": "Preparing text …",
+      "chapter.preparedToast": "Text preparation started.",
       "chapter.noId": "The server did not return a chapter ID.",
       "chapter.play": "Replay",
       "chapter.cancel": "Cancel",
@@ -344,7 +342,17 @@
       "chapter.id": "Chapter {id}",
       "chapter.starvationOffer": "Playback gaps were detected. Prepare this chapter for gap-free replay.",
       "chapter.starvationOfferEstimate": "Playback gaps were detected. Prepare this chapter for gap-free replay (estimated {seconds}).",
-      "chapter.freshSynthesisFallback": "No reusable prepared segment boundary at the cursor; synthesizing the selected suffix fresh.",
+      "files.title": "Prepared files",
+      "files.hint": "Prepared audio files are stored on the server and can be replayed or downloaded later.",
+      "files.empty": "No prepared files yet.",
+      "files.loading": "Loading files …",
+      "files.play": "Play",
+      "files.download": "Download",
+      "files.delete": "Delete",
+      "files.deleteConfirm": "Delete prepared file “{title}”?",
+      "files.deleted": "Prepared file deleted.",
+      "files.error": "File action failed: {error}",
+      "files.unknownTitle": "Untitled",
     },
     de: {
       "auth.title": "Zugriff geschützt",
@@ -356,6 +364,7 @@
       "nav.read": "Vorlesen",
       "nav.voices": "Klonen & Design",
       "nav.pronunciation": "Phonetisches Wörterbuch",
+      "nav.files": "Dateien",
       "nav.settings": "Einstellungen",
       "github.title": "RealTTS Portable auf GitHub",
       "library.title": "Modellbibliothek",
@@ -609,13 +618,11 @@
       "error.playback": "Audiowiedergabe fehlgeschlagen: {error}",
       "editor.pauseSummary": "Pausen: Satz {sentence} ms · Zeile {line} ms · Absatz {paragraph} ms",
       "transport.readHere": "Ab hier vorlesen",
-      "mode.label": "Wiedergabemodus",
-      "mode.live": "Live (Standard)",
-      "mode.balanced": "Ausgewogen (experimentell)",
-      "mode.audiobook": "Hörbuch (vorbereiten & abspielen)",
+      "mode.liveShort": "Live",
+      "mode.balancedShort": "Ausgewogen",
+      "mode.toggleAria": "Wiedergabemodus: {mode}. Aktivieren zum Umschalten.",
       "mode.hintLive": "Standardwiedergabe mit vorhandener Pufferung und Synthese bei Bedarf.",
       "mode.hintBalanced": "Experimenteller adaptiver Start und sichere GPU-Taktung, wenn Telemetrie verfügbar ist. Unbekannte Stimmen behalten den eingestellten Puffer.",
-      "mode.hintAudiobook": "Aktuelles Kapitel einmal vorbereiten und verlustfrei abspielen, ohne das Modell erneut zu laden.",
       "advanced.title": "Erweiterte Stimm-Einstellungen",
       "advanced.hint": "Es werden nur geprüfte Optionen für das aktive Modell und Backend angezeigt. Nicht gesetzte Werte behalten die Standardwerte der Engine.",
       "advanced.reset": "Zurücksetzen",
@@ -641,10 +648,9 @@
       "settings.pauseMs": "ms",
       "chapter.title": "Hörbuch-Kapitel",
       "chapter.hint": "Aktuellen Text einmal für verlustfreie Wiedergabe vorbereiten, ohne das Modell erneut zu laden. Kapitel-Snapshots bleiben nur in diesem Tab.",
-      "chapter.prepare": "Kapitel vorbereiten",
-      "chapter.preparing": "Kapitel wird vorbereitet …",
-      "chapter.preparedToast": "Kapitelvorbereitung gestartet.",
-      "chapter.autoPreparedHint": "Noch kein passendes vorbereitetes Kapitel – aktueller Text wird vorbereitet. Zum Abspielen erneut „Vorlesen“ drücken, sobald es bereit ist.",
+      "chapter.prepare": "Text vorbereiten",
+      "chapter.preparing": "Text wird vorbereitet …",
+      "chapter.preparedToast": "Textvorbereitung gestartet.",
       "chapter.noId": "Der Server hat keine Kapitel-Kennung geliefert.",
       "chapter.play": "Abspielen",
       "chapter.cancel": "Abbrechen",
@@ -663,7 +669,17 @@
       "chapter.id": "Kapitel {id}",
       "chapter.starvationOffer": "Es wurden Wiedergabelücken erkannt. Dieses Kapitel für unterbrechungsfreie Wiedergabe vorbereiten.",
       "chapter.starvationOfferEstimate": "Es wurden Wiedergabelücken erkannt. Dieses Kapitel für unterbrechungsfreie Wiedergabe vorbereiten (geschätzt {seconds}).",
-      "chapter.freshSynthesisFallback": "Keine wiederverwendbare vorbereitete Segmentgrenze am Cursor; der ausgewählte Rest wird frisch synthetisiert.",
+      "files.title": "Vorbereitete Dateien",
+      "files.hint": "Vorbereitete Audiodateien werden auf dem Server gespeichert und können später erneut abgespielt oder heruntergeladen werden.",
+      "files.empty": "Noch keine vorbereiteten Dateien.",
+      "files.loading": "Dateien werden geladen …",
+      "files.play": "Abspielen",
+      "files.download": "Herunterladen",
+      "files.delete": "Löschen",
+      "files.deleteConfirm": "Vorbereitete Datei „{title}“ löschen?",
+      "files.deleted": "Vorbereitete Datei gelöscht.",
+      "files.error": "Dateiaktion fehlgeschlagen: {error}",
+      "files.unknownTitle": "Ohne Titel",
     },
   };
 
@@ -702,6 +718,9 @@
     }
     for (const node of document.querySelectorAll("[data-i18n-title]")) {
       node.setAttribute("title", t(node.dataset.i18nTitle));
+    }
+    for (const node of document.querySelectorAll("[data-i18n-aria-label]")) {
+      node.setAttribute("aria-label", t(node.dataset.i18nAriaLabel));
     }
     const editorWrap = $("textEditorWrap");
     if (editorWrap) editorWrap.dataset.dropLabel = t("drop.overlay");
@@ -824,6 +843,7 @@
     chaptersRefreshing: false,
     chapterRefreshPending: false,
     chapterSnapshots: new Map(),
+    chapterStates: new Map(),
     chapterOrder: 0,
     chapterSig: "",
     preparingChapter: false,
@@ -832,7 +852,11 @@
     prepareEstimate: null,
     advancedSeedByModel: {},
     advancedSig: "",
+    files: [],
+    filesLoaded: false,
+    filesLoading: false,
   };
+  const filePlayer = { audio: null, url: "", id: "" };
   try { ui.detailsOpen = localStorage.getItem("realtts-details-open") === "1"; } catch (err) { ui.detailsOpen = false; }
   try { ui.prebuffer = localStorage.getItem("realtts-prebuffer") !== "0"; } catch (err) { ui.prebuffer = true; }
   try {
@@ -841,7 +865,7 @@
   } catch (err) { ui.bufferSeconds = 4; }
   try {
     const storedTab = localStorage.getItem("realtts-tab");
-    if (storedTab === "read" || storedTab === "voices" || storedTab === "pronunciation" || storedTab === "settings") ui.tab = storedTab;
+    if (storedTab === "read" || storedTab === "voices" || storedTab === "pronunciation" || storedTab === "files" || storedTab === "settings") ui.tab = storedTab;
   } catch (err) { /* ignore */ }
   try { ui.playbackMode = playbackMode(localStorage.getItem(MODE_KEY)); } catch (err) { ui.playbackMode = "live"; }
   try { ui.pauses = parseStoredPauseSettings(localStorage.getItem(PAUSE_KEY)); } catch (err) {
@@ -1043,18 +1067,6 @@
     if (failure) showError(failure.message);
     await refreshState();
   }
-  async function chapterCompatibleForStart(chapterId, voiceId) {
-    try {
-      const result = await api("/api/chapter-compatible", {
-        chapter_id: String(chapterId || ""),
-        voice_id: String(voiceId || ""),
-      });
-      return isChapterCompatibleResponse(result);
-    } catch (err) {
-      if (err && err.status === 403) handleAuthExpired();
-      return false;
-    }
-  }
 
   // ---------- authentication (server mode) ----------
   function showAuthGate(message) {
@@ -1075,6 +1087,7 @@
     ownedStarts.clear();
     stopPrepareHeartbeat();
     stopLocalPlayback(false);
+    stopFilePlayback();
     showAuthGate("Ungültiges oder abgelaufenes Zugriffstoken. Bitte erneut eingeben.");
   }
   $("authForm").addEventListener("submit", async (event) => {
@@ -1177,6 +1190,7 @@
     setStatus(snap.status_message || "");
     renderChapters();
     maybeRefreshChapters();
+    if (ui.tab === "files" && !ui.filesLoaded && !ui.filesLoading) loadFiles();
   }
 
   // German strings from the server (status + errors) are translated in helpers.js.
@@ -2023,6 +2037,7 @@
   }
 
   function switchTab(tab) {
+    if (ui.tab === "files" && tab !== "files") stopFilePlayback();
     ui.tab = tab;
     for (const btn of document.querySelectorAll(".tab-btn")) {
       const active = btn.dataset.tab === tab;
@@ -2034,6 +2049,7 @@
     }
     try { localStorage.setItem("realtts-tab", tab); } catch (err) { /* ignore */ }
     if (tab === "settings") $("uiLangSelect").value = UI_LANG;
+    if (tab === "files") loadFiles();
   }
 
   function setUiLanguage(lang) {
@@ -2063,9 +2079,11 @@
       updateInstructExampleState(ui.snapshot.state === "idle");
       applyDetailVisibility();
       renderChapters();
+      renderFiles();
     } else {
       renderModeHint();
       renderPauseSummary();
+      renderFiles();
     }
     showToast(t("toast.langChanged"));
   }
@@ -2686,23 +2704,22 @@
   // ---------- playback mode, reading pauses, advanced generation ----------
   function setPlaybackMode(mode, persist = true) {
     ui.playbackMode = playbackMode(mode);
-    const select = $("modeSelect");
-    if (select) select.value = ui.playbackMode;
     if (persist) { try { localStorage.setItem(MODE_KEY, ui.playbackMode); } catch (err) { /* ignore */ } }
     renderModeHint();
-    if (ui.playbackMode === "audiobook") {
-      ui.chaptersLoaded = false;
-      maybeRefreshChapters();
-    }
     if (ui.snapshot) renderTransport(ui.snapshot);
   }
 
   function renderModeHint() {
-    const node = $("modeHint");
-    if (!node) return;
-    const key = ui.playbackMode === "balanced" ? "mode.hintBalanced"
-      : (ui.playbackMode === "audiobook" ? "mode.hintAudiobook" : "mode.hintLive");
-    node.textContent = t(key);
+    const toggle = $("modeToggle");
+    if (!toggle) return;
+    const balanced = ui.playbackMode === "balanced";
+    const label = t(balanced ? "mode.balancedShort" : "mode.liveShort");
+    const hint = t(balanced ? "mode.hintBalanced" : "mode.hintLive");
+    toggle.setAttribute("aria-checked", balanced ? "true" : "false");
+    toggle.setAttribute("aria-label", t("mode.toggleAria", { mode: label }));
+    toggle.title = `${label} – ${hint}`;
+    const labelNode = $("modeToggleLabel");
+    if (labelNode) labelNode.textContent = label;
   }
 
   function syncPauseInputs() {
@@ -2947,7 +2964,7 @@
     const text = $("chapterOfferText");
     const button = $("chapterOfferPrepareBtn");
     if (!box || !text || !button) return;
-    const show = !!ui.prepareSuggested && ui.playbackMode !== "audiobook";
+    const show = !!ui.prepareSuggested;
     box.hidden = !show;
     if (!show) return;
     const estimate = ui.prepareEstimate;
@@ -3040,11 +3057,24 @@
     // Snapshots created after this refresh started must survive a response that predates them.
     const snapshotOrderAtStart = Number(ui.chapterOrder) || 0;
     let ok = false;
+    let filesChanged = false;
     try {
       const result = await api("/api/chapters");
       ui.chapters = Array.isArray(result && result.chapters) ? result.chapters : [];
       ui.chaptersAvailable = true;
       ui.chaptersLoaded = true;
+      const liveIds = new Set();
+      for (const chapter of ui.chapters) {
+        const id = String((chapter && chapter.chapter_id) || "");
+        if (!id) continue;
+        liveIds.add(id);
+        const state = String(chapter.state || "");
+        if (state === "ready" && ui.chapterStates.get(id) !== "ready") filesChanged = true;
+        if (state) ui.chapterStates.set(id, state);
+      }
+      for (const id of Array.from(ui.chapterStates.keys())) {
+        if (!liveIds.has(id)) ui.chapterStates.delete(id);
+      }
       const staleIds = staleChapterSnapshotIds(
         Array.from(ui.chapterSnapshots.values()), ui.chapters, snapshotOrderAtStart,
       );
@@ -3063,6 +3093,7 @@
       }
     } finally {
       ui.chaptersRefreshing = false;
+      if (filesChanged) loadFiles();
       if (ok || ui.chaptersLoaded) renderChapters(); else renderStarvationOffer();
       if (ui.chapterRefreshPending && TOKEN && !ui.shutdown) {
         ui.chapterRefreshPending = false;
@@ -3074,8 +3105,7 @@
   function maybeRefreshChapters() {
     if (!TOKEN || ui.shutdown || ui.chaptersRefreshing) return;
     const busy = ui.chapters.some((chapter) => chapter && (chapter.state === "queued" || chapter.state === "rendering"));
-    const need = ui.chapterRefreshPending || busy || !ui.chaptersLoaded
-      || (ui.playbackMode === "audiobook" && ui.chaptersAvailable !== false);
+    const need = ui.chapterRefreshPending || busy || !ui.chaptersLoaded;
     if (!need || (ui.chaptersAvailable === false && !ui.chapterRefreshPending)) return;
     ui.chapterRefreshPending = false;
     refreshChapters(true);
@@ -3233,6 +3263,169 @@
     }
   }
 
+  // ---------- persistent prepared files ----------
+  function stopFilePlayback() {
+    if (filePlayer.audio) {
+      try { filePlayer.audio.pause(); } catch (err) { /* ignore */ }
+      filePlayer.audio = null;
+    }
+    if (filePlayer.url) {
+      try { URL.revokeObjectURL(filePlayer.url); } catch (err) { /* ignore */ }
+      filePlayer.url = "";
+    }
+    filePlayer.id = "";
+  }
+
+  function formatFileDate(value) {
+    if (!value) return "";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    try {
+      return date.toLocaleString(UI_LANG === "de" ? "de-DE" : "en-US", { dateStyle: "medium", timeStyle: "short" });
+    } catch (err) {
+      return date.toISOString();
+    }
+  }
+
+  function fileDownloadName(file) {
+    const raw = String((file && (file.title || file.id)) || "audio").trim();
+    const cleaned = raw.replace(/[\\/:*?"<>|\x00-\x1f]+/g, "_").replace(/\s+/g, " ").slice(0, 80).trim() || "audio";
+    return /\.wav$/i.test(cleaned) ? cleaned : `${cleaned}.wav`;
+  }
+
+  async function fetchFileBlob(id, download = false) {
+    const query = `id=${encodeURIComponent(String(id))}${download ? "&download=1" : ""}`;
+    let response;
+    try {
+      response = await fetch(`/api/files/audio?${query}`, { headers: { "X-App-Token": TOKEN } });
+    } catch (err) {
+      throw new Error(translateMessage("Der lokale Server ist nicht erreichbar. Läuft RealTTS Portable noch?"));
+    }
+    if (!response.ok) {
+      let message = `Anfrage fehlgeschlagen (HTTP ${response.status}).`;
+      try {
+        const data = await response.json();
+        if (data && data.error) message = data.error;
+      } catch (err) { /* not JSON */ }
+      const error = new Error(translateMessage(message));
+      error.status = response.status;
+      throw error;
+    }
+    return response.blob();
+  }
+
+  function renderFiles() {
+    const list = $("fileList");
+    if (!list) return;
+    list.replaceChildren();
+    if (ui.filesLoading) {
+      list.append(el("p", { class: "small muted", text: t("files.loading") }));
+      return;
+    }
+    const files = Array.isArray(ui.files) ? ui.files : [];
+    if (!files.length) {
+      list.append(el("p", { class: "small muted", text: t("files.empty") }));
+      return;
+    }
+    for (const file of files) {
+      const id = String(file.id || "");
+      if (!id) continue;
+      const title = String(file.title || t("files.unknownTitle"));
+      const metaParts = [];
+      if (file.duration_seconds !== undefined && file.duration_seconds !== null) metaParts.push(formatSeconds(file.duration_seconds));
+      if (file.size_bytes !== undefined && file.size_bytes !== null) metaParts.push(formatBytes(file.size_bytes));
+      const dateText = formatFileDate(file.created_at);
+      if (dateText) metaParts.push(dateText);
+      const main = [el("div", { class: "file-title", text: title })];
+      if (file.preview) main.push(el("div", { class: "file-preview small muted", text: String(file.preview) }));
+      if (metaParts.length) main.push(el("div", { class: "file-meta small muted", text: metaParts.join(" · ") }));
+      list.append(el("div", { class: "file-item", dataset: { id } }, [
+        el("div", { class: "file-main" }, main),
+        el("div", { class: "file-actions" }, [
+          el("button", { class: "btn small", type: "button", text: t("files.play"), onclick: () => playFile(file) }),
+          el("button", { class: "btn small", type: "button", text: t("files.download"), onclick: () => downloadFile(file) }),
+          el("button", { class: "btn small ghost danger", type: "button", text: t("files.delete"), onclick: () => deleteFile(file) }),
+        ]),
+      ]));
+    }
+  }
+
+  async function loadFiles() {
+    if (!TOKEN || ui.shutdown) return;
+    if (ui.filesLoading) return;
+    ui.filesLoading = true;
+    renderFiles();
+    try {
+      const result = await api("/api/files");
+      ui.files = Array.isArray(result && result.files) ? result.files : [];
+      ui.filesLoaded = true;
+    } catch (err) {
+      if (err && err.status === 403) { handleAuthExpired(); return; }
+      ui.filesLoaded = true;
+      showError(t("files.error", { error: err && err.message ? err.message : String(err) }));
+    } finally {
+      ui.filesLoading = false;
+      renderFiles();
+    }
+  }
+
+  async function playFile(file) {
+    if (!file || !file.id) return;
+    stopFilePlayback();
+    try {
+      const blob = await fetchFileBlob(file.id, false);
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      filePlayer.audio = audio;
+      filePlayer.url = url;
+      filePlayer.id = String(file.id);
+      audio.addEventListener("ended", () => { if (filePlayer.audio === audio) stopFilePlayback(); });
+      audio.addEventListener("error", () => {
+        if (filePlayer.audio !== audio) return;
+        stopFilePlayback();
+        showError(t("error.playback", { error: t("files.play") }));
+      });
+      await audio.play();
+    } catch (err) {
+      stopFilePlayback();
+      if (err && err.status === 403) handleAuthExpired();
+      else showError(t("files.error", { error: err && err.message ? err.message : String(err) }));
+    }
+  }
+
+  async function downloadFile(file) {
+    if (!file || !file.id) return;
+    try {
+      const blob = await fetchFileBlob(file.id, true);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = fileDownloadName(file);
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch (err) { /* ignore */ } }, 1000);
+    } catch (err) {
+      if (err && err.status === 403) handleAuthExpired();
+      else showError(t("files.error", { error: err && err.message ? err.message : String(err) }));
+    }
+  }
+
+  async function deleteFile(file) {
+    if (!file || !file.id) return;
+    const title = String(file.title || t("files.unknownTitle"));
+    if (!window.confirm(t("files.deleteConfirm", { title }))) return;
+    try {
+      await api("/api/files/delete", { file_id: String(file.id) });
+      if (filePlayer.id === String(file.id)) stopFilePlayback();
+      showToast(t("files.deleted"));
+      await loadFiles();
+    } catch (err) {
+      if (err && err.status === 403) handleAuthExpired();
+      else showError(t("files.error", { error: err && err.message ? err.message : String(err) }));
+    }
+  }
+
   // ---------- transport buttons ----------
   function renderTransport(snap) {
     const info = activeInfo();
@@ -3249,16 +3442,18 @@
       $("prepareBtn").disabled = prepareDisabled;
       $("prepareBtn").textContent = ui.preparingChapter ? t("chapter.preparing") : t("chapter.prepare");
     }
-    if ($("modeSelect")) {
-      $("modeSelect").value = ui.playbackMode;
-      $("modeSelect").disabled = !idle;
+    if ($("modeToggle")) {
+      $("modeToggle").disabled = !idle;
     }
     const chapterStatus = $("chapterStatus");
     if (chapterStatus) chapterStatus.textContent = ui.preparingChapter ? t("chapter.preparing") : "";
-    $("pauseBtn").disabled = snap.state !== "playing";
+    const pauseBtn = $("pauseBtn");
+    pauseBtn.disabled = snap.state !== "playing";
+    const pauseText = snap.paused ? t("transport.resume") : t("transport.pause");
+    pauseBtn.setAttribute("aria-label", pauseText);
+    pauseBtn.title = pauseText;
     $("stopBtn").disabled = !canStop(snap);
-    $("pauseLabel").textContent = snap.paused ? t("transport.resume") : t("transport.pause");
-    const pauseSvg = $("pauseBtn").querySelector("svg");
+    const pauseSvg = pauseBtn.querySelector("svg");
     if (pauseSvg) {
       pauseSvg.innerHTML = snap.paused
         ? '<path d="M8 5.2v13.6a1 1 0 0 0 1.5.86l10.6-6.8a1 1 0 0 0 0-1.72L9.5 4.34A1 1 0 0 0 8 5.2z"/>'
@@ -3302,6 +3497,7 @@
     const requestStart = performance.now();
     recordPlaybackEvent("play_click", "", { source: preview ? "pronunciation" : "read", mode: settings.mode });
     try { if (ctx.state === "suspended") await ctx.resume(); } catch (err) { /* ignore */ }
+    stopFilePlayback();
     stopLocalPlayback(false);
     clearTimeout(instructTimer);
     ui.instruct = settings.instruct;
@@ -3354,36 +3550,6 @@
     const full = $("textInput").value;
     const suffix = selectionSuffix(full, 0);
     if (!suffix) { showError("Bitte zuerst einen Text zum Vorlesen eingeben."); return; }
-    if (ui.playbackMode === "audiobook") {
-      const settings = collectSpeakSettings();
-      if (!settings.ok) { if (settings.error) showError(settings.error); return; }
-      const request = {
-        full, trimmed: suffix.text, origin: suffix.base,
-        model_id: settings.model_id, voice_id: settings.voice_id,
-        instruct: settings.instruct, language: settings.language,
-        generation: { ...settings.generation },
-        pronunciation: currentPronunciationSnapshot(),
-      };
-      const checkEpoch = nextStartEpoch();
-      const match = findChapterForCursor({
-        chapters: ui.chapters,
-        snapshots: Array.from(ui.chapterSnapshots.values()),
-        request,
-        cursorCp: 0,
-      });
-      let compatible = false;
-      if (match) {
-        compatible = await chapterCompatibleForStart(match.chapter_id, settings.voice_id);
-        if (checkEpoch !== startEpoch) return;
-      }
-      if (match && compatible) {
-        await replayChapter(match.chapter_id, match.segment_index, match.snapshot);
-        return;
-      }
-      if (checkEpoch !== startEpoch) return;
-      await prepareChapter(full, suffix, { toast: t("chapter.autoPreparedHint") });
-      return;
-    }
     await speakText(suffix.text, full, suffix.base, {
       mode: ui.playbackMode === "balanced" ? "balanced" : "live",
     });
@@ -3397,42 +3563,6 @@
     const startIndex = selectionLeftEdge(input.selectionStart, input.selectionEnd);
     const suffix = selectionSuffix(full, startIndex);
     if (!suffix) { showError(t("error.noTextAfterCursor")); return; }
-    if (ui.playbackMode === "audiobook") {
-      const settings = collectSpeakSettings();
-      if (!settings.ok) { if (settings.error) showError(settings.error); return; }
-      const baseSuffix = selectionSuffix(full, 0);
-      const checkEpoch = nextStartEpoch();
-      let matchedTake = false;
-      if (baseSuffix) {
-        const request = {
-          full, trimmed: baseSuffix.text, origin: baseSuffix.base,
-          model_id: settings.model_id, voice_id: settings.voice_id,
-          instruct: settings.instruct, language: settings.language,
-          generation: { ...settings.generation },
-          pronunciation: currentPronunciationSnapshot(),
-        };
-        const snapshots = Array.from(ui.chapterSnapshots.values());
-        const sample = snapshots.find((candidate) => chapterMatchesRequest(candidate, request));
-        const cursorCp = sample ? cursorChapterOffset(sample, full, suffix.base) : null;
-        if (sample && cursorCp !== null) {
-          matchedTake = true;
-          const match = findChapterForCursor({ chapters: ui.chapters, snapshots, request, cursorCp });
-          if (match) {
-            const compatible = await chapterCompatibleForStart(match.chapter_id, settings.voice_id);
-            if (checkEpoch !== startEpoch) return;
-            if (compatible) {
-              await replayChapter(match.chapter_id, match.segment_index, match.snapshot);
-              return;
-            }
-          }
-        }
-      }
-      if (checkEpoch !== startEpoch) return;
-      if (matchedTake) showToast(t("chapter.freshSynthesisFallback"));
-      // Mid-segment, incompatible voice/runtime or no verified boundary: synthesize the suffix freshly.
-      await speakText(suffix.text, full, suffix.base, { mode: "live" });
-      return;
-    }
     await speakText(suffix.text, full, suffix.base, {
       mode: ui.playbackMode === "balanced" ? "balanced" : "live",
     });
@@ -3518,9 +3648,11 @@
   }
 
   // ---------- playback mode, reading pauses and advanced seed controls ----------
-  const modeSelect = $("modeSelect");
-  modeSelect.value = ui.playbackMode;
-  modeSelect.addEventListener("change", () => setPlaybackMode(modeSelect.value));
+  const modeToggle = $("modeToggle");
+  modeToggle.addEventListener("click", () => {
+    if (ui.snapshot && ui.snapshot.state !== "idle") return;
+    setPlaybackMode(ui.playbackMode === "balanced" ? "live" : "balanced");
+  });
   syncPauseInputs();
   renderModeHint();
   renderPauseSummary();

@@ -808,8 +808,9 @@ test("modelCleanupState shows cleanup for installed models and leftover partial 
 test("playbackMode defaults unknown values to live", () => {
   assert.equal(playbackMode("live"), "live");
   assert.equal(playbackMode("balanced"), "balanced");
-  assert.equal(playbackMode("audiobook"), "audiobook");
+  assert.equal(playbackMode("audiobook"), "live");
   assert.equal(playbackMode("other"), "live");
+  assert.equal(playbackMode(" Balanced "), "live");
   assert.equal(playbackMode(null), "live");
   assert.equal(playbackMode(""), "live");
 });
@@ -934,9 +935,10 @@ test("startupPlan keeps Live and unknown Balanced paths unchanged and bounds ver
   const noBuffer = startupPlan({ mode: "balanced", engine: "qwen", prebuffer: false, bufferSeconds: 4, knownFast: true, nextOutputSeconds: 0.6 });
   assert.equal(noBuffer.preBufferTarget, 0);
   assert.equal(noBuffer.useBuffer, false);
-  const audiobook = startupPlan({ mode: "audiobook", engine: "qwen", prebuffer: true, bufferSeconds: 4, knownFast: true, nextOutputSeconds: 0.6 });
-  assert.equal(audiobook.preBufferTarget, 4);
-  assert.equal(audiobook.trial, false);
+  const legacyMode = startupPlan({ mode: "audiobook", engine: "qwen", prebuffer: true, bufferSeconds: 4, knownFast: true, nextOutputSeconds: 0.6 });
+  assert.equal(legacyMode.mode, "live");
+  assert.equal(legacyMode.preBufferTarget, 4);
+  assert.equal(legacyMode.trial, false);
   const clamped = startupPlan({ mode: "live", engine: "qwen", prebuffer: true, bufferSeconds: 30 });
   assert.equal(clamped.preBufferTarget, 12);
   assert.equal(clamped.leadLimit, 13);
@@ -1255,4 +1257,50 @@ test("staleChapterSnapshotIds releases evicted, cancelled and failed texts but k
   assert.deepEqual(staleChapterSnapshotIds([], chapters, 0), []);
   assert.deepEqual(staleChapterSnapshotIds(snapshots, [], Infinity).sort(),
     ["cancelled", "evicted-new", "evicted-old", "failed", "queued", "ready", "rendering"]);
+});
+
+test("static UI exposes icon transport, mode switch and files tab without audiobook remnants", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const dir = path.join(__dirname, "..", "app", "web", "static");
+  const html = fs.readFileSync(path.join(dir, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(dir, "app.js"), "utf8");
+  const css = fs.readFileSync(path.join(dir, "styles.css"), "utf8");
+
+  assert.equal(html.includes("modeSelect"), false);
+  assert.equal(app.includes("modeSelect"), false);
+  assert.equal(app.includes("audiobook"), false);
+  assert.equal(css.includes("#modeField"), false);
+  assert.equal(html.includes("pauseLabel"), false);
+
+  const modeIdx = html.indexOf('id="modeToggle"');
+  const themeIdx = html.indexOf('id="themeToggle"');
+  assert.ok(modeIdx > 0 && themeIdx > modeIdx, "modeToggle must sit left of themeToggle");
+  assert.ok(html.includes('role="switch"') && html.includes('aria-checked="false"'));
+  assert.ok(html.includes('data-tab="files"') && html.includes('id="tab-files"') && html.includes('id="fileList"'));
+
+  const transportStart = html.indexOf('<div class="transport">');
+  const transportEnd = html.indexOf("</div>", transportStart);
+  const transport = html.slice(transportStart, transportEnd);
+  assert.ok(transport.includes('id="speakBtn"') && transport.includes('id="prepareBtn"'));
+  assert.ok(transport.includes('id="pauseBtn"') && transport.includes('id="stopBtn"'));
+  assert.ok(transport.includes('data-i18n-aria-label="transport.read"'));
+  assert.ok(transport.includes('data-i18n-aria-label="transport.pause"'));
+  assert.ok(transport.includes('data-i18n-aria-label="transport.stop"'));
+  assert.equal(/id="speakBtn"[\s\S]*?data-i18n="transport\.read"/.test(transport), false);
+  assert.equal(/id="pauseBtn"[\s\S]*?data-i18n="transport\.pause"/.test(transport), false);
+  assert.equal(/id="stopBtn"[\s\S]*?data-i18n="transport\.stop"/.test(transport), false);
+  assert.ok(transport.includes('data-i18n="chapter.prepare"'));
+
+  for (const key of ["nav.files", "files.title", "files.hint", "files.empty", "files.loading",
+    "files.play", "files.download", "files.delete", "files.deleteConfirm", "files.deleted", "files.error",
+    "mode.liveShort", "mode.balancedShort"]) {
+    assert.ok(app.includes(`"${key}"`), `missing i18n key ${key}`);
+  }
+  assert.ok(app.includes('data-i18n-aria-label'));
+  assert.ok(app.includes("/api/files"));
+  assert.ok(app.includes("/api/files/audio"));
+  assert.ok(app.includes("/api/files/delete"));
+  assert.ok(app.includes('"X-App-Token": TOKEN'));
+  assert.ok(css.includes(".mode-toggle") && css.includes(".file-item") && css.includes(".btn.icon-only"));
 });

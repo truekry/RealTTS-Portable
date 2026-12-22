@@ -9,6 +9,7 @@ import builtins
 import contextlib
 import errno
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -17,6 +18,8 @@ import tempfile
 import threading
 import time
 import unittest
+import wave
+from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from unittest import mock
@@ -25,8 +28,9 @@ APP_DIR = Path(__file__).resolve().parents[1] / "app"
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from core import chapter_store  # noqa: E402
+from core import chapter_store, paths, prepared_files  # noqa: E402
 from core.chapter_store import ChapterStore, take_identity  # noqa: E402
+from core.prepared_files import PreparedFileStore  # noqa: E402
 
 
 def pcm(frames: int, fill: int = 0x11) -> bytes:
@@ -2070,6 +2074,130 @@ class TakeIdentityTests(unittest.TestCase):
             take_identity("m", 5, "i", "de", "t", [], {})
         with self.assertRaises(ValueError):
             take_identity(object(), "v", "i", "de", "t", [], {})
+
+
+class PreparedFileStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "prepared"
+        self.store = PreparedFileStore(root=self.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_save_list_newest_first_metadata_and_wav(self) -> None:
+        first = self.store.save(
+            "Erster Eintrag",
+            [(pcm(10, 0xAA), 24000), (pcm(5, 0xBB), 24000)],
+        )
+        long_text = ("Wort " * 80) + "GEHEIM-MARKER " + ("y" * 120)
+        normalized = " ".join(long_text.split())
+        second = self.store.save(long_text, [(pcm(8, 0xCC), 16000)])
+        entries = self.store.list()
+        self.assertEqual([entry["id"] for entry in entries], [second["id"], first["id"]])
+        entry = entries[0]
+        self.assertEqual(
+            set(entry),
+            {"id", "title", "preview", "created_at", "duration_seconds", "size_bytes", "sample_rate"},
+        )
+        self.assertRegex(entry["id"], r"^file-[0-9a-f]{16}$")
+        self.assertEqual(entry["title"], normalized[:80])
+        self.assertEqual(entry["preview"], normalized[:200])
+        self.assertNotIn("GEHEIM-MARKER", entry["title"])
+        self.assertNotIn("GEHEIM-MARKER", entry["preview"])
+        datetime.fromisoformat(entry["created_at"])
+        self.assertAlmostEqual(entry["duration_seconds"], 8 / 16000, places=6)
+        self.assertEqual(entry["sample_rate"], 16000)
+        wav = self.store.get_audio(entry["id"])
+        self.assertIsNotNone(wav)
+        self.assertEqual(entry["size_bytes"], len(wav))
+        self.assertEqual((self.root / f"{entry['id']}.wav").stat().st_size, len(wav))
+        with wave.open(io.BytesIO(wav), "rb") as reader:
+            self.assertEqual((reader.getnchannels(), reader.getsampwidth()), (1, 2))
+            self.assertEqual(reader.getframerate(), 16000)
+            self.assertEqual(reader.getnframes(), 8)
+            self.assertEqual(reader.readframes(8), pcm(8, 0xCC))
+        first_wav = self.store.get_audio(first["id"])
+        with wave.open(io.BytesIO(first_wav), "rb") as reader:
+            self.assertEqual(reader.getframerate(), 24000)
+            self.assertEqual(reader.getnframes(), 15)
+            self.assertEqual(reader.readframes(15), pcm(10, 0xAA) + pcm(5, 0xBB))
+        index_text = (self.root / "index.json").read_text(encoding="utf-8")
+        self.assertNotIn("GEHEIM-MARKER", index_text)
+
+    def test_get_audio_delete_missing_and_invalid_ids(self) -> None:
+        missing = "file-" + "0" * 16
+        self.assertIsNone(self.store.get_audio(missing))
+        self.assertFalse(self.store.delete(missing))
+        for bad in ("", "../evil", "file-123", "file-" + "g" * 16, "file-" + "0" * 15, 123, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.store.get_audio(bad)
+                with self.assertRaises(ValueError):
+                    self.store.delete(bad)
+        saved = self.store.save("Wird gelöscht.", [(pcm(4, 0x12), 24000)])
+        audio_path = self.root / f"{saved['id']}.wav"
+        self.assertTrue(audio_path.is_file())
+        self.assertTrue(self.store.delete(saved["id"]))
+        self.assertFalse(audio_path.exists())
+        self.assertFalse(self.store.delete(saved["id"]))
+        self.assertIsNone(self.store.get_audio(saved["id"]))
+        self.assertEqual(self.store.list(), [])
+
+    def test_new_store_instance_reuses_index_and_audio_after_restart(self) -> None:
+        saved = self.store.save("Neustart.", [(pcm(12, 0x34), 24000)])
+        audio = self.store.get_audio(saved["id"])
+        reopened = PreparedFileStore(root=self.root)
+        self.assertEqual(reopened.list(), self.store.list())
+        self.assertEqual(reopened.get_audio(saved["id"]), audio)
+        self.assertTrue(reopened.delete(saved["id"]))
+        third = PreparedFileStore(root=self.root)
+        self.assertEqual(third.list(), [])
+        self.assertIsNone(third.get_audio(saved["id"]))
+
+    def test_default_location_follows_paths_cache_dir(self) -> None:
+        cache = Path(self._tmp.name) / "dynamic-cache"
+        with mock.patch.object(paths, "CACHE_DIR", cache):
+            store = PreparedFileStore()
+            self.assertEqual(store.base_dir, cache / "prepared_files")
+            saved = store.save("Dynamisch.", [(pcm(6, 0x56), 24000)])
+            self.assertTrue((cache / "prepared_files" / "index.json").is_file())
+            self.assertTrue((cache / "prepared_files" / f"{saved['id']}.wav").is_file())
+            reopened = prepared_files.PreparedFileStore()
+            self.assertEqual([entry["id"] for entry in reopened.list()], [saved["id"]])
+            self.assertEqual(reopened.get_audio(saved["id"]), store.get_audio(saved["id"]))
+
+    def test_save_rejects_invalid_chunks_without_entry(self) -> None:
+        bad_inputs = [
+            [],
+            [(b"\x00", 24000)],
+            [(b"\x00\x00", 0)],
+            [(b"\x00\x00", True)],
+            [(b"\x00\x00", "24000")],
+            [("kein bytes", 24000)],
+            [("kein Paar",)],
+        ]
+        for chunks in bad_inputs:
+            with self.subTest(chunks=chunks):
+                with self.assertRaises(ValueError):
+                    self.store.save("Ungültig.", chunks)
+        self.assertEqual(self.store.list(), [])
+
+    def test_symlink_audio_is_rejected(self) -> None:
+        saved = self.store.save("Link.", [(pcm(4, 0x78), 24000)])
+        outside = Path(self._tmp.name) / "outside.wav"
+        outside.write_bytes(b"outside")
+        link = self.root / f"{saved['id']}.wav"
+        try:
+            link.unlink()
+            os.symlink(outside, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("Symlinks sind in dieser Umgebung nicht verfügbar")
+        with self.assertRaises(ValueError):
+            self.store.get_audio(saved["id"])
+        with self.assertRaises(ValueError):
+            self.store.delete(saved["id"])
+        self.assertEqual(outside.read_bytes(), b"outside")
 
 
 if __name__ == "__main__":

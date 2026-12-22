@@ -11,6 +11,7 @@ _CLAUSE_END = re.compile(r"[,;:—–]\s")
 _NON_NEWLINE = re.compile(r"[^\n]+")
 _NON_COLLAPSED = re.compile(r"[^ \t\u00a0]+")
 _PARAGRAPH_GAP = re.compile(r"\n[^\S\n]*\n")
+_PARAGRAPH_BREAK = re.compile(r"\n(?:[^\S\n]*\n)+")
 _CLOSING_MARKS = "»«\"“”')]"
 PAUSE_KEYS = ("sentence", "line", "paragraph")
 PAUSE_MAX_MS = 10_000
@@ -125,6 +126,31 @@ def _split_paragraph(paragraph: str) -> list[str]:
     if rest:
         sentences.append(rest)
     return sentences
+
+
+def _paragraph_span(normalized: str, start: int, end: int) -> tuple[str, int, int] | None:
+    raw = normalized[start:end]
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    offset = start + (len(raw) - len(raw.lstrip()))
+    return " ".join(stripped.split()), offset, start + len(raw.rstrip())
+
+
+def split_paragraph_spans(text: str) -> list[tuple[str, int, int]]:
+    """Split normalized text at blank lines into whole paragraphs with (text, start, end) offsets."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    spans: list[tuple[str, int, int]] = []
+    cursor = 0
+    for match in _PARAGRAPH_BREAK.finditer(normalized):
+        span = _paragraph_span(normalized, cursor, match.start())
+        if span is not None:
+            spans.append(span)
+        cursor = match.end()
+    span = _paragraph_span(normalized, cursor, len(normalized))
+    if span is not None:
+        spans.append(span)
+    return spans
 
 
 def split_text_spans(text: str, *, max_chars: int = 220, first_max_chars: int = 140) -> list[tuple[str, int, int]]:
