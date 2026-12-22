@@ -403,6 +403,20 @@ def _qwen_candidate_enabled() -> bool:
     return os.environ.get(QWEN_CANDIDATE_ENV, "").strip() == "1"
 
 
+_QWEN_CUDA_OVERRIDE_ENV = "QWENTTS_CPP_CUDA_LIBRARY_PATH"
+_QWEN_LIBRARY_OVERRIDE_ENVS = ("QWENTTS_CPP_LIBRARY", "QWEN_LIBRARY_PATH")
+_QWEN_OVERRIDE_MESSAGE = "Qwen: Umgebungsüberschreibung für die native Bibliothek ist gesetzt."
+
+
+def _qwen_env_override_error(candidate_mode: bool) -> str | None:
+    """Detect binding environment overrides; the explicit candidate ignores library overrides."""
+    if os.environ.get(_QWEN_CUDA_OVERRIDE_ENV):
+        return _QWEN_OVERRIDE_MESSAGE
+    if not candidate_mode and any(os.environ.get(name) for name in _QWEN_LIBRARY_OVERRIDE_ENVS):
+        return _QWEN_OVERRIDE_MESSAGE
+    return None
+
+
 def _qwen_candidate_directory() -> Path:
     try:
         root = Path(ROOT).resolve()
@@ -454,7 +468,11 @@ def _verify_qwen_candidate() -> tuple[Path, dict[str, str]]:
 
 def qwen_candidate_library() -> Path | None:
     """Return the verified bin/qwen-cuda/qwen.dll for isolated A/B tests, else None."""
-    if not _qwen_candidate_enabled():
+    candidate_mode = _qwen_candidate_enabled()
+    override_error = _qwen_env_override_error(candidate_mode)
+    if override_error is not None:
+        raise ValueError(override_error)
+    if not candidate_mode:
         return None
     library, _hashes = _verify_qwen_candidate()
     return library
@@ -473,6 +491,9 @@ def _qwen_identity(model: dict) -> dict:
     candidate_mode = _qwen_candidate_enabled()
     candidate_hashes: dict[str, str] = {}
     build = QWEN_CANDIDATE_BUILD if candidate_mode else QWEN_BUILD
+    override_error = _qwen_env_override_error(candidate_mode)
+    if override_error is not None:
+        return _failed("qwen", build, [override_error])
     if candidate_mode:
         try:
             lib_dir = _qwen_candidate_directory()

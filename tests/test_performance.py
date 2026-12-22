@@ -73,9 +73,12 @@ def _candidate_patches(stack: contextlib.ExitStack, root: Path, hashes: dict[str
                        *, flag: bool = True) -> None:
     stack.enter_context(mock.patch.object(generation, "ROOT", root))
     stack.enter_context(mock.patch.object(generation, "QWEN_CANDIDATE_SHA256", hashes))
-    stack.enter_context(mock.patch.dict(
-        os.environ, {generation.QWEN_CANDIDATE_ENV: "1" if flag else "0"}, clear=False,
-    ))
+    stack.enter_context(mock.patch.dict(os.environ, {
+        generation.QWEN_CANDIDATE_ENV: "1" if flag else "0",
+        "QWENTTS_CPP_CUDA_LIBRARY_PATH": "",
+        "QWENTTS_CPP_LIBRARY": "",
+        "QWEN_LIBRARY_PATH": "",
+    }, clear=False))
 
 
 def _fake_qwen_module(root: Path, *, abi: int = 5) -> types.ModuleType:
@@ -1125,7 +1128,13 @@ class QwenCandidateContractTests(unittest.TestCase):
             with contextlib.ExitStack() as stack:
                 stack.enter_context(mock.patch.object(generation, "ROOT", root))
                 stack.enter_context(mock.patch.dict(
-                    os.environ, {generation.QWEN_CANDIDATE_ENV: "1"}, clear=False,
+                    os.environ, {
+                        generation.QWEN_CANDIDATE_ENV: "1",
+                        "QWENTTS_CPP_CUDA_LIBRARY_PATH": "",
+                        "QWENTTS_CPP_LIBRARY": "",
+                        "QWEN_LIBRARY_PATH": "",
+                    },
+                    clear=False,
                 ))
                 stack.enter_context(mock.patch.dict(sys.modules, {"qwentts_cpp": fake_module}))
                 stack.enter_context(mock.patch.object(
@@ -1138,6 +1147,111 @@ class QwenCandidateContractTests(unittest.TestCase):
                 identity = generation.runtime_identity({"engine": "qwen"})
                 self.assertFalse(identity["verified"], identity)
                 self.assertTrue(any("Qwen-Kandidat" in error for error in identity["errors"]))
+
+
+    def test_qwen_original_identity_rejects_binding_env_overrides_before_cache(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="realtts-qwen-env-orig-") as temp:
+            root = Path(temp)
+            candidate_dir = root / "bin" / "qwen-cuda"
+            candidate_hashes = _write_candidate_dlls(candidate_dir)
+            fake_module = _fake_qwen_module(root)
+            wheel_lib = root / "wheel" / "qwentts_cpp" / "lib"
+            (wheel_lib / "qwen.dll").write_bytes(b"wheel-qwen")
+            (wheel_lib / "ggml-cuda.dll").write_bytes(b"wheel-cuda")
+            wheel_qwen_hash = hashlib.sha256((wheel_lib / "qwen.dll").read_bytes()).hexdigest()
+            wheel_cuda_hash = hashlib.sha256((wheel_lib / "ggml-cuda.dll").read_bytes()).hexdigest()
+            versions = self._versions()
+            override_envs = (
+                "QWENTTS_CPP_CUDA_LIBRARY_PATH",
+                "QWENTTS_CPP_LIBRARY",
+                "QWEN_LIBRARY_PATH",
+            )
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(
+                    os.environ, {name: "" for name in override_envs}, clear=False,
+                ))
+                _candidate_patches(stack, root, candidate_hashes, flag=False)
+                stack.enter_context(mock.patch.dict(sys.modules, {"qwentts_cpp": fake_module}))
+                stack.enter_context(mock.patch.object(
+                    generation.importlib.metadata, "version", side_effect=lambda name: versions[name],
+                ))
+                stack.enter_context(mock.patch.object(generation, "_qwen_verified", None))
+                stack.enter_context(mock.patch.dict(generation._hash_cache, {}, clear=True))
+                stack.enter_context(mock.patch.object(generation, "QWEN_DLL_SHA256", wheel_qwen_hash))
+                stack.enter_context(mock.patch.object(generation, "QWEN_GGML_CUDA_SHA256", wheel_cuda_hash))
+                original = generation.runtime_identity({"engine": "qwen"})
+                self.assertTrue(original["verified"], original)
+                secret = str(root / "foreign" / "qwen.dll")
+                for name in override_envs:
+                    with self.subTest(env=name):
+                        with mock.patch.dict(os.environ, {name: secret}, clear=False):
+                            blocked = generation.runtime_identity({"engine": "qwen"})
+                            self.assertFalse(blocked["verified"], blocked)
+                            message = " ".join(blocked["errors"])
+                            self.assertTrue(message)
+                            self.assertNotIn(secret, message)
+                            self.assertNotIn(str(root), message)
+                            with self.assertRaises(ValueError) as ctx:
+                                generation.qwen_candidate_library()
+                            self.assertNotIn(secret, str(ctx.exception))
+                            self.assertNotIn(str(root), str(ctx.exception))
+                        self.assertEqual(generation.runtime_identity({"engine": "qwen"}), original)
+
+    def test_qwen_candidate_ignores_library_overrides_and_rejects_cuda_override(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="realtts-qwen-env-cand-") as temp:
+            root = Path(temp)
+            candidate_dir = root / "bin" / "qwen-cuda"
+            candidate_hashes = _write_candidate_dlls(candidate_dir)
+            fake_module = _fake_qwen_module(root)
+            wheel_lib = root / "wheel" / "qwentts_cpp" / "lib"
+            (wheel_lib / "qwen.dll").write_bytes(b"wheel-qwen")
+            (wheel_lib / "ggml-cuda.dll").write_bytes(b"wheel-cuda")
+            wheel_qwen_hash = hashlib.sha256((wheel_lib / "qwen.dll").read_bytes()).hexdigest()
+            wheel_cuda_hash = hashlib.sha256((wheel_lib / "ggml-cuda.dll").read_bytes()).hexdigest()
+            versions = self._versions()
+            override_envs = (
+                "QWENTTS_CPP_CUDA_LIBRARY_PATH",
+                "QWENTTS_CPP_LIBRARY",
+                "QWEN_LIBRARY_PATH",
+            )
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(
+                    os.environ, {name: "" for name in override_envs}, clear=False,
+                ))
+                _candidate_patches(stack, root, candidate_hashes, flag=True)
+                stack.enter_context(mock.patch.dict(sys.modules, {"qwentts_cpp": fake_module}))
+                stack.enter_context(mock.patch.object(
+                    generation.importlib.metadata, "version", side_effect=lambda name: versions[name],
+                ))
+                stack.enter_context(mock.patch.object(generation, "_qwen_verified", None))
+                stack.enter_context(mock.patch.dict(generation._hash_cache, {}, clear=True))
+                stack.enter_context(mock.patch.object(generation, "QWEN_DLL_SHA256", wheel_qwen_hash))
+                stack.enter_context(mock.patch.object(generation, "QWEN_GGML_CUDA_SHA256", wheel_cuda_hash))
+                candidate = generation.runtime_identity({"engine": "qwen"})
+                self.assertTrue(candidate["verified"], candidate)
+                library = (candidate_dir / "qwen.dll").resolve()
+                self.assertEqual(generation.qwen_candidate_library(), library)
+                secret = str(root / "foreign" / "qwen.dll")
+                for name in ("QWENTTS_CPP_LIBRARY", "QWEN_LIBRARY_PATH"):
+                    with self.subTest(env=name):
+                        with mock.patch.dict(os.environ, {name: secret}, clear=False):
+                            self.assertEqual(generation.runtime_identity({"engine": "qwen"}), candidate)
+                            self.assertEqual(generation.qwen_candidate_library(), library)
+                with mock.patch.dict(
+                    os.environ, {"QWENTTS_CPP_CUDA_LIBRARY_PATH": secret}, clear=False,
+                ):
+                    blocked = generation.runtime_identity({"engine": "qwen"})
+                    self.assertFalse(blocked["verified"], blocked)
+                    message = " ".join(blocked["errors"])
+                    self.assertTrue(message)
+                    self.assertNotIn(secret, message)
+                    self.assertNotIn(str(root), message)
+                    with self.assertRaises(ValueError) as ctx:
+                        generation.qwen_candidate_library()
+                    self.assertNotIn(secret, str(ctx.exception))
+                    self.assertNotIn(str(root), str(ctx.exception))
+                self.assertEqual(generation.runtime_identity({"engine": "qwen"}), candidate)
+                self.assertEqual(generation.qwen_candidate_library(), library)
 
 
 if __name__ == "__main__":
