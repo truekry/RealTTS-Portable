@@ -12,9 +12,7 @@
     makeRequestId, modelCleanupState,
     playbackMode, parsePauseMillis, parsePauses, serializePauseSettings, parseStoredPauseSettings,
     generationCapabilitiesFor, visibleAdvancedControls, validateGeneration,
-    startupPlan, feedbackReport, scheduleGap, shouldOfferPreparation, estimateRemainingSeconds,
-    chapterSnapshot, chapterUsable,
-    normalizePronunciation, staleChapterSnapshotIds,
+    startupPlan, feedbackReport, scheduleGap,
   } = globalThis.RealTTSHelpers;
 
   let TOKEN = "";
@@ -297,12 +295,12 @@
       "mode.hintLive": "Standard playback with existing buffering and on-demand synthesis.",
       "mode.hintBalanced": "Experimental adaptive startup and safe GPU pacing when telemetry is available. Unknown voices keep the configured buffer.",
       "advanced.title": "Advanced voice settings",
-      "advanced.hint": "Only options verified for the active model and backend are shown. Unset values keep the engine defaults.",
+      "advanced.hint": "Only options verified for the active model and backend are shown. Leave the seed empty to use a random seed for each generation; enter an integer to send a fixed seed.",
       "advanced.reset": "Reset",
       "advanced.seed": "Seed (fixed random seed)",
-      "advanced.seedPlaceholder": "Engine default",
+      "advanced.seedPlaceholder": "Random (each generation)",
       "advanced.seedRange": "Allowed: {min} to {max} (integer)",
-      "advanced.seedEffectiveDefault": "Effective: engine default",
+      "advanced.seedEffectiveDefault": "Effective: random per generation",
       "advanced.seedEffective": "Effective: seed {seed}",
       "error.seedInvalid": "The seed must be an integer between {min} and {max}.",
       "error.seedUnsupported": "The active model does not support a custom seed.",
@@ -319,29 +317,10 @@
       "settings.pauseReset": "Reset pauses",
       "settings.pauseExample": "Use example (line 100, paragraph 200)",
       "settings.pauseMs": "ms",
-      "chapter.title": "Audiobook chapters",
-      "chapter.hint": "Prepare the current text once for lossless replay without loading the model again. Chapter snapshots stay in this tab only.",
       "chapter.prepare": "Prepare text",
       "chapter.preparing": "Preparing text …",
       "chapter.preparedToast": "Text preparation started.",
       "chapter.noId": "The server did not return a chapter ID.",
-      "chapter.play": "Replay",
-      "chapter.cancel": "Cancel",
-      "chapter.delete": "Delete",
-      "chapter.deleteConfirm": "Delete prepared chapter {id}?",
-      "chapter.deletedToast": "Prepared chapter deleted.",
-      "chapter.cancelledToast": "Chapter preparation cancelled.",
-      "chapter.empty": "No prepared chapters in this tab yet.",
-      "chapter.unavailable": "Chapter preparation is not available on this server.",
-      "chapter.state.queued": "Queued",
-      "chapter.state.rendering": "Rendering",
-      "chapter.state.ready": "Ready",
-      "chapter.state.cancelled": "Cancelled",
-      "chapter.state.failed": "Failed",
-      "chapter.meta": "{state} · {segments} segments · {seconds} · {bytes}",
-      "chapter.id": "Chapter {id}",
-      "chapter.starvationOffer": "Playback gaps were detected. Prepare this chapter for gap-free replay.",
-      "chapter.starvationOfferEstimate": "Playback gaps were detected. Prepare this chapter for gap-free replay (estimated {seconds}).",
       "files.title": "Prepared files",
       "files.hint": "Prepared audio files are stored on the server and can be replayed or downloaded later.",
       "files.empty": "No prepared files yet.",
@@ -624,12 +603,12 @@
       "mode.hintLive": "Standardwiedergabe mit vorhandener Pufferung und Synthese bei Bedarf.",
       "mode.hintBalanced": "Experimenteller adaptiver Start und sichere GPU-Taktung, wenn Telemetrie verfügbar ist. Unbekannte Stimmen behalten den eingestellten Puffer.",
       "advanced.title": "Erweiterte Stimm-Einstellungen",
-      "advanced.hint": "Es werden nur geprüfte Optionen für das aktive Modell und Backend angezeigt. Nicht gesetzte Werte behalten die Standardwerte der Engine.",
+      "advanced.hint": "Es werden nur geprüfte Optionen für das aktive Modell und Backend angezeigt. Seed leer lassen für einen zufälligen Seed bei jeder Generierung; eine Ganzzahl setzt einen festen Seed.",
       "advanced.reset": "Zurücksetzen",
       "advanced.seed": "Seed (fester Zufallswert)",
-      "advanced.seedPlaceholder": "Engine-Standard",
+      "advanced.seedPlaceholder": "Zufällig (jede Generierung)",
       "advanced.seedRange": "Erlaubt: {min} bis {max} (Ganzzahl)",
-      "advanced.seedEffectiveDefault": "Wirksam: Engine-Standard",
+      "advanced.seedEffectiveDefault": "Wirksam: zufällig pro Generierung",
       "advanced.seedEffective": "Wirksam: Seed {seed}",
       "error.seedInvalid": "Der Seed muss eine Ganzzahl zwischen {min} und {max} sein.",
       "error.seedUnsupported": "Das aktive Modell unterstützt keinen eigenen Seed.",
@@ -646,29 +625,10 @@
       "settings.pauseReset": "Pausen zurücksetzen",
       "settings.pauseExample": "Beispiel verwenden (Zeile 100, Absatz 200)",
       "settings.pauseMs": "ms",
-      "chapter.title": "Hörbuch-Kapitel",
-      "chapter.hint": "Aktuellen Text einmal für verlustfreie Wiedergabe vorbereiten, ohne das Modell erneut zu laden. Kapitel-Snapshots bleiben nur in diesem Tab.",
       "chapter.prepare": "Text vorbereiten",
       "chapter.preparing": "Text wird vorbereitet …",
       "chapter.preparedToast": "Textvorbereitung gestartet.",
       "chapter.noId": "Der Server hat keine Kapitel-Kennung geliefert.",
-      "chapter.play": "Abspielen",
-      "chapter.cancel": "Abbrechen",
-      "chapter.delete": "Löschen",
-      "chapter.deleteConfirm": "Vorbereitetes Kapitel {id} löschen?",
-      "chapter.deletedToast": "Vorbereitetes Kapitel gelöscht.",
-      "chapter.cancelledToast": "Kapitelvorbereitung abgebrochen.",
-      "chapter.empty": "Noch keine vorbereiteten Kapitel in diesem Tab.",
-      "chapter.unavailable": "Kapitelvorbereitung ist auf diesem Server nicht verfügbar.",
-      "chapter.state.queued": "In Warteschlange",
-      "chapter.state.rendering": "Wird erzeugt",
-      "chapter.state.ready": "Bereit",
-      "chapter.state.cancelled": "Abgebrochen",
-      "chapter.state.failed": "Fehlgeschlagen",
-      "chapter.meta": "{state} · {segments} Segmente · {seconds} · {bytes}",
-      "chapter.id": "Kapitel {id}",
-      "chapter.starvationOffer": "Es wurden Wiedergabelücken erkannt. Dieses Kapitel für unterbrechungsfreie Wiedergabe vorbereiten.",
-      "chapter.starvationOfferEstimate": "Es wurden Wiedergabelücken erkannt. Dieses Kapitel für unterbrechungsfreie Wiedergabe vorbereiten (geschätzt {seconds}).",
       "files.title": "Vorbereitete Dateien",
       "files.hint": "Vorbereitete Audiodateien werden auf dem Server gespeichert und können später erneut abgespielt oder heruntergeladen werden.",
       "files.empty": "Noch keine vorbereiteten Dateien.",
@@ -842,21 +802,17 @@
     chaptersAvailable: null,
     chaptersRefreshing: false,
     chapterRefreshPending: false,
-    chapterSnapshots: new Map(),
     chapterStates: new Map(),
-    chapterOrder: 0,
-    chapterSig: "",
     preparingChapter: false,
     preparingRequestId: "",
-    prepareSuggested: false,
-    prepareEstimate: null,
     advancedSeedByModel: {},
     advancedSig: "",
     files: [],
     filesLoaded: false,
     filesLoading: false,
+    filesReloadPending: false,
   };
-  const filePlayer = { audio: null, url: "", id: "" };
+  const filePlayer = { audio: null, url: "", id: "", token: 0 };
   try { ui.detailsOpen = localStorage.getItem("realtts-details-open") === "1"; } catch (err) { ui.detailsOpen = false; }
   try { ui.prebuffer = localStorage.getItem("realtts-prebuffer") !== "0"; } catch (err) { ui.prebuffer = true; }
   try {
@@ -1011,13 +967,6 @@
     if (!id) return;
     for (const start of Array.from(ownedStarts.values())) {
       if ((start.kind === "speak" || start.kind === "replay") && start.utterance_id === id) retireOwnedStart(start);
-    }
-  }
-  function retireOwnedPrepare(chapterId) {
-    const id = String(chapterId || "");
-    if (!id) return;
-    for (const start of Array.from(ownedStarts.values())) {
-      if (start.kind === "prepare" && start.chapter_id === id) retireOwnedStart(start);
     }
   }
   function retireIdleOwnedStarts() {
@@ -1188,7 +1137,6 @@
     renderStudio(snap);
     renderPronunciation(snap);
     setStatus(snap.status_message || "");
-    renderChapters();
     maybeRefreshChapters();
     if (ui.tab === "files" && !ui.filesLoaded && !ui.filesLoading) loadFiles();
   }
@@ -2064,7 +2012,6 @@
       ui.cloneSig = "";
       ui.designSig = "";
       ui.voicesSig = "";
-      ui.chapterSig = "";
       ui.advancedSig = "";
       ui.activeModelRendered = null;
       renderHeader();
@@ -2078,7 +2025,6 @@
       setStatus(ui.snapshot.status_message || "");
       updateInstructExampleState(ui.snapshot.state === "idle");
       applyDetailVisibility();
-      renderChapters();
       renderFiles();
     } else {
       renderModeHint();
@@ -2413,20 +2359,6 @@
     }
   }
 
-  function notePlaybackGap(st) {
-    if (!shouldOfferPreparation(st.gaps)) return;
-    const consumed = Number(st.processedCp) || 0;
-    const elapsedSeconds = st.requestStartedAt
-      ? Math.max(0, (performance.now() - st.requestStartedAt) / 1000) : 0;
-    ui.prepareEstimate = estimateRemainingSeconds({
-      totalChars: Number(st.submittedCp) || 0,
-      processedChars: consumed,
-      elapsedSeconds,
-    });
-    ui.prepareSuggested = true;
-    renderStarvationOffer();
-  }
-
   function cleanupPlayer(st) {
     stopFeedback(st);
     for (const src of Array.from(st.sources)) {
@@ -2575,7 +2507,6 @@
           gap_seconds: gap, gaps: st.gaps, gap_total: st.gapSeconds,
           at: startAt, ctx: ctx.currentTime,
         });
-        notePlaybackGap(st);
       }
     }
     st.nextTime = startAt + buffer.duration;
@@ -2792,9 +2723,6 @@
   }
 
   function currentModelId() { return (ui.snapshot && ui.snapshot.active_model) || null; }
-  function currentPronunciationSnapshot() {
-    return normalizePronunciation(ui.snapshot && ui.snapshot.pronunciation);
-  }
   function currentGenerationCaps() {
     const modelId = currentModelId();
     return modelId ? generationCapabilitiesFor(ui.snapshot, modelId) : {};
@@ -2941,122 +2869,12 @@
     };
   }
 
-  // ---------- lossless chapter preparation and replay ----------
-  function releaseChapterSnapshot(chapterId) {
-    const id = String(chapterId || "");
-    const snapshot = ui.chapterSnapshots.get(id);
-    if (!snapshot) return;
-    ui.chapterSnapshots.delete(id);
-    if (!player.current && ui.spokenFullText === snapshot.full) {
-      ui.spokenFullText = "";
-      ui.spokenBase = 0;
-    }
-  }
-
-  function chapterStateLabel(state) {
-    const key = `chapter.state.${state}`;
-    const translated = t(key);
-    return translated === key ? String(state || "") : translated;
-  }
-
-  function renderStarvationOffer() {
-    const box = $("chapterOffer");
-    const text = $("chapterOfferText");
-    const button = $("chapterOfferPrepareBtn");
-    if (!box || !text || !button) return;
-    const show = !!ui.prepareSuggested;
-    box.hidden = !show;
-    if (!show) return;
-    const estimate = ui.prepareEstimate;
-    text.textContent = estimate !== null && estimate !== undefined && Number.isFinite(Number(estimate))
-      ? t("chapter.starvationOfferEstimate", { seconds: formatSeconds(Number(estimate)) })
-      : t("chapter.starvationOffer");
-    const snap = ui.snapshot;
-    const idle = !!snap && snap.state === "idle";
-    const model = activeModel();
-    const info = activeInfo();
-    const suffix = selectionSuffix($("textInput").value, 0);
-    const needsClone = !!(info && info.cloning) && !(info.voices || []).length;
-    button.disabled = !idle || !model || !model.installed || !suffix || needsClone
-      || !!ui.preparingChapter || ui.chaptersAvailable === false;
-  }
-
-  function renderChapters() {
-    const list = $("chapterList");
-    if (!list) return;
-    const snap = ui.snapshot || { state: "idle" };
-    const idle = snap.state === "idle";
-    const chapters = Array.isArray(ui.chapters) ? ui.chapters : [];
-    const sig = JSON.stringify([
-      UI_LANG, idle, ui.chaptersAvailable, ui.chaptersLoaded, !!ui.preparingChapter,
-      !!ui.prepareSuggested, ui.prepareEstimate,
-      chapters.map((chapter) => [
-        chapter.chapter_id, chapter.state, chapter.segments, chapter.seconds, chapter.bytes, chapter.error,
-      ]),
-    ]);
-    if (sig === ui.chapterSig) { renderStarvationOffer(); return; }
-    ui.chapterSig = sig;
-    list.replaceChildren();
-    if (ui.chaptersAvailable === false) {
-      list.append(el("p", { class: "small muted", text: t("chapter.unavailable") }));
-      renderStarvationOffer();
-      return;
-    }
-    if (!chapters.length) {
-      if (ui.chaptersLoaded) list.append(el("p", { class: "small muted", text: t("chapter.empty") }));
-      renderStarvationOffer();
-      return;
-    }
-    for (const chapter of chapters) {
-      const id = String(chapter.chapter_id || "");
-      if (!id) continue;
-      const state = String(chapter.state || "queued");
-      const usable = chapterUsable(chapter);
-      const running = state === "queued" || state === "rendering";
-      const meta = t("chapter.meta", {
-        state: chapterStateLabel(state),
-        segments: Number(chapter.segments) || 0,
-        seconds: formatSeconds(chapter.seconds),
-        bytes: formatBytes(chapter.bytes),
-      });
-      const actions = [
-        el("button", {
-          class: "btn small", type: "button", text: t("chapter.play"),
-          disabled: !usable || !idle || !!ui.preparingChapter,
-          onclick: () => replayChapter(id, 0, ui.chapterSnapshots.get(id) || null),
-        }),
-      ];
-      if (running) {
-        actions.push(el("button", {
-          class: "btn small ghost", type: "button", text: t("chapter.cancel"),
-          onclick: () => cancelChapter(id),
-        }));
-      }
-      actions.push(el("button", {
-        class: "btn small ghost danger", type: "button", text: t("chapter.delete"),
-        disabled: running,
-        onclick: () => deleteChapter(id),
-      }));
-      list.append(el("div", { class: "chapter-item", dataset: { id, state } }, [
-        el("div", { class: "chapter-main" }, [
-          el("div", { class: "chapter-name", text: t("chapter.id", { id: id.slice(0, 12) }) }),
-          el("div", { class: "chapter-sub small muted", text: meta }),
-          chapter.error ? el("div", { class: "chapter-error small", text: translateMessage(chapter.error) }) : null,
-        ]),
-        el("div", { class: "chapter-actions" }, actions),
-      ]));
-    }
-    renderStarvationOffer();
-  }
-
+  // ---------- internal prepare completion polling and file refresh ----------
   async function refreshChapters(quiet = true) {
     if (!TOKEN || ui.shutdown) return;
     if (ui.chaptersRefreshing) { ui.chapterRefreshPending = true; return; }
     ui.chaptersRefreshing = true;
     ui.chapterRefreshPending = false;
-    // Snapshots created after this refresh started must survive a response that predates them.
-    const snapshotOrderAtStart = Number(ui.chapterOrder) || 0;
-    let ok = false;
     let filesChanged = false;
     try {
       const result = await api("/api/chapters");
@@ -3075,26 +2893,19 @@
       for (const id of Array.from(ui.chapterStates.keys())) {
         if (!liveIds.has(id)) ui.chapterStates.delete(id);
       }
-      const staleIds = staleChapterSnapshotIds(
-        Array.from(ui.chapterSnapshots.values()), ui.chapters, snapshotOrderAtStart,
-      );
-      for (const id of staleIds) releaseChapterSnapshot(id);
       settlePrepareStarts(ui.chapters);
-      ok = true;
     } catch (err) {
       if (err && err.status === 403) {
         handleAuthExpired();
       } else if (err && err.status === 404) {
         ui.chaptersAvailable = false;
         ui.chaptersLoaded = true;
-        for (const id of Array.from(ui.chapterSnapshots.keys())) releaseChapterSnapshot(id);
       } else if (!quiet && err) {
         showError(err.message);
       }
     } finally {
       ui.chaptersRefreshing = false;
       if (filesChanged) loadFiles();
-      if (ok || ui.chaptersLoaded) renderChapters(); else renderStarvationOffer();
       if (ui.chapterRefreshPending && TOKEN && !ui.shutdown) {
         ui.chapterRefreshPending = false;
         refreshChapters(true);
@@ -3111,24 +2922,12 @@
     refreshChapters(true);
   }
 
-  async function prepareChapter(full, suffix, options = {}) {
+  async function prepareChapter(suffix, options = {}) {
     const snap = ui.snapshot;
     if (!snap || snap.state !== "idle" || ui.preparingChapter) return null;
     if (!suffix) { showError("Bitte zuerst einen Text zum Vorlesen eingeben."); return null; }
     const settings = collectSpeakSettings();
     if (!settings.ok) { if (settings.error) showError(settings.error); return null; }
-    const fullSnapshot = String(full ?? "");
-    const request = {
-      full: fullSnapshot,
-      trimmed: suffix.text,
-      origin: suffix.base,
-      model_id: settings.model_id,
-      voice_id: settings.voice_id,
-      instruct: settings.instruct,
-      language: settings.language,
-      generation: { ...settings.generation },
-      pronunciation: currentPronunciationSnapshot(),
-    };
     const start = registerOwnedStart("prepare");
     const payload = {
       text: suffix.text,
@@ -3155,12 +2954,9 @@
       const id = String(result.chapter_id);
       start.pending = false;
       start.chapter_id = id;
-      ui.chapterOrder = (Number(ui.chapterOrder) || 0) + 1;
-      ui.chapterSnapshots.set(id, chapterSnapshot(id, request, ui.chapterOrder));
-      ui.prepareSuggested = false;
-      ui.prepareEstimate = null;
       ui.chapterRefreshPending = true;
       showToast(options.toast || t("chapter.preparedToast"));
+      loadFiles();
       await refreshChapters(true);
       return id;
     } catch (err) {
@@ -3185,89 +2981,18 @@
     const full = $("textInput").value;
     const suffix = selectionSuffix(full, 0);
     if (!suffix) { showError("Bitte zuerst einen Text zum Vorlesen eingeben."); return; }
-    await prepareChapter(full, suffix);
-  }
-
-  async function replayChapter(chapterId, segmentIndex = 0, snapshot = null) {
-    const snap = ui.snapshot;
-    if (!snap || snap.state !== "idle" || !chapterId) return null;
-    const pauses = readPausesFromInputs();
-    if (!pauses) {
-      showPauseError(true);
-      showError(t("error.pauseInvalid"));
-      return null;
-    }
-    showPauseError(false);
-    const start = registerOwnedStart("replay");
-    const payload = {
-      chapter_id: String(chapterId),
-      segment_index: Math.max(0, Math.trunc(Number(segmentIndex) || 0)),
-      speed: Number($("speedSlider").value) / 100,
-      pauses_ms: pauses,
-      request_id: start.request_id,
-    };
-    const requestStart = performance.now();
-    const result = await action("/api/replay", payload);
-    if (!startIsCurrent(start)) return null;
-    if (!result || !result.utterance_id) {
-      retireOwnedStart(start);
-      if (result) showError(t("error.noPlaybackId"));
-      return null;
-    }
-    start.pending = false;
-    start.utterance_id = String(result.utterance_id);
-    const local = snapshot || ui.chapterSnapshots.get(String(chapterId)) || null;
-    recordPlaybackEvent("replay_response", result.utterance_id, {
-      elapsed_ms: Math.max(0, performance.now() - requestStart),
-    });
-    if (local) {
-      ui.spokenFullText = local.full;
-      ui.spokenBase = Number(local.origin) || 0;
-    }
-    startClientPlayback(result.utterance_id, !!local, {
-      mode: "live",
-      feedback: false,
-      highlightFull: local ? local.full : "",
-      highlightBase: local ? Number(local.origin) || 0 : 0,
-    });
-    return result;
-  }
-
-  async function cancelChapter(chapterId) {
-    try {
-      await api("/api/cancel-chapter", { chapter_id: String(chapterId) });
-      retireOwnedPrepare(chapterId);
-      releaseChapterSnapshot(chapterId);
-      ui.chapterRefreshPending = true;
-      showToast(t("chapter.cancelledToast"));
-      await refreshChapters(true);
-    } catch (err) {
-      if (err && err.status === 403) handleAuthExpired();
-      else showError(err.message);
-    }
-  }
-
-  async function deleteChapter(chapterId) {
-    const id = String(chapterId);
-    if (!window.confirm(t("chapter.deleteConfirm", { id: id.slice(0, 12) }))) return;
-    try {
-      await api("/api/delete-chapter", { chapter_id: id });
-      retireOwnedPrepare(id);
-      releaseChapterSnapshot(id);
-      ui.chapterRefreshPending = true;
-      showToast(t("chapter.deletedToast"));
-      await refreshChapters(true);
-    } catch (err) {
-      if (err && err.status === 403) handleAuthExpired();
-      else showError(err.message);
-    }
+    await prepareChapter(suffix);
   }
 
   // ---------- persistent prepared files ----------
   function stopFilePlayback() {
-    if (filePlayer.audio) {
-      try { filePlayer.audio.pause(); } catch (err) { /* ignore */ }
-      filePlayer.audio = null;
+    filePlayer.token += 1;
+    const audio = filePlayer.audio;
+    filePlayer.audio = null;
+    if (audio) {
+      try { audio.onended = null; audio.onerror = null; } catch (err) { /* ignore */ }
+      try { audio.pause(); } catch (err) { /* ignore */ }
+      try { audio.removeAttribute("src"); audio.load(); } catch (err) { /* ignore */ }
     }
     if (filePlayer.url) {
       try { URL.revokeObjectURL(filePlayer.url); } catch (err) { /* ignore */ }
@@ -3352,8 +3077,9 @@
 
   async function loadFiles() {
     if (!TOKEN || ui.shutdown) return;
-    if (ui.filesLoading) return;
+    if (ui.filesLoading) { ui.filesReloadPending = true; return; }
     ui.filesLoading = true;
+    ui.filesReloadPending = false;
     renderFiles();
     try {
       const result = await api("/api/files");
@@ -3366,27 +3092,52 @@
     } finally {
       ui.filesLoading = false;
       renderFiles();
+      if (ui.filesReloadPending && TOKEN && !ui.shutdown) {
+        ui.filesReloadPending = false;
+        loadFiles();
+      }
     }
   }
 
   async function playFile(file) {
     if (!file || !file.id) return;
     stopFilePlayback();
+    const token = filePlayer.token;
+    const id = String(file.id);
     try {
-      const blob = await fetchFileBlob(file.id, false);
+      const blob = await fetchFileBlob(id, false);
+      if (token !== filePlayer.token) return;
       const url = URL.createObjectURL(blob);
+      if (token !== filePlayer.token) {
+        try { URL.revokeObjectURL(url); } catch (err) { /* ignore */ }
+        return;
+      }
       const audio = new Audio(url);
+      audio.preload = "auto";
       filePlayer.audio = audio;
       filePlayer.url = url;
-      filePlayer.id = String(file.id);
-      audio.addEventListener("ended", () => { if (filePlayer.audio === audio) stopFilePlayback(); });
-      audio.addEventListener("error", () => {
+      filePlayer.id = id;
+      let failed = false;
+      const failPlayback = (message) => {
+        if (failed) return;
+        failed = true;
+        if (filePlayer.audio === audio) stopFilePlayback();
+        showError(message);
+      };
+      audio.onended = () => { if (filePlayer.audio === audio) stopFilePlayback(); };
+      audio.onerror = () => {
         if (filePlayer.audio !== audio) return;
-        stopFilePlayback();
-        showError(t("error.playback", { error: t("files.play") }));
-      });
-      await audio.play();
+        failPlayback(t("error.playback", { error: t("files.play") }));
+      };
+      try {
+        await audio.play();
+      } catch (err) {
+        if (filePlayer.audio !== audio || token !== filePlayer.token) return;
+        if (err && err.name === "AbortError") return;
+        failPlayback(t("error.playback", { error: (err && err.message) ? err.message : t("files.play") }));
+      }
     } catch (err) {
+      if (token !== filePlayer.token) return;
       stopFilePlayback();
       if (err && err.status === 403) handleAuthExpired();
       else showError(t("files.error", { error: err && err.message ? err.message : String(err) }));
@@ -3445,8 +3196,6 @@
     if ($("modeToggle")) {
       $("modeToggle").disabled = !idle;
     }
-    const chapterStatus = $("chapterStatus");
-    if (chapterStatus) chapterStatus.textContent = ui.preparingChapter ? t("chapter.preparing") : "";
     const pauseBtn = $("pauseBtn");
     pauseBtn.disabled = snap.state !== "playing";
     const pauseText = snap.paused ? t("transport.resume") : t("transport.pause");
@@ -3478,7 +3227,6 @@
     renderModeHint();
     renderPauseSummary();
     renderAdvancedPanel();
-    renderStarvationOffer();
   }
 
   async function speakText(text, sourceFull = null, base = null, options = {}) {
@@ -3947,11 +3695,6 @@
 
   $("textInput").addEventListener("input", () => {
     renderTransport(ui.snapshot || { settings: { speed: 1, volume: 0.8 }, state: "idle" });
-    if (ui.prepareSuggested) {
-      ui.prepareSuggested = false;
-      ui.prepareEstimate = null;
-      renderStarvationOffer();
-    }
     syncHighlightScroll();
   });
   $("textInput").addEventListener("scroll", syncHighlightScroll);
@@ -3962,7 +3705,6 @@
   $("speakHereBtn").addEventListener("mousedown", (event) => event.preventDefault());
   $("speakHereBtn").addEventListener("click", onSpeakHere);
   $("prepareBtn").addEventListener("click", onPrepareChapter);
-  $("chapterOfferPrepareBtn").addEventListener("click", onPrepareChapter);
   $("pauseBtn").addEventListener("click", onPauseToggle);
   $("stopBtn").addEventListener("click", onStop);
   $("modelSearch").addEventListener("input", (e) => { ui.search = e.target.value || ""; renderModels(); renderSelectedModel(); });

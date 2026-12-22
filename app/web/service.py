@@ -186,11 +186,11 @@ class AppService:
     # -- startup -----------------------------------------------------------------
     def _initial_active_model(self) -> str | None:
         active = self.settings.get("active_model")
-        installed = [m["id"] for m in self.manager.models() if self.manager.status(m["id"])["installed"]]
+        installed = {m["id"] for m in self.manager.models() if self.manager.status(m["id"])["installed"]}
         if active not in installed:
-            active = installed[0] if installed else None
-            if active != self.settings.get("active_model"):
-                self.settings.set("active_model", active)
+            active = None
+            if self.settings.get("active_model") is not None:
+                self.settings.set("active_model", None)
         return active
 
     def shutdown(self) -> None:
@@ -457,8 +457,6 @@ class AppService:
             self.status_message = f"Modell „{model['name']}“ installiert und per SHA-256 geprüft."
             self.error_message = ""
             self.verify_result = None
-            if self.active_model_id is None and self.state == "idle":
-                self._activate_locked(model_id)
         logging.info("Download abgeschlossen: %s", model_id)
 
     def _on_download_failed(self, model_id: str, message: str) -> None:

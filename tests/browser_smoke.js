@@ -31,16 +31,11 @@ const SELECTORS = {
     "button[data-i18n=\"transport.readFromCursor\"]",
   ],
   prepareChapter: [
-    "#prepareBtn", "#chapterOfferPrepareBtn",
+    "#prepareBtn",
     "#prepareChapterBtn", "#chapterPrepareBtn", "#prepareChapter", "#chapterBtn",
     "#renderChapterBtn", "#prefetchBtn", "#chapterPrepare", "#speakPrepareBtn",
     "button[data-action=\"chapter-prepare\"]", "button[data-action=\"prepare\"]",
     "button[data-i18n=\"chapter.prepare\"]", "button[data-i18n=\"prepare.button\"]",
-  ],
-  replayChapter: [
-    "#replayChapterBtn", "#replayBtn", "#chapterReplayBtn", "#chapterReplay", "#replayPreparedBtn",
-    "button[data-action=\"chapter-replay\"]", "button[data-action=\"replay\"]",
-    "button[data-i18n=\"chapter.replay\"]", "button[data-i18n=\"prepare.replay\"]",
   ],
 };
 
@@ -55,13 +50,6 @@ const FINDERS = {
   prepareChapter: {
     selectors: SELECTORS.prepareChapter,
     text: "prepare(\\s+(text|chapter|reading))?|vorbereiten|text\\s+vorber|chapter\\s+prepar|kapitel\\s+vorber",
-    flags: "i",
-    tag: "button",
-    exclude: "download|repair|delete|verify|activate|shutdown|quit|beenden",
-  },
-  replayChapter: {
-    selectors: SELECTORS.replayChapter,
-    text: "replay|prepared\\s+(chapter|audio)|chapter\\s+replay|wiedergabe|zwischengespeichert",
     flags: "i",
     tag: "button",
     exclude: "download|repair|delete|verify|activate|shutdown|quit|beenden",
@@ -154,6 +142,12 @@ async function apiPost(pathname, body) {
   try { payload = await res.json(); } catch (_) { payload = null; }
   return { status: res.status, payload };
 }
+async function apiFiles() {
+  const res = await fetch(BASE + "/api/files", { headers: { "X-App-Token": TOKEN } });
+  if (!res.ok) throw new Error(`GET /api/files HTTP ${res.status}`);
+  const payload = await res.json();
+  return Array.isArray(payload && payload.files) ? payload.files : [];
+}
 
 function instrumentationSource() {
   return `(() => {
@@ -226,6 +220,85 @@ function instrumentationSource() {
     }
   } catch (e) { rec.errors.push('wrap AudioBufferSourceNode: ' + e); }
   try {
+    const media = rec.media = { plays: [], events: [], blobUrls: [], revokedUrls: [] };
+    if (typeof URL !== 'undefined') {
+      const origCreate = URL.createObjectURL;
+      const origRevoke = URL.revokeObjectURL;
+      if (typeof origCreate === 'function') {
+        URL.createObjectURL = function (obj) {
+          const url = origCreate.call(this, obj);
+          try {
+            media.blobUrls.push({ url, t: performance.now(), size: obj && obj.size, type: obj && obj.type || '' });
+          } catch (_) {}
+          return url;
+        };
+      }
+      if (typeof origRevoke === 'function') {
+        URL.revokeObjectURL = function (url) {
+          try { media.revokedUrls.push({ url, t: performance.now() }); } catch (_) {}
+          return origRevoke.call(this, url);
+        };
+      }
+    }
+    const patchPlay = (proto) => {
+      if (!proto || typeof proto.play !== 'function' || proto.play.__smokeMediaWrapped) return;
+      const origPlay = proto.play;
+      const wrapped = function () {
+        try {
+          const src = this.currentSrc || this.src || '';
+          if (!this.__smokeMediaHooked) {
+            this.__smokeMediaHooked = true;
+            const label = () => this.currentSrc || this.src || '';
+            let lastDuration = null;
+            let lastCurrentTime = 0;
+            const updateTiming = () => {
+              const d = Number(this.duration);
+              if (Number.isFinite(d)) lastDuration = d;
+              const ct = Number(this.currentTime);
+              if (Number.isFinite(ct) && ct > 0) lastCurrentTime = ct;
+            };
+            const timing = () => {
+              const d = Number(this.duration);
+              const ct = Number(this.currentTime);
+              return {
+                currentTime: Number.isFinite(ct) && ct > 0 ? ct : lastCurrentTime,
+                duration: Number.isFinite(d) ? d : lastDuration,
+              };
+            };
+            this.addEventListener('durationchange', updateTiming);
+            this.addEventListener('loadedmetadata', updateTiming);
+            this.addEventListener('timeupdate', updateTiming);
+            this.addEventListener('playing', () => { updateTiming(); media.events.push({ type: 'playing', src: label(), t: performance.now(), ...timing() }); });
+            this.addEventListener('ended', () => { media.events.push({ type: 'ended', src: label(), t: performance.now(), ...timing() }); });
+            this.addEventListener('pause', () => { media.events.push({ type: 'pause', src: label(), t: performance.now(), ...timing() }); });
+            this.addEventListener('error', () => {
+              const err = this.error;
+              media.events.push({ type: 'error', src: label(), t: performance.now(), code: err ? err.code : 0, message: err ? (err.message || '') : '' });
+            });
+          }
+          media.plays.push({ src, t: performance.now(), isBlob: /^blob:/.test(src), tag: this.tagName || '' });
+        } catch (e) { rec.errors.push('media play hook: ' + e); }
+        const out = origPlay.apply(this, arguments);
+        if (out && typeof out.catch === 'function') {
+          return out.catch((err) => {
+            try {
+              media.events.push({
+                type: 'play-rejected', src: this.currentSrc || this.src || '', t: performance.now(),
+                name: err && err.name || '', message: err && err.message || String(err),
+              });
+            } catch (_) {}
+            throw err;
+          });
+        }
+        return out;
+      };
+      wrapped.__smokeMediaWrapped = true;
+      try { proto.play = wrapped; } catch (_) {}
+    };
+    if (typeof HTMLMediaElement !== 'undefined') patchPlay(HTMLMediaElement.prototype);
+    if (typeof HTMLAudioElement !== 'undefined') patchPlay(HTMLAudioElement.prototype);
+  } catch (e) { rec.errors.push('wrap media: ' + e); }
+  try {
     const origFetch = window.fetch.bind(window);
     const gate = rec.fetchGate = {
       arm: false, utterance: null, calls: {}, holdFromCall: 2, heldReady: false, heldUrl: '',
@@ -276,13 +349,14 @@ function instrumentationSource() {
       try { const parsed = new URL(url, location.href); pathname = parsed.pathname; search = parsed.search; } catch (_) {}
       const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
       const interesting = (method === 'POST' && INTERESTING_POST.includes(pathname))
-        || (method === 'GET' && (pathname === '/api/chapters' || pathname === '/api/files'));
+        || (method === 'GET' && (pathname === '/api/chapters' || pathname === '/api/files' || pathname === '/api/files/audio'));
       let logEntry = null;
       if (interesting) {
         logEntry = {
           t: Math.round(performance.now()), method, path: pathname, search,
           body: parseBody(init && init.body),
           session: headerValue(init && init.headers, 'X-Chapter-Session'),
+          token: !!headerValue(init && init.headers, 'X-App-Token'),
         };
         rec.apiLog.push(logEntry);
         if (rec.apiLog.length > 800) rec.apiLog.splice(0, 200);
@@ -386,6 +460,7 @@ function instrumentationSource() {
     const pauseLabel = pause ? (pause.getAttribute('aria-label') || pause.title || '') : '';
     const modeToggle = document.getElementById('modeToggle');
     const errText = document.getElementById('errorText');
+    const prepBtn = document.getElementById('prepareBtn');
     const hl = readHighlight();
     return {
       audio: (document.documentElement && document.documentElement.dataset.audio) || '',
@@ -398,13 +473,12 @@ function instrumentationSource() {
       modeDisabled: modeToggle ? !!modeToggle.disabled : true,
       modeChecked: modeToggle ? modeToggle.getAttribute('aria-checked') : '',
       modeLabel: textOf('modeToggleLabel'),
+      prepareText: prepBtn ? (prepBtn.textContent || '').trim() : '',
+      prepareDisabled: prepBtn ? !!prepBtn.disabled : true,
       deleteHidden: deleteBtn ? !!deleteBtn.hidden : true,
       deleteDisabled: deleteBtn ? !!deleteBtn.disabled : true,
       deleteText: textOf('deleteBtn'),
       toastText: toast && !toast.hidden ? (toast.textContent || '') : '',
-      chapterItems: Array.from(document.querySelectorAll('#chapterList .chapter-item')).map((el) => ({
-        id: el.dataset.id || '', state: el.dataset.state || '',
-      })),
       stateText: textOf('stateText'),
       statusText: textOf('cliStatusText'),
       errorText: banner && !banner.hidden ? ((errText && errText.textContent) || 'error') : '',
@@ -1027,53 +1101,111 @@ async function main() {
       return await applyPauseValues(values);
     };
 
-    const chapterIds = async () => await evalPage(`Array.from(document.querySelectorAll('#chapterList .chapter-item')).map((el) => el.dataset.id || '').filter(Boolean)`);
+    const mediaMark = async () => await evalPage("({ plays: window.__smoke.media.plays.length, events: window.__smoke.media.events.length, blobUrls: window.__smoke.media.blobUrls.length, revokedUrls: window.__smoke.media.revokedUrls.length })");
+    const mediaSince = async (mark) => await evalPage(`({
+      plays: window.__smoke.media.plays.slice(${mark.plays || 0}),
+      events: window.__smoke.media.events.slice(${mark.events || 0}),
+      blobUrls: window.__smoke.media.blobUrls.slice(${mark.blobUrls || 0}),
+      revokedUrls: window.__smoke.media.revokedUrls.slice(${mark.revokedUrls || 0}),
+    })`);
+
+    const waitFilesRow = async (fileId, timeout = 8000) => await pollUntil(
+      () => evalPage(`(() => {
+        const row = Array.from(document.querySelectorAll('#fileList .file-item')).find((el) => (el.dataset.id || '') === ${JSON.stringify(fileId)});
+        return {
+          found: !!row,
+          title: row ? ((row.querySelector('.file-title') || {}).textContent || '') : '',
+          text: row ? (row.textContent || '') : '',
+          rows: Array.from(document.querySelectorAll('#fileList .file-item')).map((el) => el.dataset.id || '').filter(Boolean),
+        };
+      })()`),
+      (v) => v.found, timeout, "files UI row for " + fileId,
+    );
 
     const prepareChapterViaButton = async (timeout = 20000) => {
       await ensureReadTab();
-      const beforeIds = await chapterIds();
+      const beforeIds = (await apiFiles()).map((f) => f.id);
+      const beforeSet = new Set(beforeIds);
       const em = engineMark();
       await clickSelector("#prepareBtn", { requireEnabled: true, timeout: 8000 });
       const deadline = Date.now() + timeout;
       let last = null;
+      let fresh = null;
       while (Date.now() < deadline) {
-        last = await evalPage(`(() => {
-          const items = Array.from(document.querySelectorAll('#chapterList .chapter-item')).map((el) => {
-            const replay = Array.from(el.querySelectorAll('button')).find((b) => /replay|abspielen/i.test(b.textContent || ''));
-            return { id: el.dataset.id || '', state: el.dataset.state || '', replayDisabled: replay ? !!replay.disabled : null };
-          });
+        const files = await apiFiles();
+        const state = await apiState();
+        const ui = await evalPage(`(() => {
           const prep = document.getElementById('prepareBtn');
-          const status = document.getElementById('chapterStatus');
-          return { items, prepareDisabled: prep ? !!prep.disabled : null,
-            prepareText: prep ? (prep.textContent || '').trim() : '', status: status ? (status.textContent || '').trim() : '' };
+          return {
+            rows: Array.from(document.querySelectorAll('#fileList .file-item')).map((el) => el.dataset.id || '').filter(Boolean),
+            prepareDisabled: prep ? !!prep.disabled : null,
+            prepareText: prep ? (prep.textContent || '').trim() : '',
+            status: ((document.getElementById('cliStatusText') || {}).textContent || '').trim(),
+          };
         })()`);
-        const beforeSet = new Set(beforeIds);
-        const fresh = (last.items || []).filter((item) => item.id && !beforeSet.has(item.id));
-        const ready = fresh.find((item) => item.state === "ready" && item.replayDisabled !== true);
-        if (ready) {
-          return { chapterId: ready.id, prepareTexts: synthTextsSince(em), beforeIds, items: last.items };
+        last = { files: files.map((f) => f.id), state: state.state, ui };
+        const found = files.find((f) => f.id && !beforeSet.has(f.id));
+        if (found && ui.rows.includes(found.id) && state.state === "idle") {
+          fresh = found;
+          break;
         }
-        await sleep(140);
+        await sleep(120);
       }
-      throw new Error(`prepare did not produce a new ready chapter within ${timeout} ms; before=${JSON.stringify(beforeIds)} last=${JSON.stringify(last).slice(0, 600)} engine=${JSON.stringify(synthTextsSince(em))}`);
+      if (!fresh) {
+        throw new Error(`prepare did not produce a new prepared file within ${timeout} ms; before=${JSON.stringify(beforeIds)} last=${JSON.stringify(last).slice(0, 700)} engine=${JSON.stringify(synthTextsSince(em))}`);
+      }
+      return { fileId: fresh.id, file: fresh, prepareTexts: synthTextsSince(em), beforeIds, ui: last.ui };
     };
 
-    const clickChapterReplay = async (chapterId) => {
+    const clickFileAction = async (fileId, action = "play") => {
+      const labels = {
+        play: /^(Play|Abspielen)$/i,
+        download: /^(Download|Herunterladen)$/i,
+        delete: /^(Delete|L\u00f6schen)$/i,
+      };
+      const reaction = labels[action];
+      if (!reaction) throw new Error("unknown file action: " + action);
       const picked = await evalPage(`(() => {
-        const id = ${JSON.stringify(chapterId)};
-        const item = Array.from(document.querySelectorAll('#chapterList .chapter-item')).find((el) => (el.dataset.id || '') === id);
-        if (!item) return { ok: false, error: 'chapter item missing' };
-        const btn = Array.from(item.querySelectorAll('button')).find((b) => /replay|abspielen/i.test(b.textContent || ''));
-        if (!btn) return { ok: false, error: 'replay button missing' };
-        if (btn.disabled) return { ok: false, error: 'replay button disabled' };
+        const id = ${JSON.stringify(fileId)};
+        const row = Array.from(document.querySelectorAll('#fileList .file-item')).find((el) => (el.dataset.id || '') === id);
+        if (!row) return { ok: false, error: 'file row missing' };
+        const buttons = Array.from(row.querySelectorAll('button'));
+        const re = ${reaction};
+        const index = ${JSON.stringify({ play: 0, download: 1, delete: 2 })}[${JSON.stringify(action)}];
+        const btn = buttons.find((b) => re.test((b.textContent || '').trim())) || buttons[index];
+        if (!btn) return { ok: false, error: 'file action button missing' };
+        if (btn.disabled) return { ok: false, error: 'file action button disabled' };
         window.__smoke.target = btn;
-        return { ok: true, text: (btn.textContent || '').trim() };
+        return { ok: true, text: (btn.textContent || '').trim(), buttons: buttons.map((b) => (b.textContent || '').trim()) };
       })()`);
-      expect(picked.ok, "could not select chapter replay button: " + JSON.stringify(picked));
-      await sleep(50);
-      const replayRect = await evalPage("window.__smoke.targetRect()");
-      await dispatchClick(replayRect);
+      expect(picked.ok, `could not select file ${action} button: ` + JSON.stringify(picked));
+      await sleep(40);
+      await dispatchClick(await evalPage("window.__smoke.targetRect()"));
       return picked;
+    };
+
+    const playFileViaFilesTab = async (fileId) => {
+      await clickSelector("#tabBtnFiles", { requireEnabled: false });
+      await waitFilesRow(fileId);
+      await sleep(80);
+      return await clickFileAction(fileId, "play");
+    };
+
+    const waitFileAudioFinished = async (mark, timeout = 20000) => {
+      const started = await pollUntil(
+        async () => ({ media: await mediaSince(mark), info: await readInfo() }),
+        (v) => v.media.plays.some((p) => p.isBlob) || v.media.events.some((e) => e.type === "error" || e.type === "play-rejected")
+          || v.info.errorText !== "",
+        8000, "file audio play start",
+      );
+      if (started.media.events.some((e) => e.type === "error" || e.type === "play-rejected") || started.info.errorText !== "") {
+        throw new Error("file audio failed to start: " + JSON.stringify({ events: started.media.events, errorText: started.info.errorText }));
+      }
+      return await pollUntil(
+        async () => ({ media: await mediaSince(mark), info: await readInfo() }),
+        (v) => v.media.events.some((e) => e.type === "ended") && v.info.errorText === "",
+        timeout, "file audio ended",
+      );
     };
 
     const fetchGateState = async () => await evalPage(`(() => {
@@ -1258,36 +1390,37 @@ async function main() {
       return { detail: `stop during playback (before: audio=${stopBefore.audio}, hl=${JSON.stringify(stopBefore.hl)}); idle restored; highlights before=${beforeEpisodes.map((e) => `${e.start}-${e.end}`).join(" -> ")}; buffersAfterStop=0` };
     });
 
-    // ---- Prepare + Replay -------------------------------------------------------------
-    await runScenario("prepare_replay", "Prepared chapter replays without new engine calls", async () => {
+    // ---- Prepare + Play file ----------------------------------------------------------
+    await runScenario("prepare_replay", "Prepared file appears in Files and plays without new engine calls", async () => {
       await ensureReadTab();
       await setMode("live");
-      const chapterText = "Kapitel eins. Kapitel zwei.";
-      await setEditorText(chapterText, 0, 0);
+      const prepareText = "Kapitel eins. Kapitel zwei.";
+      await setEditorText(prepareText, 0, 0);
       await sleep(150);
       const mark = await marks();
       const prep = await prepareChapterViaButton();
       const prepTexts = prep.prepareTexts;
-      const readyVia = "new chapter item ready";
-      await sleep(120);
-      const prepCalls = await pollUntil(async () => await apiSince(mark),
-        (calls) => calls.some((c) => c.path === "/api/files"), 4000, "prepare refresh /api/files");
+      const prepCalls = await apiSince(mark);
+      expect(prepCalls.some((c) => c.path === "/api/files" && c.method === "GET" && c.token),
+        "prepare did not refresh /api/files with token header: " + JSON.stringify(prepCalls.map((c) => c.path)));
+      expect(/Kapitel eins/.test(prep.file.title || ""), "prepared file title missing text: " + JSON.stringify(prep.file.title));
       const replayEngineMark = engineMark();
-      await clickChapterReplay(prep.chapterId);
-      await waitPlaybackCycle(mark, 15000, { label: "replay", requireSpeakEnabled: false });
+      const mediaStart = await mediaMark();
+      await playFileViaFilesTab(prep.fileId);
+      const finished = await waitFileAudioFinished(mediaStart, 15000);
       const replayTexts = synthTextsSince(replayEngineMark);
-      const buffers = await buffersSince(mark.buffers);
-      const samples = await samplesSince(mark.samples);
-      const audio = audioSummary(buffers);
-      const episodes = highlightEpisodes(samples);
-      const expectedEps = [{ start: 0, end: 27, text: "Kapitel eins. Kapitel zwei." }];
-      expect(prepTexts.length >= 1, "prepare made no engine calls: " + JSON.stringify(prepTexts));
-      expect(replayTexts.length === 0, "replay called the engine: " + JSON.stringify(replayTexts));
-      expect(Math.abs(audio.nonzeroSeconds - 1.2) < 0.05, `replay nonzero audio: got ${audio.nonzeroSeconds.toFixed(3)} s, expected ~1.2 s (one whole paragraph)`);
-      expect(episodes.length === expectedEps.length && expectedEps.every((e, i) =>
-        episodes[i].start === e.start && episodes[i].end === e.end && episodes[i].text === e.text),
-        `replay highlights: got ${JSON.stringify(episodes.map((e) => [e.start, e.end, e.text]))}`);
-      return { detail: `readyVia=${readyVia}; prepareSegments=${JSON.stringify(prepTexts)}; replayEngineCalls=0; replayAudio=${audio.nonzeroSeconds.toFixed(2)}s; highlights=${episodes.map((e) => `${e.start}-${e.end}`).join(" -> ")}` };
+      const plays = finished.media.plays;
+      const events = finished.media.events;
+      const audioGet = (await apiSince(mark)).find((c) => c.path === "/api/files/audio");
+      expect(plays.some((p) => p.isBlob), "file play did not use a blob URL: " + JSON.stringify(plays));
+      expect(events.some((e) => e.type === "ended"), "file audio did not end: " + JSON.stringify(events));
+      expect(!events.some((e) => e.type === "error" || e.type === "play-rejected"), "file audio error events: " + JSON.stringify(events));
+      expect(finished.info.errorText === "", "file playback showed error banner: " + JSON.stringify(finished.info.errorText));
+      expect(audioGet && /[?&]id=/.test(audioGet.search || "") && !/token/i.test(audioGet.search || ""),
+        "file audio request wrong: " + JSON.stringify(audioGet));
+      expect(replayTexts.length === 0, "file playback called the engine: " + JSON.stringify(replayTexts));
+      expect(finished.media.revokedUrls.some((r) => r.url === plays[0].src), "file object URL was not revoked after playback");
+      return { detail: `preparedFile=${prep.fileId}; prepareSegments=${JSON.stringify(prepTexts)}; filePlayEngineCalls=0; mediaPlays=${plays.length}; mediaEnded=true; blobRevoked=true; errorBanner=none` };
     });
 
     // ---- Configured reading pauses (live) ----------------------------------------------
@@ -1317,8 +1450,8 @@ async function main() {
       return { detail: `inputs=${JSON.stringify(inputs.out)}; segments=${texts.length}; zeroRuns=${JSON.stringify(runLengths)}; zeroSeconds=${audio.zeroSeconds.toFixed(3)}; nonzero=${audio.nonzeroSeconds.toFixed(2)}s` };
     });
 
-    // ---- Cross-feature: replay prepared chapter with changed pauses -------------------
-    await runScenario("replay_changed_pauses", "Changed pauses apply on chapter replay without engine calls", async () => {
+    // ---- Cross-feature: Files playback with changed pauses ----------------------------
+    await runScenario("replay_changed_pauses", "Files playback uses stored WAV unaffected by changed pauses and without engine calls", async () => {
       await ensureReadTab();
       await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
@@ -1328,31 +1461,25 @@ async function main() {
       const prep = await prepareChapterViaButton();
       expectEqual(prep.prepareTexts, ["Dr. Meyer kommt. Dann geht er. Neue Zeile.", "Letzter Absatz."], "prepare paragraph segments");
       await setPauses({ sentence: 250, line: 100, paragraph: 200 });
-      await setEditorText(fixture, 0, 0); // cursor at 0 -> prepared chapter matches exactly
+      await setEditorText(fixture, 0, 0);
       await waitSpeakEnabled();
       const mark = await marks();
-      const em = engineMark();
-      await clickChapterReplay(prep.chapterId);
-      await waitPlaybackCycle(mark, 30000, { label: "replay changed pauses" });
-      await pollUntil(async () => readInfo(), (i) => i.audio === "idle" && i.hl === null && i.errorText === "", 1500, "changed-pauses replay cleared");
-      const buffers = await buffersSince(mark.buffers);
-      const samples = await samplesSince(mark.samples);
-      const audio = audioSummary(buffers);
-      const merged = mergeZeroRuns(buffers);
-      const runLengths = merged.runs.map((r) => r.len);
-      const replayEvents = eventsSince(em);
+      const mediaStart = await mediaMark();
+      const replayEngineMark = engineMark();
+      await playFileViaFilesTab(prep.fileId);
+      const finished = await waitFileAudioFinished(mediaStart, 30000);
+      const replayEvents = eventsSince(replayEngineMark);
       const replayTexts = replayEvents.filter((e) => e.type === "synthesize").map((e) => e.text);
       const replayLoads = replayEvents.filter((e) => e.type === "load").length;
-      const episodes = highlightEpisodes(samples);
-      const expectedEps = [[0, 42, "Dr. Meyer kommt. Dann geht er.\nNeue Zeile."], [46, 61, "Letzter Absatz."]];
-      expect(replayTexts.length === 0 && replayLoads === 0, `replay touched engine: synthesize=${JSON.stringify(replayTexts)} loads=${replayLoads}`);
-      expect(audio.zeroFrames === 4800, `replay inserted zero frames=${audio.zeroFrames}, expected 4800`);
-      expectEqual(runLengths, [4800], "replayed paragraph pause runs");
-      expect(Math.abs(audio.nonzeroSeconds - 2.4) < 0.05, `replay nonzero audio: ${audio.nonzeroSeconds.toFixed(3)} s, expected ~2.4 s`);
-      expect(episodes.length === expectedEps.length && expectedEps.every((e, i) =>
-        episodes[i].start === e[0] && episodes[i].end === e[1] && episodes[i].text === e[2]),
-        `replay highlights: got ${JSON.stringify(episodes.map((e) => [e.start, e.end, e.text]))}`);
-      return { detail: `chapter=${prep.chapterId}; prepareSegments=${JSON.stringify(prep.prepareTexts)}; replayEngineCalls=0; zeroRuns=${JSON.stringify(runLengths)}; zeroSeconds=${audio.zeroSeconds.toFixed(3)}; highlights=${episodes.map((e) => `${e.start}-${e.end}`).join(" -> ")}` };
+      const calls = await apiSince(mark);
+      const ended = finished.media.events.find((e) => e.type === "ended") || {};
+      expect(replayTexts.length === 0 && replayLoads === 0, `file playback touched engine: synthesize=${JSON.stringify(replayTexts)} loads=${replayLoads}`);
+      expect(!finished.media.events.some((e) => e.type === "error" || e.type === "play-rejected"), "file audio error events: " + JSON.stringify(finished.media.events));
+      expect(finished.info.errorText === "", "changed-pauses file playback error banner: " + JSON.stringify(finished.info.errorText));
+      expect(!calls.some((c) => c.path === "/api/replay"), "file playback called /api/replay");
+      expect(Number.isFinite(Number(ended.duration)) && Math.abs(Number(ended.duration) - 2.4) < 0.15,
+        `file audio duration=${ended.duration}, expected ~2.4 s from two stored segments`);
+      return { detail: `preparedFile=${prep.fileId}; prepareSegments=${JSON.stringify(prep.prepareTexts)}; filePlayEngineCalls=0; audioDuration=${Number(ended.duration).toFixed(2)}s; errorBanner=none` };
     });
 
     // ---- Cross-feature: Read from here after emoji synthesizes fresh suffix --------
@@ -1386,11 +1513,11 @@ async function main() {
       expect(episodes.length === 1 && episodes[0].start === 9 && episodes[0].end === 14 && episodes[0].text === "Echo.",
         `emoji fresh suffix highlight: got ${JSON.stringify(episodes.map((e) => [e.start, e.end, e.text]))}`);
       expect(editorValue === text, "editor text was changed: " + JSON.stringify(editorValue));
-      return { detail: `preparedChapter=${prep.chapterId}; prepareSegments=${JSON.stringify(prep.prepareTexts)}; cursorUtf16=${cursor}; freshSuffix=${JSON.stringify(freshTexts)}; highlight=${episodes.map((e) => `${e.start}-${e.end}`).join(",")} (${episodes[0].text}); audio=${audio.nonzeroSeconds.toFixed(2)}s` };
+      return { detail: `preparedFile=${prep.fileId}; prepareSegments=${JSON.stringify(prep.prepareTexts)}; cursorUtf16=${cursor}; freshSuffix=${JSON.stringify(freshTexts)}; highlight=${episodes.map((e) => `${e.start}-${e.end}`).join(",")} (${episodes[0].text}); audio=${audio.nonzeroSeconds.toFixed(2)}s` };
     });
 
-    // ---- Cross-feature: mid-sentence start with prepared chapter (fresh suffix) -------
-    await runScenario("start_mid_sentence_fresh", "Mid-sentence start synthesizes fresh suffix and preserves prepared chapter", async () => {
+    // ---- Cross-feature: mid-sentence start with prepared file (fresh suffix) ---------
+    await runScenario("start_mid_sentence_fresh", "Mid-sentence start synthesizes fresh suffix and keeps prepared file playable", async () => {
       await ensureReadTab();
       await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
@@ -1401,7 +1528,6 @@ async function main() {
       await waitSpeakEnabled();
       const prep = await prepareChapterViaButton();
       expectEqual(prep.prepareTexts, ["Alpha Beta. Gamma Delta."], "prepare paragraph segments");
-      const chaptersBefore = await evalPage(`Array.from(document.querySelectorAll('#chapterList .chapter-item')).map((el) => el.dataset.id || '').filter(Boolean)`);
       await setEditorText(text, cursor, cursor);
       await sleep(80);
       const mark = await marks();
@@ -1422,40 +1548,27 @@ async function main() {
         freshEps[i].start === e[0] && freshEps[i].end === e[1] && freshEps[i].text === e[2]),
         `fresh suffix highlights: got ${JSON.stringify(freshEps.map((e) => [e.start, e.end, e.text]))}`);
       expect(editorValue === text, "editor text was changed: " + JSON.stringify(editorValue));
-      const chaptersAfter = await evalPage(`Array.from(document.querySelectorAll('#chapterList .chapter-item')).map((el) => el.dataset.id || '').filter(Boolean)`);
-      expect(chaptersAfter.includes(prep.chapterId) && chaptersAfter.length === chaptersBefore.length,
-        `prepared chapter was not preserved: before=${JSON.stringify(chaptersBefore)} after=${JSON.stringify(chaptersAfter)}`);
 
-      // The preserved chapter still replays from its first stored segment with zero engine calls.
-      const picked = await evalPage(`(() => {
-        const id = ${JSON.stringify(prep.chapterId)};
-        const item = Array.from(document.querySelectorAll('#chapterList .chapter-item')).find((el) => (el.dataset.id || '') === id);
-        if (!item) return { ok: false, error: 'chapter item missing' };
-        const btn = Array.from(item.querySelectorAll('button')).find((b) => /replay|abspielen/i.test(b.textContent || ''));
-        if (!btn) return { ok: false, error: 'replay button missing' };
-        if (btn.disabled) return { ok: false, error: 'replay button disabled' };
-        window.__smoke.target = btn;
-        return { ok: true, text: (btn.textContent || '').trim() };
-      })()`);
-      expect(picked.ok, "could not select preserved chapter replay button: " + JSON.stringify(picked));
-      await sleep(50);
-      const replayRect = await evalPage("window.__smoke.targetRect()");
-      await dispatchClick(replayRect);
-      const replayMark = await marks();
+      // The prepared file stays in Files and plays without touching the engine.
+      const filesBeforePlay = (await apiFiles()).map((f) => f.id);
+      expect(filesBeforePlay.includes(prep.fileId), "prepared file missing from /api/files: " + JSON.stringify(filesBeforePlay));
+      const mediaStart = await mediaMark();
       const replayEngineMark = engineMark();
-      await waitPlaybackCycle(replayMark, 15000, { label: "preserved chapter replay", requireSpeakEnabled: false });
+      await playFileViaFilesTab(prep.fileId);
+      const finished = await waitFileAudioFinished(mediaStart, 15000);
       const replayEvents = eventsSince(replayEngineMark);
       const replayTexts = replayEvents.filter((e) => e.type === "synthesize").map((e) => e.text);
       const replayLoads = replayEvents.filter((e) => e.type === "load").length;
-      const replayAudio = audioSummary(await buffersSince(replayMark.buffers));
-      const replayEps = highlightEpisodes(await samplesSince(replayMark.samples));
-      const expectedReplay = [[0, 24, "Alpha Beta. Gamma Delta."]];
-      expect(replayTexts.length === 0 && replayLoads === 0, `preserved chapter replay touched engine: synthesize=${JSON.stringify(replayTexts)} loads=${replayLoads}`);
-      expect(Math.abs(replayAudio.nonzeroSeconds - 1.2) < 0.05, `preserved chapter audio: ${replayAudio.nonzeroSeconds.toFixed(3)} s, expected ~1.2 s`);
-      expect(replayEps.length === expectedReplay.length && expectedReplay.every((e, i) =>
-        replayEps[i].start === e[0] && replayEps[i].end === e[1] && replayEps[i].text === e[2]),
-        `preserved chapter highlights: got ${JSON.stringify(replayEps.map((e) => [e.start, e.end, e.text]))}`);
-      return { detail: `chapter=${prep.chapterId}; freshSuffix=${JSON.stringify(freshTexts)} highlights=${freshEps.map((e) => `${e.start}-${e.end}`).join(" -> ")} audio=${audio.nonzeroSeconds.toFixed(2)}s; preservedReplayEngineCalls=0 highlights=${replayEps.map((e) => `${e.start}-${e.end}`).join(" -> ")} audio=${replayAudio.nonzeroSeconds.toFixed(2)}s` };
+      const editorAfterFile = await evalPage("document.getElementById('textInput').value");
+      expect(replayTexts.length === 0 && replayLoads === 0, `prepared file playback touched engine: synthesize=${JSON.stringify(replayTexts)} loads=${replayLoads}`);
+      expect(finished.media.plays.some((p) => p.isBlob) && finished.media.events.some((e) => e.type === "ended"),
+        "prepared file did not play and end: " + JSON.stringify(finished.media));
+      expect(!finished.media.events.some((e) => e.type === "error" || e.type === "play-rejected"),
+        "prepared file audio errors: " + JSON.stringify(finished.media.events));
+      expect(finished.info.errorText === "", "prepared file playback error banner: " + JSON.stringify(finished.info.errorText));
+      expect(editorAfterFile === text, "editor text changed during file playback: " + JSON.stringify(editorAfterFile));
+      expect(finished.info.hl === null, "unexpected editor highlight during file playback: " + JSON.stringify(finished.info.hl));
+      return { detail: `preparedFile=${prep.fileId}; freshSuffix=${JSON.stringify(freshTexts)} highlights=${freshEps.map((e) => `${e.start}-${e.end}`).join(" -> ")} audio=${audio.nonzeroSeconds.toFixed(2)}s; filePlayEngineCalls=0 mediaEnded=true errorBanner=none` };
     });
 
     // ---- Cross-feature: Stop + immediate restart with delayed old audio/next ----------
@@ -1613,8 +1726,8 @@ async function main() {
       return { detail: `oldRequest=${oldSpeak.body.request_id}; stopScoped=${stopOld.body.request_id === oldSpeak.body.request_id}; staleStopNoop=${JSON.stringify(staleStop.payload)}; restartedSegments=${JSON.stringify(texts)}; audio=${audio.nonzeroSeconds.toFixed(2)}s; highlights=${episodes.map((e) => `${e.start}-${e.end}`).join(" -> ")}` };
     });
 
-    // ---- Regression 11/20: delayed /api/replay after Stop ------------------------------
-    await runScenario("stale_replay_stop", "Stop before a delayed /api/replay response ignores the stale replay", async () => {
+    // ---- Regression 11/20: leaving Files tab before delayed audio fetch --------------
+    await runScenario("stale_replay_stop", "Leaving Files tab before a delayed audio fetch ignores the stale file playback", async () => {
       await ensureReadTab();
       await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
@@ -1622,33 +1735,33 @@ async function main() {
       await setEditorText(text, 0, 0);
       await waitSpeakEnabled();
       const prep = await prepareChapterViaButton();
-      await setEditorText(text, 0, 0);
-      await waitSpeakEnabled();
-      expect(await holdResponse("/api/replay", "POST"), "replay response hold unavailable");
+      await clickSelector("#tabBtnFiles", { requireEnabled: false });
+      await waitFilesRow(prep.fileId);
+      await sleep(100);
+      const mediaStart = await mediaMark();
       const mark = await marks();
-      await clickChapterReplay(prep.chapterId);
-      await pollUntil(async () => ({ gate: await responseGateState(), info: await readInfo() }),
-        (v) => v.gate.held && v.gate.status >= 200 && v.info.stopDisabled === false, 8000, "delayed replay held + stop enabled");
+      expect(await holdResponse("/api/files/audio", "GET"), "audio response hold unavailable");
+      await clickFileAction(prep.fileId, "play");
+      await pollUntil(async () => ({ gate: await responseGateState(), calls: await apiSince(mark) }),
+        (v) => v.gate.held && v.gate.status >= 200, 8000, "delayed file audio response held");
       const calls = await apiSince(mark);
-      const replayCall = calls.find((c) => c.path === "/api/replay");
-      expect(replayCall && replayCall.body && /^[0-9a-f]{32}$/.test(replayCall.body.request_id),
-        "replay request_id invalid: " + JSON.stringify(replayCall));
-      await clickSelector(SELECTORS.stopBtn, { requireEnabled: true });
-      await pollUntil(async () => ({ info: await readInfo(), state: await apiState() }),
-        (v) => v.state.state === "idle" && v.info.audio === "idle" && v.info.stopDisabled === true,
-        8000, "idle after stopping delayed replay");
-      const stopCalls = (await apiSince(mark)).filter((c) => c.path === "/api/stop");
-      expect(stopCalls.some((c) => c.body && c.body.request_id === replayCall.body.request_id),
-        "replay stop not scoped to request_id: " + JSON.stringify(stopCalls));
-      const releaseMark = await marks();
-      expect(await releaseResponseHold(), "could not release held replay response");
-      await sleep(600);
-      const transitions = await transitionsSince(releaseMark);
-      expect(!transitions.some((t) => t.audio === "playing"),
-        "stale replay response started local playback after Stop: " + JSON.stringify(transitions));
-      expect(!(await apiSince(releaseMark)).some((c) => c.path === "/api/audio/next"),
-        "stale replay response fetched audio after Stop");
-      return { detail: `chapter=${prep.chapterId}; replayRequest=${replayCall.body.request_id}; stopScoped=true; staleReplayIgnored=true` };
+      const audioGet = calls.find((c) => c.path === "/api/files/audio");
+      expect(audioGet && audioGet.method === "GET" && audioGet.token
+        && new RegExp("[?&]id=" + encodeURIComponent(prep.fileId) + "(?:&|$)").test(audioGet.search || "")
+        && !/token/i.test(audioGet.search || "") && !/download=1/.test(audioGet.search || ""),
+        "file audio request invalid: " + JSON.stringify(audioGet));
+      await clickSelector("#tabBtnRead", { requireEnabled: false });
+      await sleep(120);
+      const releaseMark = await mediaMark();
+      expect(await releaseResponseHold(), "could not release held file audio response");
+      await sleep(650);
+      const mediaAfter = await mediaSince(releaseMark);
+      const infoAfter = await pollUntil(async () => ({ info: await readInfo(), state: await apiState() }),
+        (v) => v.state.state === "idle" && v.info.errorText === "", 3000, "idle after stale file audio");
+      expect(mediaAfter.plays.length === 0, "stale file audio started playback after leaving Files tab: " + JSON.stringify(mediaAfter.plays));
+      expect(mediaAfter.blobUrls.length === 0, "stale file audio created an object URL after leaving Files tab: " + JSON.stringify(mediaAfter.blobUrls));
+      expect(infoAfter.info.errorText === "", "stale file audio showed error banner: " + JSON.stringify(infoAfter.info.errorText));
+      return { detail: `file=${prep.fileId}; audioGetSearch="${audioGet.search}"; staleFileResponseIgnored=true; mediaPlaysAfterLeave=0; blobUrlsAfterLeave=0` };
     });
 
     // ---- Regression 11/12: unrelated tab pagehide + manual global stop ------------------
@@ -1772,12 +1885,13 @@ async function main() {
       const hbMark = await marks();
       await clickSelector("#prepareBtn", { requireEnabled: true, timeout: 8000 });
       await pollUntil(async () => ({ info: await readInfo(), state: await apiState() }),
-        (v) => v.state.state === "loading" && v.info.chapterItems.some((c) => c.state === "queued" || c.state === "rendering"),
+        (v) => v.state.state === "loading" && (/vorber|prepar/i.test(v.info.statusText) || /vorber|prepar/i.test(v.info.prepareText)),
         8000, "long prepare rendering");
       await pollUntil(async () => ({ calls: await apiSince(hbMark), state: await apiState() }),
         (v) => v.calls.some((c) => c.path === "/api/chapters"), 9000, "heartbeat GET /api/chapters during prepare");
-      await pollUntil(async () => ({ info: await readInfo(), state: await apiState() }),
-        (v) => v.state.state === "idle" && v.info.errorText === "", 25000, "heartbeat prepare completed");
+      const doneInfo = await pollUntil(async () => ({ info: await readInfo(), state: await apiState(), files: await apiFiles() }),
+        (v) => v.state.state === "idle" && v.info.errorText === "" && v.files.length >= 1,
+        30000, "heartbeat prepare completed");
       const hbCalls = await apiSince(hbMark);
       const prepareCall = hbCalls.find((c) => c.path === "/api/prepare");
       expect(prepareCall && prepareCall.body && /^[0-9a-f]{32}$/.test(prepareCall.body.request_id),
@@ -1785,14 +1899,17 @@ async function main() {
       expect(/^[0-9a-f]{32}$/.test(prepareCall.session || ""), "prepare session header invalid");
       const heartbeatChapters = hbCalls.filter((c) => c.path === "/api/chapters").length;
       expect(heartbeatChapters >= 1, "no heartbeat GET /api/chapters while own prepare was active");
+      expect(doneInfo.files.some((f) => /^Satz 1 für den Herzschlag\./.test(f.title || "")),
+        "first prepared file missing after heartbeat prepare: " + JSON.stringify(doneInfo.files.map((f) => f.title)));
 
+      const filesBeforeCancel = (await apiFiles()).map((f) => f.id).sort();
       const reloadText = Array.from({ length: 70 }, (_, i) => `Neu ${i + 1} im Abbruchkapitel.`).join(" ");
       await setEditorText(reloadText, 0, 0);
       await waitSpeakEnabled();
       const reloadMark = await marks();
       await clickSelector("#prepareBtn", { requireEnabled: true, timeout: 8000 });
       await pollUntil(async () => ({ info: await readInfo(), state: await apiState() }),
-        (v) => v.state.state === "loading" && v.info.chapterItems.some((c) => c.state === "queued" || c.state === "rendering"),
+        (v) => v.state.state === "loading" && (/vorber|prepar/i.test(v.info.statusText) || /vorber|prepar/i.test(v.info.prepareText)),
         8000, "second long prepare rendering");
       const reloadCalls = await apiSince(reloadMark);
       const cancelCall = reloadCalls.find((c) => c.path === "/api/prepare");
@@ -1811,13 +1928,23 @@ async function main() {
       const stateAfter = await apiState();
       expect(stateAfter.state === "idle" && infoAfter.errorText === "",
         "reload during prepare left server busy: " + JSON.stringify({ state: stateAfter.state, error: infoAfter.errorText }));
-      expectEqual(infoAfter.chapterItems || [], [], "new tab chapter list after reload");
+      const filesAfterList = await apiFiles();
+      const filesAfter = filesAfterList.map((f) => f.id).sort();
+      expectEqual(filesAfter, filesBeforeCancel, "cancelled prepare left new files behind");
+      const afterTitles = filesAfterList.map((f) => f.title || "");
+      expect(!afterTitles.some((title) => /^Neu 1 im Abbruchkapitel\./.test(title)),
+        "cancelled prepare persisted its text: " + JSON.stringify(afterTitles));
+      await clickSelector("#tabBtnFiles", { requireEnabled: false });
+      const uiFiles = await pollUntil(
+        () => evalPage(`Array.from(document.querySelectorAll('#fileList .file-item')).map((el) => ({ id: el.dataset.id || '', title: ((el.querySelector('.file-title') || {}).textContent || '') }))`),
+        (rows) => rows.length === filesAfter.length && !rows.some((r) => /^Neu 1 im Abbruchkapitel\./.test(r.title)),
+        5000, "files tab after reload excludes cancelled prepare");
       expect(reloadMs < 5000, `reload during prepare took ${reloadMs} ms; orphan prepare not cancelled promptly`);
-      return { detail: `heartbeatPrepare=${prepareCall.body.request_id}; heartbeatChaptersGETs=${heartbeatChapters}; reloadCancel=${cancelCall.body.request_id}; reloadIdleMs=${reloadMs}` };
+      return { detail: `heartbeatPrepare=${prepareCall.body.request_id}; heartbeatChaptersGETs=${heartbeatChapters}; reloadCancel=${cancelCall.body.request_id}; reloadIdleMs=${reloadMs}; filesAfterReload=${filesAfter.length} (no cancelled file); uiFiles=${uiFiles.length}` };
     });
 
-    // ---- Prepared text: manual replay only; Read aloud always synthesizes live ------
-    await runScenario("prepared_chapter_manual_replay_only", "Prepared text replays manually; Read aloud always synthesizes live without compatibility checks", async () => {
+    // ---- Prepared file: manual Files playback; Read aloud always synthesizes live --
+    await runScenario("prepared_chapter_manual_replay_only", "Prepared file plays from Files tab without engine calls; Read aloud synthesizes live", async () => {
       await ensureReadTab();
       await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
@@ -1825,35 +1952,79 @@ async function main() {
       await setEditorText(text, 0, 0);
       await waitSpeakEnabled();
       const prep = await prepareChapterViaButton();
-      const chapterId = prep.chapterId;
+      const fileId = prep.fileId;
       await setEditorText(text, 0, 0);
       await waitSpeakEnabled();
       let mark = await marks();
+      const mediaStart = await mediaMark();
       let em = engineMark();
-      await clickChapterReplay(chapterId);
-      await waitPlaybackCycle(mark, 15000, { label: "manual chapter replay", requireSpeakEnabled: false });
+      await playFileViaFilesTab(fileId);
+      const fileFinished = await waitFileAudioFinished(mediaStart, 15000);
       let calls = await apiSince(mark);
-      expect(!calls.some((c) => c.path === "/api/chapter-compatible"), "manual replay called compatibility check");
-      const replayReq = calls.find((c) => c.path === "/api/replay");
-      expect(replayReq && replayReq.body && /^[0-9a-f]{32}$/.test(replayReq.body.request_id),
-        "replay request_id invalid: " + JSON.stringify(replayReq));
-      expectEqual(synthTextsSince(em), [], "manual replay called the engine");
-      let audio = audioSummary(await buffersSince(mark.buffers));
-      expect(Math.abs(audio.nonzeroSeconds - 1.2) < 0.05, `manual replay audio=${audio.nonzeroSeconds.toFixed(3)}, expected ~1.2 (one whole paragraph)`);
+      expect(!calls.some((c) => c.path === "/api/chapter-compatible"), "file playback called compatibility check");
+      expect(!calls.some((c) => c.path === "/api/replay"), "file playback called /api/replay");
+      expect(!fileFinished.media.events.some((e) => e.type === "error" || e.type === "play-rejected"),
+        "file playback audio errors: " + JSON.stringify(fileFinished.media.events));
+      expect(fileFinished.media.plays.some((p) => p.isBlob) && fileFinished.media.events.some((e) => e.type === "ended"),
+        "file playback did not play/end: " + JSON.stringify(fileFinished.media));
+      expect(fileFinished.info.errorText === "", "file playback error banner: " + JSON.stringify(fileFinished.info.errorText));
+      expectEqual(synthTextsSince(em), [], "file playback called the engine");
+      expect(!calls.some((c) => c.path === "/api/files/audio" && /download=1/.test(c.search || "")),
+        "file playback requested download=1");
 
-      // Read aloud no longer auto-replays a prepared chapter: live synthesis, no compatibility check.
+      // Read aloud still synthesizes live instead of replaying a prepared file.
+      await ensureReadTab();
+      await setEditorText(text, 0, 0);
+      await waitSpeakEnabled();
       mark = await marks();
       em = engineMark();
       await clickSelector(SELECTORS.speakBtn, { requireEnabled: true });
-      await waitPlaybackCycle(mark, 15000, { label: "live Read aloud with prepared chapter" });
+      await waitPlaybackCycle(mark, 15000, { label: "live Read aloud with prepared file" });
       calls = await apiSince(mark);
-      expect(!calls.some((c) => c.path === "/api/replay"), "Read aloud auto-replayed a prepared chapter");
+      expect(!calls.some((c) => c.path === "/api/replay"), "Read aloud auto-replayed a prepared file");
       expect(!calls.some((c) => c.path === "/api/chapter-compatible"), "Read aloud called compatibility check");
       expect(calls.some((c) => c.path === "/api/speak"), "Read aloud did not call /api/speak");
       expectEqual(synthTextsSince(em), ["Kompatibel eins.", "Kompatibel zwei."], "live Read aloud segments");
-      audio = audioSummary(await buffersSince(mark.buffers));
+      const audio = audioSummary(await buffersSince(mark.buffers));
       expect(Math.abs(audio.nonzeroSeconds - 2.4) < 0.05, `live Read aloud audio=${audio.nonzeroSeconds.toFixed(3)}, expected ~2.4`);
-      return { detail: `chapter=${chapterId}; manualReplayRequest=${replayReq.body.request_id}; manualReplayEngineCalls=0; readAloudLiveSegments=2; compatibilityCalls=0` };
+      return { detail: `preparedFile=${fileId}; filePlayEngineCalls=0; fileAudioEnded=true; readAloudLiveSegments=2; compatibilityCalls=0` };
+    });
+
+    // ---- Real Blob WAV playback under CSP ---------------------------------------------
+    await runScenario("files_play_real_wav", "Files tab plays a real prepared WAV blob under CSP without errors", async () => {
+      await ensureReadTab();
+      await setMode("live");
+      await setPauses({ sentence: 0, line: 0, paragraph: 0 });
+      const text = "Datei eins. Datei zwei.";
+      await setEditorText(text, 0, 0);
+      await waitSpeakEnabled();
+      const prep = await prepareChapterViaButton();
+      expectEqual(prep.prepareTexts, ["Datei eins. Datei zwei."], "prepare segments for real WAV");
+      const mediaStart = await mediaMark();
+      const mark = await marks();
+      const em = engineMark();
+      await playFileViaFilesTab(prep.fileId);
+      const finished = await waitFileAudioFinished(mediaStart, 20000);
+      const plays = finished.media.plays;
+      const events = finished.media.events;
+      const audioGet = (await apiSince(mark)).find((c) => c.path === "/api/files/audio");
+      const ended = events.find((e) => e.type === "ended") || {};
+      expect(plays.some((p) => p.isBlob), "real WAV did not play via blob URL: " + JSON.stringify(plays));
+      expect(events.some((e) => e.type === "playing") && events.some((e) => e.type === "ended"),
+        "real WAV did not emit playing/ended: " + JSON.stringify(events));
+      expect(!events.some((e) => e.type === "error" || e.type === "play-rejected"),
+        "real WAV playback error under CSP: " + JSON.stringify(events));
+      expect(finished.info.errorText === "", "real WAV playback showed error banner: " + JSON.stringify(finished.info.errorText));
+      expect(Number.isFinite(Number(ended.duration)) && Number(ended.duration) > 1.0,
+        "real WAV duration invalid: " + JSON.stringify(ended));
+      expect(audioGet && audioGet.token && !/token/i.test(audioGet.search || ""),
+        "real WAV fetch missing header token or leaked token into URL: " + JSON.stringify(audioGet));
+      expect(audioGet && new RegExp("[?&]id=" + encodeURIComponent(prep.fileId) + "(?:&|$)").test(audioGet.search || "")
+        && !/download=1/.test(audioGet.search || ""),
+        "real WAV fetch URL wrong: " + JSON.stringify(audioGet));
+      expect(finished.media.revokedUrls.some((r) => r.url === plays[0].src), "real WAV object URL was not revoked after ended");
+      expectEqual(synthTextsSince(em), [], "real WAV playback called the engine");
+      return { detail: `file=${prep.fileId}; title="${prep.file.title}"; blobPlay=true; playing/ended observed; duration=${Number(ended.duration).toFixed(2)}s; errorBanner=none; blobRevoked=true; search="${audioGet.search}"` };
     });
 
     // ---- Mode switch + files tab (mocked API) -----------------------------------------
@@ -2003,7 +2174,8 @@ async function main() {
         return {
           speak: aria('speakBtn'), speakText: text('speakBtn'), speakHere: text('speakHereBtn'),
           pause: aria('pauseBtn'), stop: aria('stopBtn'),
-          prepare: text('prepareBtn'), pauseSummary: text('pauseSummary'), chapterTitle: text('chapterCard'),
+          prepare: text('prepareBtn'), pauseSummary: text('pauseSummary'),
+          advancedTitle: (() => { const s = document.querySelector('#advancedPanel summary'); return s ? (s.textContent || '').replace(/\\s+/g, ' ').trim() : ''; })(),
           sentence: label('pauseSentence'), line: label('pauseLine'), paragraph: label('pauseParagraph'),
           modeLabel: text('modeToggleLabel'), modeAria: aria('modeToggle'),
           modeTitle: modeToggle ? (modeToggle.title || '') : '', filesTab: text('tabBtnFiles'),
@@ -2018,7 +2190,7 @@ async function main() {
         "German mode switch labels missing: " + JSON.stringify(labels));
       expect(/Dateien/.test(labels.filesTab), "German files tab label missing: " + JSON.stringify(labels.filesTab));
       expect(/Pausen:/.test(labels.pauseSummary), "German pause summary missing: " + JSON.stringify(labels.pauseSummary));
-      expect(/Hörbuch-Kapitel|Hörbuch/.test(labels.chapterTitle), "German chapter title missing: " + JSON.stringify(labels.chapterTitle.slice(0, 80)));
+      expect(/Erweiterte Stimm-Einstellungen/.test(labels.advancedTitle), "German advanced settings title missing: " + JSON.stringify(labels.advancedTitle));
 
       await clickSelector("#tabBtnRead", { requireEnabled: false });
       await sleep(150);

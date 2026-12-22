@@ -989,7 +989,7 @@ class OmniVoiceGenerationTests(unittest.TestCase):
         self.adapter._server_backend = "cuda"
         self.adapter._server_confirmed_backend = "cuda"
 
-    def test_server_uses_preset_seed_by_default_and_override(self) -> None:
+    def test_server_uses_random_seed_by_default_and_override(self) -> None:
         self._use_server()
         payloads: list[dict] = []
 
@@ -997,7 +997,9 @@ class OmniVoiceGenerationTests(unittest.TestCase):
             payloads.append(dict(payload))
             return _wav_bytes()
 
-        with mock.patch.object(self.adapter, "_server_request", side_effect=fake_request):
+        with mock.patch("engines.omnivoice_adapter.secrets") as fake_secrets, \
+                mock.patch.object(self.adapter, "_server_request", side_effect=fake_request):
+            fake_secrets.randbelow.side_effect = [101, 202]
             chunks = list(self.adapter.synthesize_stream("Hallo.", self.voice, threading.Event()))
             self.assertTrue(chunks)
             list(self.adapter.synthesize_stream("Hallo.", self.voice, threading.Event(), generation={}))
@@ -1007,24 +1009,33 @@ class OmniVoiceGenerationTests(unittest.TestCase):
             list(self.adapter.synthesize_stream(
                 "Hallo.", self.voice, threading.Event(), generation={"seed": 0}
             ))
-        self.assertEqual([p["seed"] for p in payloads], [1101, 1101, 777, 0])
+        self.assertEqual([p["seed"] for p in payloads], [101, 202, 777, 0])
+        self.assertEqual(fake_secrets.randbelow.call_args_list, [
+            mock.call(generation.SEED_MAX + 1), mock.call(generation.SEED_MAX + 1),
+        ])
         self.assertEqual(payloads[0]["language"], "German")
         self.assertEqual(payloads[0]["response_format"], "wav")
 
-    def test_cli_uses_override_seed(self) -> None:
+    def test_cli_uses_random_seed_by_default_and_override(self) -> None:
         argv_seen: list[list[str]] = []
 
         def fake_run_once(argv, text, cancel, cpu):
             argv_seen.append(list(argv))
             return iter([AudioChunk(pcm=b"\x01\x02" * 10, sample_rate=24000)])
 
-        with mock.patch.object(self.adapter, "_run_once", side_effect=fake_run_once):
+        with mock.patch("engines.omnivoice_adapter.secrets") as fake_secrets, \
+                mock.patch.object(self.adapter, "_run_once", side_effect=fake_run_once):
+            fake_secrets.randbelow.side_effect = [303]
             list(self.adapter.synthesize_stream("Hallo.", self.voice, threading.Event()))
             list(self.adapter.synthesize_stream(
                 "Hallo.", self.voice, threading.Event(), generation={"seed": 777}
             ))
-        self.assertEqual(argv_seen[0][argv_seen[0].index("--seed") + 1], "1101")
-        self.assertEqual(argv_seen[1][argv_seen[1].index("--seed") + 1], "777")
+            list(self.adapter.synthesize_stream(
+                "Hallo.", self.voice, threading.Event(), generation={"seed": 0}
+            ))
+        seeds = [argv[argv.index("--seed") + 1] for argv in argv_seen]
+        self.assertEqual(seeds, ["303", "777", "0"])
+        self.assertEqual(fake_secrets.randbelow.call_args_list, [mock.call(generation.SEED_MAX + 1)])
 
     def test_invalid_generation_rejected_before_request(self) -> None:
         self._use_server()

@@ -34,6 +34,7 @@ from core import playback as playback_mod  # noqa: E402
 from core import pronunciation  # noqa: E402
 from core import settings as settings_mod  # noqa: E402
 from engines.base import AudioChunk, LoadCancelled, Voice  # noqa: E402
+from model_manager.manager import ModelManager  # noqa: E402
 from version import VERSION  # noqa: E402
 from web.server import RequestHandler, create_server  # noqa: E402
 from web.service import BOOT_ID, ApiError, AppService  # noqa: E402
@@ -165,6 +166,7 @@ class WebApiTests(unittest.TestCase):
         self.assertNotIn("https://", html.replace('href="https://github.com/truekry/RealTTS-Portable"', ""))
         csp = headers.get("Content-Security-Policy", "")
         self.assertIn("default-src 'self'", csp)
+        self.assertIn("media-src 'self' blob:", csp)
         self.assertIn("script-src 'self'", csp)
 
     def test_static_assets_are_local_and_typed(self) -> None:
@@ -1591,6 +1593,95 @@ class ImportCloneOmniVoiceTests(unittest.TestCase):
         with self.assertRaises(ApiError) as ctx:
             self.service.import_clone([])
         self.assertIn("Stimmendatei", ctx.exception.message)
+
+
+class StartupActivationTests(unittest.TestCase):
+    MODEL_ID = "piper-de-kerstin-medium"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self._patches = _isolated_voice_patches(self.root)
+        self._patches += [
+            mock.patch("web.service.create_engine", side_effect=lambda model: _FakeEngine(model)),
+            mock.patch("core.playback.create_engine", side_effect=lambda model: _FakeEngine(model)),
+        ]
+        for patch in self._patches:
+            patch.start()
+        self.addCleanup(lambda: [patch.stop() for patch in reversed(self._patches)])
+        _FakeEngine.load_started = threading.Event()
+        _FakeEngine.load_gate = None
+        _FakeEngine.chunk_count = 4
+        _FakeEngine.delay = 0.0
+        _FakeEngine.synthesize_calls = 0
+
+    def _install_patch(self, *installed_ids: str):
+        original = ModelManager.status
+        wanted = set(installed_ids)
+
+        def fake_status(manager, model_id: str) -> dict:
+            result = dict(original(manager, model_id))
+            if model_id in wanted:
+                result.update(installed=True, have=result["total"],
+                              complete_files=result["file_count"], part_files=0)
+            return result
+
+        return mock.patch.object(ModelManager, "status", fake_status)
+
+    def test_fresh_start_without_saved_choice_stays_inactive(self) -> None:
+        with self._install_patch(self.MODEL_ID), \
+                mock.patch("core.playback.PlaybackController.preload") as preload:
+            service = AppService()
+            self.addCleanup(service.shutdown)
+            snap = service.snapshot()
+        self.assertIsNone(snap["active_model"])
+        self.assertIsNone(snap["loaded_model"])
+        self.assertIsNone(service.active_model_id)
+        self.assertIsNone(service.playback.loaded_model_id())
+        self.assertIsNone(service.settings.get("active_model"))
+        preload.assert_not_called()
+        self.assertFalse(_FakeEngine.load_started.is_set())
+
+    def test_saved_installed_active_model_loads_only_on_speak(self) -> None:
+        (self.root / "config").mkdir(parents=True, exist_ok=True)
+        (self.root / "config" / "settings.json").write_text(
+            json.dumps({"active_model": self.MODEL_ID}), encoding="utf-8",
+        )
+        with self._install_patch(self.MODEL_ID):
+            with mock.patch("core.playback.PlaybackController.preload") as preload:
+                service = AppService()
+                self.addCleanup(service.shutdown)
+                snap = service.snapshot()
+            self.assertEqual(snap["active_model"], self.MODEL_ID)
+            self.assertIsNone(snap["loaded_model"])
+            self.assertEqual(service.settings.get("active_model"), self.MODEL_ID)
+            preload.assert_not_called()
+            self.assertFalse(_FakeEngine.load_started.is_set())
+            service.speak("Hallo Welt.")
+            deadline = time.time() + 5.0
+            while time.time() < deadline and service.playback.loaded_model_id() != self.MODEL_ID:
+                time.sleep(0.02)
+            self.assertEqual(service.playback.loaded_model_id(), self.MODEL_ID)
+            self.assertTrue(_FakeEngine.load_started.is_set())
+            service.playback.stop()
+
+    def test_download_finish_does_not_auto_activate(self) -> None:
+        with self._install_patch(self.MODEL_ID), \
+                mock.patch("core.playback.PlaybackController.preload") as preload:
+            service = AppService()
+            self.addCleanup(service.shutdown)
+            self.assertIsNone(service.active_model_id)
+            service._on_download_finished(self.MODEL_ID)
+            snap = service.snapshot()
+            self.assertIsNone(snap["task"])
+            self.assertIn("installiert", snap["status_message"])
+        self.assertIsNone(service.active_model_id)
+        self.assertIsNone(snap["active_model"])
+        self.assertIsNone(snap["loaded_model"])
+        self.assertIsNone(service.settings.get("active_model"))
+        preload.assert_not_called()
+        self.assertFalse(_FakeEngine.load_started.is_set())
 
 
 class ActivationRollbackTests(unittest.TestCase):

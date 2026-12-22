@@ -258,6 +258,11 @@ def _prepare_app(root: Path, events_path: Path):
 
     import engines.registry as registry  # noqa: PLC0415
 
+    # Saved installed choice stays active on boot without preloading; playback loads lazily.
+    (root / "config" / "settings.json").write_text(
+        json.dumps({"active_model": FAKE_MODEL_ID}), encoding="utf-8",
+    )
+
     FakeEngine, events = _make_fake_engine(events_path)
 
     def fake_create_engine(model: dict):

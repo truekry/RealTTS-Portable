@@ -1267,6 +1267,23 @@ test("static UI exposes icon transport, mode switch and files tab without audiob
   const app = fs.readFileSync(path.join(dir, "app.js"), "utf8");
   const css = fs.readFileSync(path.join(dir, "styles.css"), "utf8");
 
+  for (const selector of ["chapterCard", "chapterList", "chapterOffer", "chapterStatus"]) {
+    assert.equal(html.includes(selector), false, `index.html still contains ${selector}`);
+    assert.equal(app.includes(selector), false, `app.js still contains ${selector}`);
+  }
+  assert.equal(css.includes(".chapter-card"), false);
+
+  const readStart = html.indexOf('id="tab-read"');
+  const voicesStart = html.indexOf('id="tab-voices"');
+  const settingsStart = html.indexOf('id="tab-settings"');
+  const advancedIndex = html.indexOf('id="advancedPanel"');
+  assert.ok(readStart > 0 && voicesStart > readStart && settingsStart > voicesStart && advancedIndex > settingsStart,
+    "advancedPanel must live inside #tab-settings after #tab-read");
+  assert.equal(html.slice(readStart, voicesStart).includes("advancedPanel"), false,
+    "advancedPanel must not remain in the Read tab");
+  assert.ok(html.slice(settingsStart).includes('id="advancedPanel"'),
+    "advancedPanel missing from the Settings tab");
+
   assert.equal(html.includes("modeSelect"), false);
   assert.equal(app.includes("modeSelect"), false);
   assert.equal(app.includes("audiobook"), false);
@@ -1294,9 +1311,18 @@ test("static UI exposes icon transport, mode switch and files tab without audiob
 
   for (const key of ["nav.files", "files.title", "files.hint", "files.empty", "files.loading",
     "files.play", "files.download", "files.delete", "files.deleteConfirm", "files.deleted", "files.error",
-    "mode.liveShort", "mode.balancedShort"]) {
+    "mode.liveShort", "mode.balancedShort", "advanced.title", "advanced.seedRange"]) {
     assert.ok(app.includes(`"${key}"`), `missing i18n key ${key}`);
   }
+  assert.ok(app.includes('"advanced.seedPlaceholder": "Random (each generation)"'));
+  assert.ok(app.includes('"advanced.seedEffectiveDefault": "Effective: random per generation"'));
+  assert.ok(app.includes('"advanced.hint": "Only options verified for the active model and backend are shown. Leave the seed empty to use a random seed for each generation; enter an integer to send a fixed seed."'));
+  assert.ok(app.includes('"advanced.seedPlaceholder": "Zufällig (jede Generierung)"'));
+  assert.ok(app.includes('"advanced.seedEffectiveDefault": "Wirksam: zufällig pro Generierung"'));
+  assert.ok(app.includes('"advanced.hint": "Es werden nur geprüfte Optionen für das aktive Modell und Backend angezeigt. Seed leer lassen für einen zufälligen Seed bei jeder Generierung; eine Ganzzahl setzt einen festen Seed."'));
+  assert.equal(app.includes('"advanced.seedPlaceholder": "Engine default"'), false);
+  assert.equal(app.includes('"advanced.seedEffectiveDefault": "Effective: engine default"'), false);
+  assert.ok(app.includes('"chapter.prepare"') && app.includes('"chapter.preparing"'));
   assert.ok(app.includes('data-i18n-aria-label'));
   assert.ok(app.includes("/api/files"));
   assert.ok(app.includes("/api/files/audio"));

@@ -264,7 +264,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         .replace("__APP_MODE__", page_mode)
                         .replace("__APP_VERSION__", VERSION))
                 self._send(200, html.encode("utf-8"), "text/html; charset=utf-8", extra={
-                    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
                     "X-Frame-Options": "DENY",
                 })
                 return

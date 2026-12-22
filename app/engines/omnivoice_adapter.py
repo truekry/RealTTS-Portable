@@ -5,7 +5,7 @@ so sentence segments synthesize without a model reload between them. Falls back 
 backend chain (and to the per-segment ``omnivoice-tts`` CLI when the server binary is
 missing) without retrying a backend that failed already in this session. Supports voice
 cloning from a reference clip (transcript required) and voice-design presets (fixed taxonomy
-tags + deterministic seed). Output: 24 kHz mono s16le.
+tags; random seed per synthesis unless overridden). Output: 24 kHz mono s16le.
 
 Backend selection (``REALTTS_OMNIVOICE_BACKEND``):
 - ``auto`` (default): CUDA -> Vulkan; CUDA is selected only after the verified external plugin
@@ -27,6 +27,7 @@ import logging
 import os
 import queue
 import re
+import secrets
 import socket
 import subprocess
 import tempfile
@@ -1172,7 +1173,8 @@ class OmniVoiceAdapter(TTSEngine):
             )
         if voice.ref_audio and not Path(voice.ref_audio).is_file():
             raise EngineError("Die Referenz-Audiodatei der gewählten Stimme fehlt.")
-        seed = seed_override if seed_override is not None else self._seed_for(voice)
+        seed = (seed_override if seed_override is not None
+                else secrets.randbelow(generation_options.SEED_MAX + 1))
         self._check_dead_server()
         self._ensure_server(cancel)
         if cancel.is_set():
@@ -1403,13 +1405,6 @@ class OmniVoiceAdapter(TTSEngine):
                     path.unlink(missing_ok=True)
                 except OSError:
                     pass
-
-    def _seed_for(self, voice: Voice) -> int:
-        if voice.ref_audio or not voice.id.startswith("preset:"):
-            return max(1, int.from_bytes(hashlib.sha256(voice.id.encode("utf-8")).digest()[:4], "big") & 0x7FFFFFFF)
-        preset_id = voice.id.split(":")[1] if voice.id.startswith("preset:") else ""
-        preset = next((p for p in self._presets if str(p.get("id")) == preset_id), None)
-        return max(1, int(preset.get("seed", 4242)) if preset else 4242)
 
     def _synthesize_via_server(self, text: str, voice: Voice, language: str, seed: int,
                                cancel: threading.Event) -> Iterator[AudioChunk]:

@@ -197,21 +197,6 @@
                 </div>
               </div>
 
-              <div class="card chapter-card" id="chapterCard">
-                <div class="studio-subhead">
-                  <div>
-                    <h2 data-i18n="chapter.title">Audiobook chapters</h2>
-                    <p class="small muted" data-i18n="chapter.hint">Prepare the current text once for lossless replay without loading the model again. Chapter snapshots stay in this tab only.</p>
-                  </div>
-                </div>
-                <p id="chapterStatus" class="small muted" role="status" aria-live="polite"></p>
-                <div id="chapterOffer" class="chapter-offer" hidden>
-                  <span id="chapterOfferText" class="small"></span>
-                  <button id="chapterOfferPrepareBtn" class="btn small" type="button" data-i18n="chapter.prepare">Prepare text</button>
-                </div>
-                <div id="chapterList" class="chapter-list"></div>
-              </div>
-
               <div class="card options-card">
                 <div class="options-grid">
                   <div class="field" id="languageField">
@@ -233,15 +218,6 @@
                     </div>
                   </div>
                 </div>
-                <details id="advancedPanel" class="advanced-panel" hidden>
-                  <summary data-i18n="advanced.title">Advanced voice settings</summary>
-                  <div id="advancedControls" class="advanced-controls"></div>
-                  <p id="advancedEffective" class="small muted" aria-live="polite"></p>
-                  <div class="advanced-actions">
-                    <button id="advancedResetBtn" class="btn small ghost" type="button" data-i18n="advanced.reset">Reset</button>
-                  </div>
-                  <p class="small muted" data-i18n="advanced.hint">Only options verified for the active model and backend are shown. Unset values keep the engine defaults.</p>
-                </details>
                 <div id="cliStatus" class="cli-status" role="status" aria-live="polite">
                   <span class="cli-prompt" aria-hidden="true">&gt;</span>
                   <span id="cliStatusText" class="cli-status-text"></span>
@@ -450,6 +426,15 @@
                 <input id="bufferSlider" type="range" min="4" max="12" step="1" value="4" aria-label="Buffer size">
                 <p class="small muted" data-i18n="settings.bufferSizeHint">Prebuffer/lead time from 4 to 12 seconds; only active when the playback buffer is enabled.</p>
               </div>
+              <details id="advancedPanel" class="advanced-panel" hidden>
+                <summary data-i18n="advanced.title">Advanced voice settings</summary>
+                <div id="advancedControls" class="advanced-controls"></div>
+                <p id="advancedEffective" class="small muted" aria-live="polite"></p>
+                <div class="advanced-actions">
+                  <button id="advancedResetBtn" class="btn small ghost" type="button" data-i18n="advanced.reset">Reset</button>
+                </div>
+                <p class="small muted" data-i18n="advanced.hint">Only options verified for the active model and backend are shown. Leave the seed empty for a random seed on each generation; enter an integer to send a fixed seed.</p>
+              </details>
               <section class="pause-settings" aria-labelledby="pauseHeading">
                 <div class="studio-subhead">
                   <h3 id="pauseHeading" data-i18n="settings.pauses">Reading pauses</h3>
