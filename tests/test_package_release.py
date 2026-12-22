@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import sys
 import tempfile
@@ -17,10 +18,34 @@ if str(ROOT) not in sys.path:
 
 import package_release  # noqa: E402
 
+QWEN_BUNDLE_FILES = {
+    "qwen.dll": b"test-qwen\n",
+    "ggml.dll": b"test-ggml\n",
+    "ggml-base.dll": b"test-ggml-base\n",
+    "ggml-cpu.dll": b"test-ggml-cpu\n",
+    "ggml-cuda.dll": b"test-ggml-cuda\n",
+}
+OMNI_PLUGIN_REL = "bin/omnivoice-cuda/ggml-cuda.dll"
+OMNI_PLUGIN_BYTES = b"test-omnivoice-cuda-plugin\n"
+
 
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+def _write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _bundle_pin_values() -> tuple[dict[str, str], str]:
+    qwen = {name: _sha256_bytes(data) for name, data in QWEN_BUNDLE_FILES.items()}
+    return qwen, _sha256_bytes(OMNI_PLUGIN_BYTES)
 
 
 class PackageReleaseTests(unittest.TestCase):
@@ -66,6 +91,46 @@ class PackageReleaseTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def _write_bytes(self, rel: str, data: bytes) -> Path:
+        path = self.repo / rel
+        _write_bytes(path, data)
+        return path
+
+    def _commit_paths(self, message: str, *paths: str) -> None:
+        git = [
+            "git", "-C", str(self.repo),
+            "-c", "user.email=test@example.invalid", "-c", "user.name=Test", "-c", "commit.gpgsign=false",
+        ]
+        subprocess.run(["git", "-C", str(self.repo), "add", "-f", "--", *paths], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", message], check=True)
+        self.sha = subprocess.run(
+            git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def _add_bundles(self, *, qwen: bool = True, omni: bool = True, commit: bool = True) -> list[str]:
+        paths: list[str] = []
+        if qwen:
+            for name, data in QWEN_BUNDLE_FILES.items():
+                rel = f"bin/qwen-cuda/{name}"
+                self._write_bytes(rel, data)
+                paths.append(rel)
+        if omni:
+            self._write_bytes(OMNI_PLUGIN_REL, OMNI_PLUGIN_BYTES)
+            paths.append(OMNI_PLUGIN_REL)
+        if commit:
+            self._commit_paths("add optional DLL bundles", *paths)
+        return paths
+
+    def _write_generation_pins(self, qwen: dict[str, str] | None = None, omni: str = "") -> str:
+        rel = "app/core/generation.py"
+        _write(
+            self.repo / rel,
+            "# test fixture\n"
+            f"QWEN_CANDIDATE_SHA256 = {repr(qwen or {})}\n"
+            f"OMNIVOICE_CUDA_PLUGIN_SHA256 = {repr(omni)}\n",
+        )
+        return rel
 
     def test_package_contains_only_tracked_files_and_python(self) -> None:
         dest = self.base / "out" / "RealTTS-Portable"
@@ -117,6 +182,184 @@ class PackageReleaseTests(unittest.TestCase):
         # Keine temporären Arbeitsordner/Archive zurücklassen.
         leftovers = [p.name for p in dest.parent.iterdir() if p.name not in (dest.name, dest.name + ".zip")]
         self.assertEqual(leftovers, [])
+
+    def test_python_embeded_cache_and_part_files_are_ignored(self) -> None:
+        cache_files = (
+            "python_embeded/Lib/site-packages/__pycache__/mod.cpython-312.pyc",
+            "python_embeded/Lib/site-packages/__pycache__/orphan.cpython-312.pyc",
+            "python_embeded/Lib/site-packages/.pytest_cache/state",
+            "python_embeded/Lib/site-packages/download.part",
+            "python_embeded/Lib/site-packages/upper.PYC",
+        )
+        for rel in cache_files:
+            self._write_bytes(rel, b"cache\n")
+        self._write_bytes("python_embeded/Lib/site-packages/other.py", b"y = 2\n")
+        dest = self.base / "out" / "RealTTS-Portable"
+        package_release.build_package(self.repo, dest, make_zip=True)
+        for rel in (
+            "python_embeded/Lib/site-packages/mod.py",
+            "python_embeded/Lib/site-packages/other.py",
+            "python_embeded/python.exe",
+        ):
+            self.assertTrue((dest / rel).is_file(), rel)
+        for rel in cache_files:
+            self.assertFalse((dest / rel).exists(), rel)
+        self.assertFalse((dest / "python_embeded/Lib/site-packages/__pycache__").exists())
+        self.assertFalse((dest / "python_embeded/Lib/site-packages/.pytest_cache").exists())
+        with zipfile.ZipFile(dest.parent / (dest.name + ".zip")) as archive:
+            names = set(archive.namelist())
+        for rel in cache_files:
+            self.assertNotIn(f"RealTTS-Portable/{rel}", names)
+        self.assertIn("RealTTS-Portable/python_embeded/Lib/site-packages/mod.py", names)
+        self.assertIn("RealTTS-Portable/python_embeded/Lib/site-packages/other.py", names)
+        for rel in cache_files:
+            self.assertTrue((self.repo / rel).is_file(), rel)
+
+    def test_forcing_bundle_flags_require_complete_bundles(self) -> None:
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest, with_qwen_cuda=True)
+        self.assertIn("bin/qwen-cuda", str(ctx.exception))
+        self.assertIn("unvollständig", str(ctx.exception))
+        self.assertFalse(dest.exists())
+
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest, with_omnivoice_cuda=True)
+        self.assertIn("bin/omnivoice-cuda", str(ctx.exception))
+        self.assertIn("unvollständig", str(ctx.exception))
+        self.assertFalse(dest.exists())
+
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--source", str(self.repo), "--dest", str(dest), "--with-qwen-cuda"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("bin/qwen-cuda", result.stderr)
+        self.assertFalse(dest.exists())
+
+    def test_bundle_without_pinned_hashes_blocks_package(self) -> None:
+        self._add_bundles(qwen=True, omni=False)
+        generation = self._write_generation_pins({}, "")
+        self._commit_paths("empty pins", generation)
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest, make_zip=True)
+        self.assertIn("kein geprüfter SHA-256-Pin", str(ctx.exception))
+        self.assertIn("QWEN_CANDIDATE_SHA256", str(ctx.exception))
+        self.assertFalse(dest.exists())
+
+    def test_omnivoice_bundle_without_pinned_hash_blocks_package(self) -> None:
+        self._add_bundles(qwen=False, omni=True)
+        generation = self._write_generation_pins({}, "")
+        self._commit_paths("empty pins", generation)
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest)
+        self.assertIn("OmniVoice-CUDA-Plugin", str(ctx.exception))
+        self.assertIn("kein geprüfter SHA-256-Pin", str(ctx.exception))
+        self.assertFalse(dest.exists())
+
+    def test_complete_verified_bundles_are_packaged(self) -> None:
+        rels = self._add_bundles(qwen=True, omni=True)
+        qwen_pins, omni_pin = _bundle_pin_values()
+        generation = self._write_generation_pins(qwen_pins, omni_pin)
+        self._commit_paths("verified pins", generation)
+        dest = self.base / "out" / "RealTTS-Portable"
+        package_release.build_package(self.repo, dest, make_zip=True)
+        with zipfile.ZipFile(dest.parent / (dest.name + ".zip")) as archive:
+            names = set(archive.namelist())
+        for rel in rels:
+            self.assertTrue((dest / rel).is_file(), rel)
+            self.assertEqual((dest / rel).read_bytes(), (self.repo / rel).read_bytes(), rel)
+            self.assertIn(f"RealTTS-Portable/{rel}", names)
+
+    def test_partial_qwen_bundle_is_rejected(self) -> None:
+        self._write_bytes("bin/qwen-cuda/qwen.dll", QWEN_BUNDLE_FILES["qwen.dll"])
+        self._write_bytes("bin/qwen-cuda/ggml-cuda.dll", QWEN_BUNDLE_FILES["ggml-cuda.dll"])
+        self._commit_paths("partial qwen bundle", "bin/qwen-cuda/qwen.dll", "bin/qwen-cuda/ggml-cuda.dll")
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest, make_zip=True)
+        message = str(ctx.exception)
+        self.assertIn("unvollständig", message)
+        self.assertIn("Teilpaket verhindert", message)
+        self.assertIn("bin/qwen-cuda/ggml.dll", message)
+        self.assertFalse(dest.exists())
+
+    def test_unknown_tracked_bundle_file_is_rejected(self) -> None:
+        rels = self._add_bundles(qwen=True, omni=False)
+        self._write_bytes("bin/qwen-cuda/extra.dll", b"extra\n")
+        self._commit_paths("unknown bundle file", *rels, "bin/qwen-cuda/extra.dll")
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest)
+        self.assertIn("unerwartete Dateien", str(ctx.exception))
+        self.assertIn("bin/qwen-cuda/extra.dll", str(ctx.exception))
+        self.assertFalse(dest.exists())
+
+    def test_unknown_untracked_bundle_file_is_rejected(self) -> None:
+        self._add_bundles(qwen=True, omni=False)
+        self._write_bytes("bin/qwen-cuda/extra.dll", b"untracked extra\n")
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest)
+        self.assertIn("unerwartete Dateien", str(ctx.exception))
+        self.assertIn("bin/qwen-cuda/extra.dll", str(ctx.exception))
+        self.assertFalse(dest.exists())
+
+    def test_bundle_subdirectory_is_rejected(self) -> None:
+        rels = self._add_bundles(qwen=True, omni=False)
+        self._write_bytes("bin/qwen-cuda/sub/extra.dll", b"sub\n")
+        self._commit_paths("bundle subdir", *rels, "bin/qwen-cuda/sub/extra.dll")
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest)
+        self.assertIn("Unterordner", str(ctx.exception))
+        self.assertFalse(dest.exists())
+
+    def test_bundle_hash_mismatch_is_rejected(self) -> None:
+        self._add_bundles(qwen=True, omni=False)
+        qwen_pins, omni_pin = _bundle_pin_values()
+        qwen_pins["ggml-cuda.dll"] = "0" * 64
+        generation = self._write_generation_pins(qwen_pins, omni_pin)
+        self._commit_paths("wrong pin", generation)
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest, make_zip=True)
+        self.assertIn("SHA-256-Prüfung fehlgeschlagen", str(ctx.exception))
+        self.assertIn("bin/qwen-cuda/ggml-cuda.dll", str(ctx.exception))
+        self.assertFalse(dest.exists())
+
+    def test_pin_source_is_parsed_as_literal_only(self) -> None:
+        self._add_bundles(qwen=True, omni=False)
+        marker = self.base / "executed.txt"
+        rel = "app/core/generation.py"
+        _write(
+            self.repo / rel,
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('executed')\n"
+            "QWEN_CANDIDATE_SHA256 = dict.fromkeys(['qwen.dll'], 'a' * 64)\n"
+            "OMNIVOICE_CUDA_PLUGIN_SHA256 = ''\n",
+        )
+        self._commit_paths("non-literal pin source", rel)
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest)
+        self.assertIn("kein einfacher Literalwert", str(ctx.exception))
+        self.assertFalse(marker.exists())
+        self.assertFalse(dest.exists())
+
+    def test_qwen_pin_names_must_match_bundle(self) -> None:
+        self._add_bundles(qwen=True, omni=False)
+        qwen_pins, omni_pin = _bundle_pin_values()
+        qwen_pins["extra.dll"] = "a" * 64
+        generation = self._write_generation_pins(qwen_pins, omni_pin)
+        self._commit_paths("pin name mismatch", generation)
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest)
+        self.assertIn("muss genau die Dateien", str(ctx.exception))
+        self.assertFalse(dest.exists())
 
     def test_refuses_source_as_dest(self) -> None:
         with self.assertRaises(package_release.PackageError):

@@ -17,6 +17,7 @@ RealTTS Portable bundles a Python runtime, native TTS engines, and a local web U
 - **Client-side playback** - the server produces 24 kHz mono PCM chunks; the browser pulls them via long-poll and plays them with the Web Audio API. Pause, resume, stop, volume, and pitch-preserving WSOLA speed changes work during playback.
 - **Long-form reading** - **Read from here** starts at the caret or selection, **Live** stays the default, **Balanced** is opt-in experimental and **Audiobook** prepares a lossless session chapter for replay; reading pauses follow one-boundary-one-pause priority. See [Long-form reading](#long-form-reading).
 - **Opt-in local diagnostics** - off by default; enable local timing and optional GPU counter logs with `REALTTS_PERFORMANCE_LOG=1`, disable GPU sampling with `REALTTS_PERFORMANCE_GPU=0`. GPU logging includes the GPU UUID for device attribution; review local log files before sharing them.
+- **Optional CUDA candidates (opt-in)** - a Qwen candidate DLL set under `bin/qwen-cuda/` (test-only, `REALTTS_QWEN_CANDIDATE=1`) and an OmniVoice CUDA plugin under `bin/omnivoice-cuda/` (explicit `REALTTS_OMNIVOICE_BACKEND=cuda`). Neither is activated automatically; the original Qwen runtime continues to use CUDA from `python_embeded/`, and OmniVoice stays Vulkan/CPU by default. See [Optional CUDA candidates and backend selection](#optional-cuda-candidates-and-backend-selection).
 - **Current sentence highlight** - while reading aloud, the sentence currently being spoken is highlighted in the text editor, following actual audio playback (including pause/resume), and cleared when playback stops or finishes.
 - **Drag & drop text files** - drop one or more text files (`.txt`, `.md`, `.csv`, `.json`, `.log`, script/source text, etc., max. 2 MB each) onto the text editor to load their content; multiple files are joined with a blank line and non-text files are rejected with a message.
 - **Built-in GitHub updater** - `Update.bat` (separate from `Start.bat`) resolves the latest commit on `main` to an exact commit SHA, verifies TLS using the Windows certificate store plus the bundled Mozilla CA bundle (`app/cacert.pem`, with verified Windows `curl.exe` as fallback and HTTPS only including redirects), stages the changed managed files for that commit, verifies each downloaded file's Git blob hash before installing anything, and preserves all user data, settings, models, voices, and the embedded Python runtime.
@@ -50,6 +51,15 @@ Settings → Reading pauses adds silence after sentence, line and paragraph boun
 ### Advanced voice settings
 
 The collapsible Advanced voice settings panel shows only options verified for the active model and backend. Currently that is a fixed **Seed** (integer 0–2147483647) for OmniVoice and Qwen3-TTS, forwarded through the OmniVoice resident server/CLI and the installed Qwen engine; Piper exposes no advanced controls. Unset fields keep the existing engine/preset defaults, and **Reset** restores those defaults. Invalid values (fractions, booleans, out-of-range numbers) and unsupported options are rejected before queueing. Other sampler fields, repeated-line variation, postprocessing, silence trimming and other unverified controls are not exposed.
+
+### Optional CUDA candidates and backend selection
+
+The optional OmniVoice CUDA plugin and the Qwen candidate are never activated automatically. The defaults stay unchanged: Qwen continues to use its bundled `qwentts.cpp` 0.2.0 (ABI 5) CUDA runtime from `python_embeded/`, and OmniVoice uses Vulkan with CPU fallback.
+
+- **Qwen candidate (test/A-B only):** `bin/qwen-cuda/` contains exactly five DLLs: `qwen.dll`, `ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll` and `ggml-cuda.dll`. The adapter passes `QwenEngine(library_path=...)` only in a fresh test process started with `REALTTS_QWEN_CANDIDATE=1` and only after all five files pass the separately pinned SHA-256 pre-check. Without the variable, the original runtime is used. If `REALTTS_QWEN_CANDIDATE=1` is set but any of the five files is missing, extra, unpinned or mismatched, candidate loading fails with an error (fail-closed); there is no silent fallback to the original runtime. Unset the variable and start a fresh process to return to the original. Do not delete bundled DLLs manually: the updater does not re-download unchanged files, so a removed file must be restored from the release archive or a fresh extraction. `python_embeded/` is never modified.
+- **OmniVoice backend:** `REALTTS_OMNIVOICE_BACKEND` accepts `auto` (default), `vulkan`, `cpu` and `cuda`. `auto` and `vulkan` use Vulkan then CPU; `cpu` uses CPU only; `cuda` is an explicit opt-in that tries CUDA, then Vulkan, then CPU only when `bin/omnivoice-cuda/ggml-cuda.dll` matches its separately pinned SHA-256 and the device qualifies (planned test platform: compute capability 7.5, e.g. RTX 2070 SUPER; no broader hardware support is claimed). A backend that fails is skipped for the rest of the session. The original files under `bin/omnivoice/` and its `checksums.sha256` stay byte-identical; the shared NVIDIA runtime remains in `python_embeded/` (no second cuBLAS copy). Return to the default by setting `REALTTS_OMNIVOICE_BACKEND=auto` (or `vulkan`/`cpu`) in a fresh process; do not delete bundled DLLs manually (the updater does not re-download unchanged files).
+- **Limits:** The Qwen candidate is not a default and is intended for controlled A/B tests only. OmniVoice CUDA is opt-in until the release decision; only compute capability 7.5 (RTX 2070 SUPER) is the planned test target, and broader hardware support is unverified. Empty or unconfirmed SHA-256 pins disable the optional component (fail-closed); no hash is taken from a bundle manifest. Existing models, voices and settings are not migrated or changed.
+- **Package build:** optional bundles are validated by `package_release.py` automatically when files exist under `bin/qwen-cuda/` or `bin/omnivoice-cuda/`, or when forced with `--with-qwen-cuda` / `--with-omnivoice-cuda`. Expected content is exactly the five Qwen DLLs and `bin/omnivoice-cuda/ggml-cuda.dll`; no subfolders, symlinks or junctions. Missing, unknown or mismatched files, or an activated bundle without valid pins, abort the build. Pins come from the single trusted source `app/core/generation.py` (`QWEN_CANDIDATE_SHA256`, `OMNIVOICE_CUDA_PLUGIN_SHA256`), read only as simple literal constants via AST without importing or executing the source file. `python_embeded/` is copied without `__pycache__`, `.pytest_cache`, `.pyc`, `.pyo` and `.part`.
 
 ### Session chapter cache and protected starts
 
@@ -98,7 +108,9 @@ Start.bat
 - **Reading pauses:** click Reset pauses (0/0/0) or clear the browser preference (`realtts-pauses-v1`).
 - **Advanced seed:** click Reset or leave the seed empty; it is kept in tab memory only and falls back to engine defaults.
 - **Audiobook chapters:** cancel/delete individual chapters or restart the server; session chapters are temporary and removed automatically. Disabling diagnostics or switching modes never deletes saved voices, models or settings.
+- **Optional CUDA components:** start a fresh process with `REALTTS_QWEN_CANDIDATE` unset and `REALTTS_OMNIVOICE_BACKEND=auto` (or `vulkan`/`cpu`). `python_embeded/` and `bin/omnivoice/` stay unchanged. Do not delete bundled DLLs manually: the updater does not re-download unchanged files, so a removed file must be restored from the release archive or a fresh extraction.
 - **Updater rollback:** the updater keeps backups under `cache/update-*/backup` and restores changed files if applying an update fails; if restoration is incomplete it keeps the backup folder and names it in the error. For a manual rollback, close the app, restore the previous release files (`app/`, `bin/`, `tests/`, launchers) from the previous release ZIP or backup while keeping `config/`, `voices/`, `models/` and user data, then start `Start.bat`.
+- **Full 1.4 rollback to 1.3.1:** close RealTTS, stop own servers, and reopen the previous 1.3.1 folder or a fresh extraction of the 1.3.1 ZIP (recommended; a clean byte-level 1.3.1 tree is easiest this way). For an in-place rollback, restore `app/`, `bin/`, `tests/`, `README.md`, `Start.bat`, `Update.bat`, `package_release.py`, `config/models.json` and `LICENSE` from the 1.3.1 ZIP, keep `config/config.yaml`, `config/settings.json`, `config/access_token.txt`, `models/`, `voices/`, `logs/` and `cache/`, and set `.realtts-commit` to `9e546f0ea10bf6840acbd4692f2ef205be9bf1ee` if the updater will be used again. Extra 1.4-only `bin/` folders are not used by 1.3.1; do not delete individual DLLs manually, because the updater does not re-download unchanged files. `python_embeded/` was never changed. Delete `config/access_token.txt` to rotate the token before sharing a folder.
 - Validation evidence, baseline numbers and outstanding physical release gates are recorded in [`tests/VALIDATION.md`](tests/VALIDATION.md). Software timing is not a substitute for audible loopback or native GPU measurements.
 
 ## Included engines and models
@@ -107,8 +119,8 @@ Model weights are **not** bundled in this repository. They are downloaded on dem
 
 | Engine | Models in the catalog | Languages / voices | Runtime |
 | --- | --- | --- | --- |
-| **OmniVoice** (k2-fsa/OmniVoice) | 4 variants: BF16, Q8_0, Q4_K_M, F32 | 20 languages exposed in the UI, 6 voice presets, Voice Cloning and voice profiles | Native `omnivoice.cpp` (Vulkan or CPU), 24 kHz mono |
-| **Qwen3-TTS** | 5 variants: 0.6B CustomVoice Q8, 1.7B CustomVoice Q4/Q8, 1.7B VoiceDesign Q4, 1.7B Base Q4 | 10 languages; CustomVoice speakers, voice design, voice cloning | Native `qwentts.cpp` via RealtimeTTS (NVIDIA CUDA 12) |
+| **OmniVoice** (k2-fsa/OmniVoice) | 4 variants: BF16, Q8_0, Q4_K_M, F32 | 20 languages exposed in the UI, 6 voice presets, Voice Cloning and voice profiles | Native `omnivoice.cpp` (Vulkan or CPU; optional CUDA plugin only when explicitly selected), 24 kHz mono |
+| **Qwen3-TTS** | 5 variants: 0.6B CustomVoice Q8, 1.7B CustomVoice Q4/Q8, 1.7B VoiceDesign Q4, 1.7B Base Q4 | 10 languages; CustomVoice speakers, voice design, voice cloning | Native `qwentts.cpp` via RealtimeTTS (NVIDIA CUDA 12; optional `bin/qwen-cuda/` candidate only for controlled tests) |
 | **Piper** (backup, CPU) | 6 voices: Kerstin & Thorsten (German), Kristin & Joe (English), Claude (Spanish), Siwis (French) | 4 languages, single voices, 22.05 kHz | `piper-tts` + ONNX Runtime |
 
 OmniVoice Q8_0 is the recommended default; BF16 offers higher precision, Q4_K_M is the smallest variant, and F32 is intended for reference/debugging. The native OmniVoice runtime binaries are included under `bin/omnivoice/`; model files are stored under `models/`.
@@ -118,8 +130,8 @@ OmniVoice Q8_0 is the recommended default; BF16 offers higher precision, Q4_K_M 
 - Windows 10/11 x64, a modern browser with Web Audio API, and speakers/headphones on the client PC.
 - Allow 1.5 GB for the extracted portable folder, plus room for the ZIP, temporary chapters and the models you choose (Piper ~60–110 MB each, OmniVoice ~659 MB–3.19 GB, Qwen ~1.2–2.3 GB).
 - **Piper:** CPU only, no special GPU required.
-- **OmniVoice:** a Vulkan-capable GPU is recommended (NVIDIA/AMD/Intel), with a CPU fallback. No PyTorch or CUDA toolkit is needed.
-- **Qwen3-TTS:** NVIDIA GPU with Compute Capability 7.5 or newer and a CUDA-12-capable driver. AVX2/FMA/F16C/BMI2 CPU is required. No CUDA toolkit or compiler is needed.
+- **OmniVoice:** a Vulkan-capable GPU is recommended (NVIDIA/AMD/Intel), with a CPU fallback. No PyTorch or CUDA toolkit is needed. CUDA is opt-in only (`REALTTS_OMNIVOICE_BACKEND=cuda`) with a verified `bin/omnivoice-cuda/ggml-cuda.dll` and a compatible NVIDIA driver; the default stays Vulkan/CPU.
+- **Qwen3-TTS:** NVIDIA GPU with Compute Capability 7.5 or newer and a CUDA-12-capable driver. AVX2/FMA/F16C/BMI2 CPU is required. No CUDA toolkit or compiler is needed. The optional `bin/qwen-cuda/` candidate is for controlled tests only (`REALTTS_QWEN_CANDIDATE=1`) and is never activated automatically.
 
 ## Quick start
 
@@ -146,6 +158,7 @@ Close RealTTS Portable, then double-click `Update.bat` (or run `Update.bat --che
 - **Commit marker last:** `.realtts-commit` is updated only after every downloaded file has been verified and all file replacements/removals have succeeded.
 - **Self-update:** the updater also replaces `Update.bat` and `package_release.py`. `Update.bat` replaces itself while running: the current updater window finishes with the old lines, and the next `Update.bat` run uses the new version. If Windows blocks replacing the running batch file, the update reports an error and rolls back.
 - Preserves user data: `config/settings.json`, `config/access_token.txt`, `config/config.yaml` (existing), `voices/`, `models/`, `logs/`, `cache/` (except temporary update staging), `python_embeded/`, and `.git/`.
+- The embedded Python runtime (`python_embeded/`) is never replaced by `Update.bat`. A 1.3.1 installation updated in place to 1.4 keeps its original Qwen runtime; new optional DLL bundles under `bin/` (if present in the target commit) are added as separate files. Use the fresh 1.4 release ZIP for an exact 1.4 installation and keep the previous folder for rollback.
 - Requires an internet connection; `--check` only reports the remote commit and the list of changed managed files and never modifies files.
 
 #### Manual update (including upgrading from 1.2 or 1.3)
@@ -171,15 +184,20 @@ Browser-stored UI preferences (interface language and playback buffer) stay in t
 
 Do not copy or zip the working/release folder directly; a clean release must be built with `package_release.py`. After the first start the folder contains local runtime data such as `config/access_token.txt`, `config/settings.json`, `logs/`, saved voices and profile JSON in `voices/`, and downloaded models in `models/`.
 
-Build a clean release folder from the Git-tracked files plus `python_embeded` (runtime data, secrets, settings, logs, cache, model and voice files are excluded; tracked `.gitkeep` files and `config/models.json` / `config/config.yaml` are kept; a fresh `.realtts-commit` from the current Git `HEAD` is written for the updater):
+Build a clean release folder from the Git-tracked files plus `python_embeded` (runtime data, secrets, settings, logs, cache, model and voice files are excluded; `python_embeded` cache folders `__pycache__`/`.pytest_cache` and `.pyc`/`.pyo`/`.part` files are skipped during the copy; tracked `.gitkeep` files and `config/models.json` / `config/config.yaml` are kept; a fresh `.realtts-commit` from the current Git `HEAD` is written for the updater):
 
 ```powershell
 python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.4
 python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.4 --zip
+# optional: force and verify the optional DLL bundles explicitly
+python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.4 --zip --with-qwen-cuda --with-omnivoice-cuda
 ```
 
 - The packager refuses to build when tracked files have uncommitted changes (`git status --porcelain --untracked-files=no` is non-empty), so the release always matches its `.realtts-commit` marker. Commit or discard local edits first.
 - `app/cacert.pem` (the Mozilla CA bundle used by the updater), the new core modules (`app/core/chapter_store.py`, `pacing.py`, `performance.py`, `generation.py`) and the static UI files under `app/web/static/` must be tracked in Git; the packager refuses to build a release without them.
+- **Optional DLL bundles:** `bin/qwen-cuda/` must contain exactly `qwen.dll`, `ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll` and `ggml-cuda.dll`; `bin/omnivoice-cuda/` must contain exactly `ggml-cuda.dll`. No subfolders, symlinks or junctions are allowed. A bundle is validated automatically as soon as files exist in its folder (tracked or untracked), or forced with `--with-qwen-cuda` / `--with-omnivoice-cuda`. Missing expected files (partial bundle), unknown extra files, subfolders, missing/invalid pins, or a hash mismatch abort the build before a destination is created.
+- **Trusted hashes (single source):** SHA-256 pins live only in `app/core/generation.py` as `QWEN_CANDIDATE_SHA256` (dict of the five DLL names to SHA-256) and `OMNIVOICE_CUDA_PLUGIN_SHA256` (string). `package_release.py` reads only these simple literal constants via `ast.literal_eval` when a bundle is present; it never imports or executes the source file, and it never reads hashes from the bundle folder or a manifest shipped with it. Empty, missing or malformed pins block an activated bundle (fail-closed). Pins are filled only from confirmed build manifests after independent verification.
+- **Cache filtering:** while copying `python_embeded`, `__pycache__` and `.pytest_cache` directories and `.pyc`, `.pyo` and `.part` files are ignored, so local test caches do not enter the release archive. The source folder is not modified.
 - The target folder must not exist as a non-empty directory, and the source folder (including its runtime secrets, user data and models) is never modified or deleted. The new folder is assembled in a temporary sibling directory and only renamed into place after all copies and the marker succeed; with `--zip`, the archive is written to a temporary file and only then replaces an existing `<dest>.zip`. A failed run therefore leaves no partial destination and keeps any previous archive.
 - If this folder has already been copied or shared with its runtime data, rotate the access token: delete `config/access_token.txt` (and clear any fixed `access-token` in `config/config.yaml`) so a new token is generated on the next start.
 
@@ -224,6 +242,8 @@ RealTTS-Portable/
 │  ├─ model_manager/          # Catalog validation, resumable downloads, SHA-256 verification
 │  └─ web/                    # HTTP API and static browser UI (HTML/CSS/JS, no framework)
 ├─ bin/omnivoice/             # Native omnivoice.cpp runtime binaries (MIT) for Windows x64
+├─ bin/omnivoice-cuda/        # Optional explicit OmniVoice CUDA plugin (only when verified and pinned)
+├─ bin/qwen-cuda/             # Optional Qwen A/B candidate DLL set (test-only, hash-pinned)
 ├─ config/
 │  ├─ config.yaml             # Server configuration
 │  └─ models.json             # Model catalog
