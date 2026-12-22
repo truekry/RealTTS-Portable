@@ -325,6 +325,7 @@ This project builds on and integrates the work of these open-source projects and
 - **Mozilla CA Root Certificates (bundled as `app/cacert.pem`)** - extracted by curl from Mozilla's CA root store: <https://curl.se/docs/caextract.html> <https://curl.se/ca/cacert.pem>
 - **RealtimeTTS 0.8.10** – <https://github.com/KoljaB/RealtimeTTS> (MIT, with `LICENSING_ADDENDUM.md`)
 - **realtimetts-qwen-native / qwentts.cpp 0.2.0** – <https://pypi.org/project/realtimetts-qwen-native/> (MIT, CUDA 12 wheel)
+- **Qwen CUDA candidate (five rebuilt DLLs under `bin/qwen-cuda/`, controlled tests only)** - `qwentts.cpp` revision `b91bca43f9adc5df839161ce4c88b0f6743b27ff` (MIT; license text [`bin/licenses/qwentts.txt`](bin/licenses/qwentts.txt)); `ggml` revision `c044c6f03892f9d5e98213b05f8afea1f8b0d3c9` (MIT; license text identical to [`bin/licenses/ggml-omnivoice.txt`](bin/licenses/ggml-omnivoice.txt)) with backport patch SHA-256 `353a246efe2f82d01ca99a13f06a8fef747c3c15e084447ee162b7cc3fb0c6a4`. Candidate only for controlled A/B tests; no stability or broader hardware claim.
 - **ONNX Runtime 1.32.0** – <https://github.com/microsoft/onnxruntime> (MIT)
 - **PyYAML 6.0.5** - <https://pyyaml.org/> (MIT)
 - **NVIDIA CUDA Runtime, cuBLAS and nvrtc 12.9.x** - via PyPI `nvidia-*-cu12` packages, under the NVIDIA CUDA Toolkit EULA (proprietary)
@@ -347,6 +348,7 @@ Bundled third-party components, runtime binaries, and model weights remain under
 - Qwen3-TTS base models and GGUF conversions: Apache-2.0 (see model repositories).
 - OmniVoice weights and GGUF conversions: **CC-BY-NC 4.0 (non-commercial)**. The upstream code is Apache-2.0, but the trained weights carry non-commercial terms; review them before commercial use or redistribution.
 - OmniVoice runtime `omnivoice.cpp`: MIT. Higgs Audio v2 codec: Apache-2.0. The separate CUDA plugin `bin/omnivoice-cuda/ggml-cuda.dll` contains ggml under the MIT License (Copyright (c) 2023-2026 The ggml authors); the license text is bundled at [`bin/licenses/ggml-omnivoice.txt`](bin/licenses/ggml-omnivoice.txt) for ggml source revision `d5152bf4348453068aa8de0d479caef40a613b9d`.
+- Qwen CUDA candidate `bin/qwen-cuda/` (five rebuilt DLLs, controlled tests only): `qwentts.cpp` at revision `b91bca43f9adc5df839161ce4c88b0f6743b27ff` (MIT; license text [`bin/licenses/qwentts.txt`](bin/licenses/qwentts.txt)); `ggml` at revision `c044c6f03892f9d5e98213b05f8afea1f8b0d3c9` (MIT; license text identical to [`bin/licenses/ggml-omnivoice.txt`](bin/licenses/ggml-omnivoice.txt)) with backport patch SHA-256 `353a246efe2f82d01ca99a13f06a8fef747c3c15e084447ee162b7cc3fb0c6a4`. No stability or broader hardware claim is made for this candidate.
 - Piper runtime `piper-tts`: GPL-3.0-or-later; Piper voice licenses vary per voice (e.g. CC0, Public Domain, Apache-2.0, CC-BY 4.0 for Siwis).
 - NVIDIA CUDA runtime components: NVIDIA CUDA Toolkit EULA; the NVIDIA driver is not included.
 - Model weights are not included in this repository and are downloaded separately by the user.
