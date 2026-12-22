@@ -285,6 +285,258 @@ class QwenGenerationTests(unittest.TestCase):
         self.assertEqual(engine.synth_calls, 0)
 
 
+class _GatedFakeQwenEngine(_SeedFakeQwenEngine):
+    """Blocks native synthesis until released, to test abort/production spans."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def synthesize(self, text: str) -> bool:
+        self.started.set()
+        self.release.wait(5.0)
+        return super().synthesize(text)
+
+
+class QwenProductionIntervalTests(unittest.TestCase):
+    def _adapter(self, engine) -> QwenAdapter:
+        adapter = QwenAdapter(_MODEL)
+        adapter._engine = engine
+        return adapter
+
+    def test_synthesis_records_clipped_production_span_and_successive_segments(self) -> None:
+        engine = _SeedFakeQwenEngine([b"\x01\x02" * 100])
+        adapter = self._adapter(engine)
+        with mock.patch.object(QwenAdapter, "_select_voice", lambda self, v, i: None):
+            first_started = time.perf_counter()
+            list(adapter.synthesize_stream("Eins.", _voice(), threading.Event()))
+            first_ended = time.perf_counter()
+            spans = adapter.production_intervals(first_started, first_ended)
+            self.assertEqual(len(spans), 1)
+            lo, hi = spans[0]
+            self.assertLessEqual(first_started, lo)
+            self.assertLessEqual(lo, hi)
+            self.assertLessEqual(hi, first_ended)
+
+            mid = lo + (hi - lo) / 2.0
+            clipped = adapter.production_intervals(lo, mid)
+            self.assertEqual(len(clipped), 1)
+            self.assertAlmostEqual(clipped[0][0], lo, places=9)
+            self.assertAlmostEqual(clipped[0][1], mid, places=9)
+
+            second_started = time.perf_counter()
+            list(adapter.synthesize_stream("Zwei.", _voice(), threading.Event()))
+            second_ended = time.perf_counter()
+            second_spans = adapter.production_intervals(second_started, second_ended)
+            self.assertEqual(len(second_spans), 1)
+            self.assertGreaterEqual(second_spans[0][0], second_started)
+            self.assertLessEqual(second_spans[0][1], second_ended)
+            # The first segment's span is not attributed to the following segment.
+            self.assertEqual(adapter.production_intervals(second_ended + 1.0, second_ended + 2.0), [])
+
+    def test_new_synthesis_clears_previous_span_after_wait(self) -> None:
+        first_engine = _SeedFakeQwenEngine()
+        adapter = self._adapter(first_engine)
+        with mock.patch.object(QwenAdapter, "_select_voice", lambda self, v, i: None):
+            first_started = time.perf_counter()
+            list(adapter.synthesize_stream("Eins.", _voice(), threading.Event()))
+            first_ended = time.perf_counter()
+        self.assertEqual(len(adapter.production_intervals(first_started, first_ended)), 1)
+
+        gated = _GatedFakeQwenEngine()
+        adapter._engine = gated
+        outcome: list[object] = []
+
+        def run() -> None:
+            try:
+                list(adapter.synthesize_stream("Zwei.", _voice(), threading.Event()))
+                outcome.append("done")
+            except BaseException as exc:  # noqa: BLE001 - forwarded to test
+                outcome.append(exc)
+
+        with mock.patch.object(QwenAdapter, "_select_voice", lambda self, v, i: None):
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            self.assertTrue(gated.started.wait(2.0), "second synthesis did not start")
+            # The previous segment's span is already cleared while the new call runs.
+            self.assertEqual(adapter.production_intervals(first_started, time.perf_counter()), [])
+            gated.release.set()
+            thread.join(2.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(outcome, ["done"])
+        now = time.perf_counter()
+        self.assertEqual(len(adapter.production_intervals(now - 1.0, now + 1.0)), 1)
+
+    def test_aborted_producer_span_recorded_only_after_native_return(self) -> None:
+        engine = _GatedFakeQwenEngine()
+        adapter = self._adapter(engine)
+        cancel = threading.Event()
+        outcome: list[object] = []
+
+        def run() -> None:
+            try:
+                list(adapter.synthesize_stream("Hallo.", _voice(), cancel))
+                outcome.append("done")
+            except BaseException as exc:  # noqa: BLE001 - forwarded to test
+                outcome.append(exc)
+
+        with mock.patch.object(QwenAdapter, "_select_voice", lambda self, v, i: None), \
+                mock.patch("engines.qwen_adapter._PRODUCER_JOIN_TIMEOUT", 0.05):
+            started_at = time.perf_counter()
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            self.assertTrue(engine.started.wait(2.0), "native synthesis did not start")
+            cancel.set()
+            worker.join(2.0)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(outcome, ["done"])
+            self.assertEqual(adapter.production_intervals(started_at, time.perf_counter()), [],
+                             "a still running producer must not be counted yet")
+            stale = adapter._producer
+            self.assertIsNotNone(stale)
+            engine.release.set()
+            stale.join(2.0)
+            self.assertFalse(stale.is_alive())
+        spans = adapter.production_intervals(started_at, time.perf_counter())
+        self.assertEqual(len(spans), 1)
+        self.assertGreaterEqual(spans[0][0], started_at)
+        self.assertGreater(spans[0][1], spans[0][0])
+
+    def test_thread_start_failure_records_no_production_span(self) -> None:
+        engine = _SeedFakeQwenEngine()
+        adapter = self._adapter(engine)
+        started_at = time.perf_counter()
+        with mock.patch.object(QwenAdapter, "_select_voice", lambda self, v, i: None), \
+                mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("start failed")):
+            with self.assertRaises(RuntimeError):
+                list(adapter.synthesize_stream("Hallo.", _voice(), threading.Event()))
+        self.assertIsNone(adapter._producer)
+        self.assertEqual(adapter.production_intervals(started_at, time.perf_counter()), [])
+
+    def test_unload_clears_production_spans(self) -> None:
+        engine = _SeedFakeQwenEngine()
+        adapter = self._adapter(engine)
+        with mock.patch.object(QwenAdapter, "_select_voice", lambda self, v, i: None):
+            started_at = time.perf_counter()
+            list(adapter.synthesize_stream("Hallo.", _voice(), threading.Event()))
+            ended_at = time.perf_counter()
+        adapter.unload()
+        self.assertEqual(adapter.production_intervals(started_at, ended_at), [])
+
+
+class QwenCandidateLibraryTests(unittest.TestCase):
+    def _fake_module(self, captured: list[dict]):
+        class FakeQwenEngine:
+            def __init__(self, **kwargs):
+                captured.append(kwargs)
+                self.speaker_names = ["Anna"]
+                self.last_error = None
+                self.instruction_control = False
+
+            def shutdown(self):
+                pass
+
+        class FakeQwenVoice:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        module = types.ModuleType("RealtimeTTS")
+        module.QwenEngine = FakeQwenEngine
+        module.QwenVoice = FakeQwenVoice
+        return module
+
+    def _load_with_candidate(self, candidate=None, *, side_effect=None):
+        captured: list[dict] = []
+        module = self._fake_module(captured)
+        with tempfile.TemporaryDirectory(prefix="realtts-qwen-candidate-") as temp:
+            root = Path(temp)
+            (root / "talker.gguf").write_bytes(b"x")
+            (root / "codec.gguf").write_bytes(b"x")
+            adapter = QwenAdapter(_MODEL_WITH_FILES)
+            patches = [
+                mock.patch("core.hardware.detect_gpu", return_value=_FakeGpu()),
+                mock.patch.dict(sys.modules, {"RealtimeTTS": module}),
+                mock.patch.object(
+                    generation, "qwen_candidate_library",
+                    side_effect=side_effect, return_value=candidate,
+                ),
+            ]
+            for patch in patches:
+                patch.start()
+            try:
+                try:
+                    adapter.load(root)
+                finally:
+                    adapter.unload()
+            finally:
+                for patch in reversed(patches):
+                    patch.stop()
+        return captured
+
+    def test_candidate_library_path_is_passed_to_qwen_engine(self) -> None:
+        candidate = Path("candidate-runtime") / "qwen.dll"
+        captured = self._load_with_candidate(candidate)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["library_path"], candidate)
+        # Existing construction arguments stay untouched.
+        self.assertEqual(captured[0]["model_id"], "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice")
+        self.assertEqual(captured[0]["quant"], "Q8_0")
+        self.assertTrue(captured[0]["local_files_only"])
+        self.assertTrue(captured[0]["warmup"])
+
+    def test_no_candidate_passes_none(self) -> None:
+        captured = self._load_with_candidate(None)
+        self.assertEqual(len(captured), 1)
+        self.assertIsNone(captured[0]["library_path"])
+
+    def test_engine_value_error_for_bad_library_is_wrapped_as_engine_error(self) -> None:
+        class FailingQwenEngine:
+            def __init__(self, **kwargs):
+                raise ValueError("fremde oder fehlende DLL")
+
+        class FakeQwenVoice:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        module = types.ModuleType("RealtimeTTS")
+        module.QwenEngine = FailingQwenEngine
+        module.QwenVoice = FakeQwenVoice
+        with tempfile.TemporaryDirectory(prefix="realtts-qwen-bad-dll-") as temp:
+            root = Path(temp)
+            (root / "talker.gguf").write_bytes(b"x")
+            (root / "codec.gguf").write_bytes(b"x")
+            adapter = QwenAdapter(_MODEL_WITH_FILES)
+            with mock.patch("core.hardware.detect_gpu", return_value=_FakeGpu()), \
+                    mock.patch.dict(sys.modules, {"RealtimeTTS": module}), \
+                    mock.patch.object(generation, "qwen_candidate_library", return_value=None):
+                with self.assertRaises(EngineError) as ctx:
+                    adapter.load(root)
+        self.assertIn("fremde oder fehlende DLL", str(ctx.exception))
+        self.assertIsNone(adapter._engine)
+
+    def test_candidate_value_error_is_reported_before_engine_load(self) -> None:
+        captured: list[dict] = []
+        module = self._fake_module(captured)
+        with tempfile.TemporaryDirectory(prefix="realtts-qwen-bad-candidate-") as temp:
+            root = Path(temp)
+            (root / "talker.gguf").write_bytes(b"x")
+            (root / "codec.gguf").write_bytes(b"x")
+            adapter = QwenAdapter(_MODEL_WITH_FILES)
+            with mock.patch("core.hardware.detect_gpu", return_value=_FakeGpu()), \
+                    mock.patch.dict(sys.modules, {"RealtimeTTS": module}), \
+                    mock.patch.object(
+                        generation, "qwen_candidate_library",
+                        side_effect=ValueError("Kandidat fehlt oder liegt außerhalb der Installation"),
+                    ):
+                with self.assertRaises(EngineError) as ctx:
+                    adapter.load(root)
+        self.assertIn("Qwen-Laufzeitkandidat", str(ctx.exception))
+        self.assertIn("Kandidat fehlt", str(ctx.exception))
+        self.assertEqual(captured, [], "invalid candidate must be rejected before QwenEngine construction")
+        self.assertIsNone(adapter._engine)
+
+
 class QwenPerformanceTests(unittest.TestCase):
     def setUp(self) -> None:
         performance.reset()

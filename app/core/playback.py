@@ -152,6 +152,83 @@ def _pause_for_boundary(boundary: str, pauses) -> int:
     return 0
 
 
+_CHAPTER_BACKENDS = frozenset({"cuda", "vulkan", "cpu"})
+
+
+def _chapter_backend_value(value) -> str:
+    """Normalise an adapter backend label; anything unconfirmed is 'unknown'."""
+    return value if isinstance(value, str) and value in _CHAPTER_BACKENDS else "unknown"
+
+
+def _merged_intervals(intervals) -> list[tuple[float, float]]:
+    ordered: list[tuple[float, float]] = []
+    for item in intervals:
+        try:
+            lo, hi = float(item[0]), float(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if math.isfinite(lo) and math.isfinite(hi) and hi > lo:
+            ordered.append((lo, hi))
+    ordered.sort()
+    merged: list[tuple[float, float]] = []
+    for lo, hi in ordered:
+        if merged and lo <= merged[-1][1]:
+            if hi > merged[-1][1]:
+                merged[-1] = (merged[-1][0], hi)
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _subtract_intervals(base, remove) -> list[tuple[float, float]]:
+    cuts = _merged_intervals(remove)
+    result: list[tuple[float, float]] = []
+    for lo, hi in _merged_intervals(base):
+        cursor = lo
+        for cut_lo, cut_hi in cuts:
+            if cut_hi <= cursor:
+                continue
+            if cut_lo >= hi:
+                break
+            if cut_lo > cursor:
+                result.append((cursor, min(cut_lo, hi)))
+            cursor = max(cursor, cut_hi)
+            if cursor >= hi:
+                break
+        if cursor < hi:
+            result.append((cursor, hi))
+    return result
+
+
+def _covered_seconds(intervals) -> float:
+    return sum(hi - lo for lo, hi in _merged_intervals(intervals))
+
+
+def _production_seconds(start: float, end: float, pauses, feed_blocks, native):
+    """Return (production time, native share) for one segment on one monotone clock.
+
+    Controller time excludes user pauses and feed blocking. Native production that
+    ran in parallel with a blocked feed.push() is added back as an interval union
+    without pauses, so overlap is counted once and pure buffer wait stays excluded.
+    """
+    try:
+        start, end = float(start), float(end)
+    except (TypeError, ValueError):
+        return 0.0, 0.0
+    if end <= start:
+        return 0.0, 0.0
+    controller_time = _subtract_intervals([(start, end)], pauses)
+    controller_time = _subtract_intervals(controller_time, feed_blocks)
+    native_clipped = [
+        (max(lo, start), min(hi, end))
+        for lo, hi in _merged_intervals(native)
+        if hi > start and lo < end
+    ]
+    native_active = _subtract_intervals(native_clipped, pauses)
+    active = _covered_seconds(controller_time + native_active)
+    return active, _covered_seconds(native_active)
+
+
 class _ChaptersView:
     """Owner-scoped chapter API exposed as ``controller.chapters``."""
 
@@ -165,7 +242,18 @@ class _ChaptersView:
         self._controller._delete_chapter(owner, chapter_id)
 
     def compatible(self, owner, chapter_id, model, voice_id):
-        return self._controller._chapters_store.compatible(owner, chapter_id, model, voice_id)
+        controller = self._controller
+        adapter = controller._adapter
+        backend = None
+        if (adapter is not None
+                and hasattr(adapter, "chapter_backend")
+                and getattr(adapter, "engine_id", "omnivoice") == "omnivoice"):
+            backend = _chapter_backend_value(getattr(adapter, "chapter_backend", "unknown"))
+        if backend is None:
+            return controller._chapters_store.compatible(owner, chapter_id, model, voice_id)
+        return controller._chapters_store.compatible(
+            owner, chapter_id, model, voice_id, backend=backend,
+        )
 
 
 class PlaybackCallbacks:
@@ -458,22 +546,24 @@ class PlaybackController:
             self._pause_intervals = []
             self._cond.notify_all()
 
-    def _paused_within(self, start: float, end: float) -> float:
+    def _pause_overlaps(self, start: float, end: float) -> list[tuple[float, float]]:
         if end <= start:
-            return 0.0
-        total = 0.0
+            return []
+        overlaps: list[tuple[float, float]] = []
         with self._cond:
             for begin, finish in self._pause_intervals:
                 lo = max(begin, start)
                 hi = min(finish, end)
                 if hi > lo:
-                    total += hi - lo
+                    overlaps.append((lo, hi))
             if self._pause_since is not None:
                 lo = max(self._pause_since, start)
-                hi = end
-                if hi > lo:
-                    total += hi - lo
-        return min(total, end - start)
+                if end > lo:
+                    overlaps.append((lo, end))
+        return overlaps
+
+    def _paused_within(self, start: float, end: float) -> float:
+        return _covered_seconds(self._pause_overlaps(start, end))
 
     def _prune_pause_intervals(self, before: float) -> None:
         with self._cond:
@@ -1181,13 +1271,16 @@ class PlaybackController:
         return (self._job_cancelled(job) or self._is_superseded(job)
                 or feed.cancelled or bool(feed.error))
 
-    def _push_audio(self, feed: AudioFeed, pcm: bytes, meta, metrics: dict, *, speech: bool):
+    def _push_audio(self, feed: AudioFeed, pcm: bytes, meta, metrics: dict, *, speech: bool,
+                    blocks: list | None = None):
         """Push one processed/output chunk; returns (ok, feed-block seconds)."""
         if not pcm:
             return True, 0.0
         pushed = time.perf_counter()
         ok = feed.push(pcm, OUTPUT_RATE, meta)
         finished = time.perf_counter()
+        if blocks is not None:
+            blocks.append((pushed, finished))
         # A blocked push while the user paused is pause time, not feed backpressure.
         waited = max(0.0, (finished - pushed) - self._paused_within(pushed, finished))
         if ok:
@@ -1279,6 +1372,22 @@ class PlaybackController:
         if stream_kwargs:
             return adapter.synthesize_stream(spoken_text, voice, cancel, instruct, **stream_kwargs)
         return adapter.synthesize_stream(spoken_text, voice, cancel, instruct)
+
+    @staticmethod
+    def _adapter_production_intervals(adapter, start: float, end: float):
+        """Optional adapter hook: native synthesis spans on the shared perf_counter clock.
+
+        Raw spans are normalised and validated once by the interval helpers.
+        """
+        resolver = getattr(adapter, "production_intervals", None)
+        if not callable(resolver):
+            return ()
+        try:
+            raw = resolver(start, end)
+            return tuple(raw or ())
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never break playback
+            _log_error("adapter-production-intervals", exc, level=logging.DEBUG)
+            return ()
 
     def _finalize_utterance(self, feed: AudioFeed, metrics: dict, started: float,
                             error: str | None, superseded: bool, cancel_check=None) -> None:
@@ -1474,6 +1583,7 @@ class PlaybackController:
                     adapter, spoken_segment, voice, job_cancel, instruct, generation
                 )
                 feed_wait = 0.0
+                feed_blocks: list[tuple[float, float]] = []
                 adapter_seconds = 0.0
                 process_seconds = 0.0
                 segment_speech = 0.0
@@ -1521,7 +1631,9 @@ class PlaybackController:
                             )
                         if metrics["first_chunk_seconds"] is None:
                             metrics["first_chunk_seconds"] = round(now - started, 3)
-                        ok, wait = self._push_audio(feed, processed, last_meta, metrics, speech=True)
+                        ok, wait = self._push_audio(
+                            feed, processed, last_meta, metrics, speech=True, blocks=feed_blocks,
+                        )
                         feed_wait += wait
                         if not ok:
                             aborted = True
@@ -1535,15 +1647,20 @@ class PlaybackController:
                         except Exception:  # noqa: BLE001
                             pass
                 segment_ended = time.perf_counter()
-                segment_paused = self._paused_within(segment_started, segment_ended)
-                active_seconds = max(
-                    0.0,
-                    (segment_ended - segment_started) - segment_paused - feed_wait,
+                pause_overlaps = self._pause_overlaps(segment_started, segment_ended)
+                segment_paused = _covered_seconds(pause_overlaps)
+                native_intervals = self._adapter_production_intervals(
+                    adapter, segment_started, segment_ended,
+                )
+                active_seconds, native_seconds = _production_seconds(
+                    segment_started, segment_ended, pause_overlaps,
+                    feed_blocks, native_intervals,
                 )
                 _record(
                     "playback.segment", utterance_id,
                     index=seg_index,
                     active_seconds=active_seconds,
+                    native_seconds=native_seconds,
                     adapter_seconds=adapter_seconds,
                     process_seconds=process_seconds,
                     first_output_seconds=first_output if first_output is not None else -1.0,
@@ -1829,6 +1946,8 @@ class PlaybackController:
                 segments=len(segments), characters=len(text), load_seconds=load_seconds,
                 queue_wait_seconds=queue_wait, pronunciation_seconds=pronunciation_seconds,
             )
+            tracks_chapter_backend = hasattr(adapter, "chapter_backend")
+            prepared_backends: set[str] = set()
             stopped = False
             for index, (segment, _seg_start, _seg_end) in enumerate(segments):
                 if aborted():
@@ -1862,6 +1981,10 @@ class PlaybackController:
                 if not chunks:
                     raise RuntimeError("Synthese lieferte keine Audiodaten.")
                 self._chapters_store.append(chapter_id, index, chunks)
+                if tracks_chapter_backend:
+                    prepared_backends.add(_chapter_backend_value(
+                        getattr(adapter, "chapter_backend", "unknown")
+                    ))
                 _record(
                     "playback.prepare.segment", chapter_id,
                     index=index, chunks=len(chunks),
@@ -1871,7 +1994,14 @@ class PlaybackController:
             if stopped or aborted():
                 mark_cancelled()
                 return
-            self._chapters_store.finish(chapter_id)
+            if tracks_chapter_backend:
+                if len(prepared_backends) == 1 and "unknown" not in prepared_backends:
+                    prepared_backend = next(iter(prepared_backends))
+                else:
+                    prepared_backend = "unknown"
+                self._chapters_store.finish(chapter_id, backend=prepared_backend)
+            else:
+                self._chapters_store.finish(chapter_id)
             _record(
                 "playback.prepare.finish", chapter_id,
                 segments=len(segments), seconds=time.perf_counter() - started,

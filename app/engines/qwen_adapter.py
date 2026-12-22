@@ -50,6 +50,8 @@ class QwenAdapter(TTSEngine):
         self._speaker_map: dict[str, str] = {}
         self._active_voice_key: tuple | None = None
         self._producer: threading.Thread | None = None
+        self._production_lock = threading.Lock()
+        self._production_span: tuple[float, float] | None = None
 
     # -- voices ----------------------------------------------------------------
     def list_voices(self) -> list[Voice]:
@@ -122,6 +124,11 @@ class QwenAdapter(TTSEngine):
         if cancel is not None and cancel.is_set():
             raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
 
+        try:
+            candidate_library = generation_options.qwen_candidate_library()
+        except ValueError as exc:
+            raise EngineError(f"Qwen-Laufzeitkandidat nicht verwendbar: {exc}") from exc
+
         initial_voice = None
         if self._mode == "custom_voice":
             speakers = [s["id"] for s in self._qwen.get("speakers", [])]
@@ -144,6 +151,7 @@ class QwenAdapter(TTSEngine):
                 voice_cache_dir=str(root / "voices" / "qwen"),
                 local_files_only=True,
                 warmup=True,
+                library_path=candidate_library,
             )
         except Exception as exc:
             raise EngineError(self._translate_error(exc, gpu, phase="Laden")) from exc
@@ -265,6 +273,7 @@ class QwenAdapter(TTSEngine):
         if engine is None:
             raise EngineError("Qwen-Modell ist nicht geladen.")
         self._wait_previous_producer()
+        self._clear_production_span()
         self._select_voice(voice, instruct)
 
         # Remove stale chunks from a previously cancelled utterance. Safe to drain here
@@ -301,7 +310,12 @@ class QwenAdapter(TTSEngine):
                 if depth_at_start is not None:
                     fields["queue_depth"] = depth_at_start
                 performance.record("qwen_producer_start", **fields)
-                ok = engine.synthesize(text)
+                native_started = time.perf_counter()
+                try:
+                    ok = engine.synthesize(text)
+                finally:
+                    native_ended = time.perf_counter()
+                    self._record_production_span(native_started, native_ended)
                 synth_ms = (time.perf_counter() - synth_started) * 1000.0
                 depth_after = _queue_depth(engine)
                 fields = {"duration_ms": synth_ms, "ok": 1 if ok else 0}
@@ -406,6 +420,38 @@ class QwenAdapter(TTSEngine):
                 cancelled=1 if cancel.is_set() else 0,
             )
 
+    def _clear_production_span(self) -> None:
+        with self._production_lock:
+            self._production_span = None
+
+    def _record_production_span(self, started: float, ended: float) -> None:
+        if ended <= started:
+            return
+        with self._production_lock:
+            self._production_span = (started, ended)
+
+    def production_intervals(self, start: float, end: float) -> list[tuple[float, float]]:
+        """Last completed native synthesis interval overlapping [start, end] (perf_counter time).
+
+        Used by the playback worker to count parallel native production once even
+        while it is blocked pushing audio into a full feed. There is one native call
+        per segment, so only the last completed span is kept; it is cleared before
+        each new synthesis starts.
+        """
+        try:
+            start_value, end_value = float(start), float(end)
+        except (TypeError, ValueError):
+            return []
+        if end_value <= start_value:
+            return []
+        with self._production_lock:
+            span = self._production_span
+        if span is None:
+            return []
+        lo = max(span[0], start_value)
+        hi = min(span[1], end_value)
+        return [(lo, hi)] if hi > lo else []
+
     def _wait_previous_producer(self) -> None:
         previous = self._producer
         if previous is None:
@@ -442,6 +488,7 @@ class QwenAdapter(TTSEngine):
         engine, self._engine = self._engine, None
         self._active_voice_key = None
         self._producer = None
+        self._clear_production_span()
         if engine is not None:
             self._shutdown_engine(engine)
 

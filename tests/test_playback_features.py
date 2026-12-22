@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import copy
 import math
+import queue
 import sys
 import tempfile
 import threading
@@ -130,6 +131,9 @@ class FakeHandle:
         )
 
 
+_OMITTED = object()
+
+
 class FakeChapterStore:
     def __init__(self) -> None:
         self.chapters: dict[str, dict] = {}
@@ -137,12 +141,14 @@ class FakeChapterStore:
         self.created: list[tuple] = []
         self.begin_calls: list[tuple] = []
         self.finish_calls: list[str] = []
+        self.finish_backends: list[tuple] = []
         self.fail_calls: list[tuple[str, str]] = []
         self.cancel_calls: list[tuple] = []
         self.delete_calls: list[tuple] = []
         self.open_calls: list[tuple] = []
         self.open_cancel_calls: list[object] = []
         self.compatible_calls: list[tuple] = []
+        self.compatible_backends: list[tuple] = []
         self.on_open_replay = None
         self.handles: list[FakeHandle] = []
         self.shutdown_called = False
@@ -199,12 +205,15 @@ class FakeChapterStore:
             raise ValueError("empty segment")
         chapter["segments"].append(materialized)
 
-    def finish(self, chapter_id) -> None:
+    def finish(self, chapter_id, backend=_OMITTED) -> None:
         chapter = self.chapters[chapter_id]
         if chapter["state"] != "rendering":
             raise ValueError("not rendering")
         chapter["state"] = "ready"
+        if backend is not _OMITTED:
+            chapter["backend"] = backend
         self.finish_calls.append(chapter_id)
+        self.finish_backends.append((chapter_id, backend))
 
     def fail(self, chapter_id, error) -> None:
         chapter = self.chapters[chapter_id]
@@ -253,9 +262,18 @@ class FakeChapterStore:
         self.open_calls.append((owner, chapter_id, segment_index))
         return handle
 
-    def compatible(self, owner, chapter_id, model, voice_id) -> bool:
+    def compatible(self, owner, chapter_id, model, voice_id, backend=_OMITTED) -> bool:
         self.compatible_calls.append((owner, chapter_id, copy.deepcopy(model), voice_id))
+        self.compatible_backends.append(
+            (owner, chapter_id, backend) if backend is not _OMITTED
+            else (owner, chapter_id, _OMITTED)
+        )
         chapter = self.chapters.get(chapter_id)
+        if backend is not _OMITTED:
+            if backend in ("unknown", None):
+                return False
+            if chapter is None or chapter.get("backend") != backend:
+                return False
         return bool(chapter is not None and chapter["owner"] == owner and not chapter["deleted"])
 
     def shutdown(self) -> None:
@@ -280,6 +298,11 @@ class FakeEngine:
         self.factory = factory
         self.model = model
         self.config = dict(factory.config)
+        self.chapter_backends = list(self.config.get("chapter_backends", []))
+        if "chapter_backend" in self.config:
+            self.chapter_backend = self.config["chapter_backend"]
+        if "engine_id" in self.config:
+            self.engine_id = str(self.config["engine_id"])
         self.calls: list[dict] = []
         self.loads = 0
         self.unloads = 0
@@ -307,6 +330,8 @@ class FakeEngine:
             "generation": kwargs.get("generation"),
             "yielded": [],
         }
+        if self.chapter_backends:
+            self.chapter_backend = self.chapter_backends.pop(0)
         self.calls.append(call)
         index = self._call_index
         self._call_index += 1
@@ -359,6 +384,126 @@ class FakeEngine:
 
     def unload(self) -> None:
         self.unloads += 1
+
+    def production_intervals(self, start, end):
+        hook = self.config.get("production_intervals")
+        if hook is None:
+            return []
+        return hook(start, end)
+
+
+class ParallelProducerEngine(FakeEngine):
+    """Deterministic fake with native synthesis running in a producer thread.
+
+    The producer keeps working after queueing its chunks until ``native_gate`` is
+    released, mirroring Qwen's behaviour while the controller blocks in feed.push().
+    """
+
+    def __init__(self, factory: FakeEngineFactory, model: dict) -> None:
+        super().__init__(factory, model)
+        self.native_span: tuple[float, float] | None = None
+
+    def synthesize_stream(self, text, voice, cancel, instruct="", **kwargs):
+        call = {
+            "text": text, "voice": voice, "instruct": instruct,
+            "has_generation": "generation" in kwargs,
+            "generation": kwargs.get("generation"),
+            "yielded": [],
+        }
+        self.calls.append(call)
+        started = time.perf_counter()
+        gate = self.config.get("native_gate")
+        produced: "queue.Queue[object]" = queue.Queue()
+        first = pcm_bytes(0x58, 2400)
+        second = pcm_bytes(0x59, 2400)
+
+        def produce() -> None:
+            produced.put(AudioChunk(pcm=first, sample_rate=24000))
+            produced.put(AudioChunk(pcm=second, sample_rate=24000))
+            if gate is not None:
+                gate.wait(5.0)
+            self.native_span = (started, time.perf_counter())
+            produced.put(None)
+
+        worker = threading.Thread(target=produce, name="fake-native-producer", daemon=True)
+        worker.start()
+        try:
+            while True:
+                item = produced.get()
+                if item is None:
+                    break
+                if cancel.is_set():
+                    return
+                call["yielded"].append((item.pcm, item.sample_rate))
+                yield item
+        finally:
+            worker.join(2.0)
+
+    def production_intervals(self, start, end):
+        span = self.native_span
+        if span is None:
+            return []
+        lo = max(span[0], start)
+        hi = min(span[1], end)
+        return [(lo, hi)] if hi > lo else []
+
+
+class ProductionTimeMeasurementTests(unittest.TestCase):
+    """Deterministic interval cases for parallel native production and pauses."""
+
+    @staticmethod
+    def measure(start, end, pauses=(), feed_blocks=(), native=()):
+        return playback._production_seconds(start, end, pauses, feed_blocks, native)
+
+    def test_full_overlap_counts_parallel_native_production_once(self) -> None:
+        active, native = self.measure(0.0, 10.0, feed_blocks=[(2.0, 7.0)], native=[(2.0, 7.0)])
+        self.assertAlmostEqual(active, 10.0)
+        self.assertAlmostEqual(native, 5.0)
+
+    def test_partial_overlap_adds_only_the_non_buffer_share(self) -> None:
+        active, native = self.measure(0.0, 10.0, feed_blocks=[(2.0, 7.0)], native=[(3.0, 5.0)])
+        # Controller time outside the feed block is 5 s; native adds 2 s inside it.
+        self.assertAlmostEqual(active, 7.0)
+        self.assertAlmostEqual(native, 2.0)
+
+        crossing, crossing_native = self.measure(
+            0.0, 10.0, feed_blocks=[(2.0, 7.0)], native=[(5.0, 9.0)],
+        )
+        # Native extends past the feed block but overlaps controller time once.
+        self.assertAlmostEqual(crossing, 7.0)
+        self.assertAlmostEqual(crossing_native, 4.0)
+
+    def test_missing_overlap_leaves_pure_buffer_wait_excluded(self) -> None:
+        active, native = self.measure(0.0, 10.0, feed_blocks=[(2.0, 7.0)], native=[(0.0, 1.0)])
+        self.assertAlmostEqual(active, 5.0)
+        self.assertAlmostEqual(native, 1.0)
+
+        buffered, buffered_native = self.measure(0.0, 10.0, feed_blocks=[(3.0, 8.0)])
+        self.assertAlmostEqual(buffered, 5.0)
+        self.assertAlmostEqual(buffered_native, 0.0)
+
+    def test_pause_inside_synthesis_is_excluded_even_when_native_runs(self) -> None:
+        active, native = self.measure(
+            0.0, 10.0, pauses=[(3.0, 5.0)], feed_blocks=[(5.0, 9.0)], native=[(2.0, 8.0)],
+        )
+        # Non-paused controller time outside the feed block: [0,3] + [9,10] = 4 s.
+        # Native without pause: [2,3] + [5,8] = 4 s.
+        self.assertAlmostEqual(active, 7.0)
+        self.assertAlmostEqual(native, 4.0)
+
+        in_pause, in_pause_native = self.measure(
+            0.0, 10.0, pauses=[(2.0, 4.0)], feed_blocks=[(5.0, 8.0)], native=[(2.0, 4.0)],
+        )
+        self.assertAlmostEqual(in_pause, 5.0)
+        self.assertAlmostEqual(in_pause_native, 0.0)
+
+    def test_fragmented_overlapping_intervals_merge_before_counting(self) -> None:
+        active, native = self.measure(
+            0.0, 10.0, feed_blocks=[(2.0, 4.0), (4.0, 7.0)],
+            native=[(2.0, 4.0), (4.0, 7.0), (2.0, 4.0)],
+        )
+        self.assertAlmostEqual(active, 10.0)
+        self.assertAlmostEqual(native, 5.0)
 
 
 class PlaybackFeatureTests(unittest.TestCase):
@@ -901,6 +1046,102 @@ class PlaybackFeatureTests(unittest.TestCase):
             for controller in self._controllers:
                 controller.shutdown()
             self._controllers.clear()
+
+    # -- backend contract, chapter backend + parallel production measurement -------
+    def test_prepare_tracks_confirmed_adapter_backend(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(
+            chunk_frames=480, chunks_per_call=1, base_fill=0x00F1,
+            chapter_backend="cuda", engine_id="omnivoice",
+        )
+        chapter_id = controller.prepare("owner", {}, "fake", "Eins. Zwei.", "fake:de")
+        self._wait_chapter("owner", chapter_id, "ready")
+        self.assertEqual(self.store.finish_backends[-1], (chapter_id, "cuda"))
+
+    def test_prepare_mixed_or_unconfirmed_backends_finish_unknown(self) -> None:
+        cases = (
+            (["cuda", "vulkan"], "unknown"),
+            (["unknown", "unknown"], "unknown"),
+            (["cuda", "unknown"], "unknown"),
+            (["cpu", "cpu"], "cpu"),
+        )
+        for values, expected in cases:
+            with self.subTest(values=values):
+                self.factory.config.update(
+                    chunk_frames=480, chunks_per_call=1, base_fill=0x00F2,
+                    chapter_backends=list(values),
+                )
+                controller = self._controller()
+                chapter_id = controller.prepare("owner", {}, "fake", "Eins. Zwei.", "fake:de")
+                self._wait_chapter("owner", chapter_id, "ready")
+                self.assertEqual(self.store.finish_backends[-1], (chapter_id, expected))
+
+    def test_prepare_without_backend_attribute_uses_legacy_finish(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x00F3)
+        chapter_id = controller.prepare("owner", {}, "fake", "Eins.", "fake:de")
+        self._wait_chapter("owner", chapter_id, "ready")
+        self.assertFalse(hasattr(self._engine(), "chapter_backend"))
+        self.assertEqual(self.store.finish_backends[-1], (chapter_id, _OMITTED))
+
+    def test_chapters_view_compatible_forwards_backend_only_for_loaded_omnivoice(self) -> None:
+        chapter_id = self._ready_chapter(owner="owner")
+        self.store.chapters[chapter_id]["backend"] = "cuda"
+        controller = self._controller()
+        model = {"id": "fake", "name": "Fake", "engine": "omnivoice"}
+
+        controller._adapter = SimpleNamespace(engine_id="omnivoice", chapter_backend="cuda")
+        self.assertTrue(controller.chapters.compatible("owner", chapter_id, model, "fake:de"))
+        self.assertEqual(self.store.compatible_backends[-1], ("owner", chapter_id, "cuda"))
+
+        controller._adapter = SimpleNamespace(engine_id="omnivoice", chapter_backend="bogus")
+        self.assertFalse(controller.chapters.compatible("owner", chapter_id, model, "fake:de"))
+        self.assertEqual(self.store.compatible_backends[-1], ("owner", chapter_id, "unknown"))
+
+        controller._adapter = SimpleNamespace(chapter_backend="vulkan")
+        self.store.chapters[chapter_id]["backend"] = "vulkan"
+        self.assertTrue(controller.chapters.compatible("owner", chapter_id, model, "fake:de"))
+        self.assertEqual(self.store.compatible_backends[-1], ("owner", chapter_id, "vulkan"))
+
+        # A loaded adapter of another engine keeps the legacy call without backend.
+        controller._adapter = SimpleNamespace(engine_id="qwen", chapter_backend="cuda")
+        self.assertTrue(controller.chapters.compatible("owner", chapter_id, model, "fake:de"))
+        self.assertIs(self.store.compatible_backends[-1][2], _OMITTED)
+        controller._adapter = None
+
+    def test_parallel_production_during_blocked_feed_wait_is_counted_once(self) -> None:
+        gate = threading.Event()
+        self.factory.config.update(
+            chunk_frames=2400, chunks_per_call=2, base_fill=0x00F4, native_gate=gate,
+        )
+        with mock.patch.object(
+            playback, "create_engine",
+            side_effect=lambda model: ParallelProducerEngine(self.factory, model),
+        ):
+            controller = self._controller()
+            controller._models["fake"]["playback_buffer_seconds"] = 0.05
+            uid = controller.speak("fake", "Hallo Welt.", "fake:de", 1.0)
+            self._wait_for(
+                lambda: controller._feed is not None
+                and controller._feed.buffered_seconds() >= 0.09,
+                3.0, "first chunk buffered",
+            )
+            time.sleep(0.1)  # controller is now blocked pushing the second chunk
+            gate.set()
+            engine = self.factory.instances[-1]
+            self._wait_for(lambda: engine.native_span is not None, 2.0, "native producer finished")
+            time.sleep(0.05)  # producer finished while the feed is still full
+            chunks = self._drain(controller, uid)
+            self._wait_done(controller)
+        self.assertGreaterEqual(len(self._speech_chunks(chunks)), 1)
+        segments = [fields for name, fields in self.performance.events("playback.segment")]
+        self.assertEqual(len(segments), 1)
+        event = segments[0]
+        self.assertGreater(event["native_seconds"], 0.05)
+        self.assertGreater(event["feed_wait_seconds"], event["native_seconds"] * 0.5)
+        self.assertGreaterEqual(event["active_seconds"], event["native_seconds"] - 0.02)
+        self.assertGreater(event["active_seconds"], event["feed_wait_seconds"] * 0.5)
+        self.assertGreater(self.events["metrics"][-1]["speech_seconds"], 0.0)
 
     # -- rapid restart / stale sessions ----------------------------------------------
     def test_rapid_restart_supersedes_previous_job(self) -> None:
