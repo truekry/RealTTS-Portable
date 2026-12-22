@@ -2188,16 +2188,13 @@ class PreparedFileStoreTests(unittest.TestCase):
         outside = Path(self._tmp.name) / "outside.wav"
         outside.write_bytes(b"outside")
         link = self.root / f"{saved['id']}.wav"
-        try:
-            link.unlink()
-            os.symlink(outside, link)
-        except (OSError, NotImplementedError):
-            self.skipTest("Symlinks sind in dieser Umgebung nicht verfügbar")
-        with self.assertRaises(ValueError):
-            self.store.get_audio(saved["id"])
-        with self.assertRaises(ValueError):
-            self.store.delete(saved["id"])
+        with mock.patch.object(prepared_files, "_is_link", side_effect=lambda p: Path(p) == link):
+            with self.assertRaises(ValueError):
+                self.store.get_audio(saved["id"])
+            with self.assertRaises(ValueError):
+                self.store.delete(saved["id"])
         self.assertEqual(outside.read_bytes(), b"outside")
+        self.assertIsNotNone(self.store.get_audio(saved["id"]))
 
 
 if __name__ == "__main__":
