@@ -1,6 +1,6 @@
 # RealTTS Portable
 
-**Version 1.3** · Portable Windows text-to-speech application with a browser interface and client-side audio playback.<br>
+**Version 1.3.1** · Portable Windows text-to-speech application with a browser interface and client-side audio playback.<br>
 License: MIT (see [`LICENSE`](LICENSE)) for the original RealTTS Portable source code; third-party components and models keep their own licenses.
 
 RealTTS Portable bundles a Python runtime, native TTS engines, and a local web UI in one folder. It runs offline after the models are downloaded, needs no account, and sends no telemetry. Audio is always played in the browser of the client PC that has the web interface open (Web Audio API), so the server itself does not need an audio output device.
@@ -17,7 +17,7 @@ RealTTS Portable bundles a Python runtime, native TTS engines, and a local web U
 - **Client-side playback** - the server produces 24 kHz mono PCM chunks; the browser pulls them via long-poll and plays them with the Web Audio API. Pause, resume, stop, volume, and pitch-preserving WSOLA speed changes work during playback.
 - **Current sentence highlight** - while reading aloud, the sentence currently being spoken is highlighted in the text editor, following actual audio playback (including pause/resume), and cleared when playback stops or finishes.
 - **Drag & drop text files** - drop one or more text files (`.txt`, `.md`, `.csv`, `.json`, `.log`, script/source text, etc., max. 2 MB each) onto the text editor to load their content; multiple files are joined with a blank line and non-text files are rejected with a message.
-- **Built-in GitHub updater** - `Update.bat` (separate from `Start.bat`) checks the repository's `main` branch for source updates and applies them while preserving all user data, settings, models, voices, and the embedded Python runtime.
+- **Built-in GitHub updater** - `Update.bat` (separate from `Start.bat`) resolves the latest commit on `main` to an exact commit SHA, verifies TLS using the Windows certificate store plus the bundled Mozilla CA bundle (`app/cacert.pem`, with verified Windows `curl.exe` as fallback and HTTPS only including redirects), stages the changed managed files for that commit, verifies each downloaded file's Git blob hash before installing anything, and preserves all user data, settings, models, voices, and the embedded Python runtime.
 - **Streaming and sentence handling** - sentence-wise synthesis with a resident OmniVoice server and optional pre-buffer (about 4 s of audio) for OmniVoice and Qwen3-TTS to avoid pauses between sentences.
 - **Voice cloning** – upload a clean reference recording (WAV/FLAC/OGG, 1–60 s, max 25 MB) with optional transcript for Qwen (required for OmniVoice). Cloned voices can be exported to and imported from portable JSON files (`.realtts-clone.json`, audio embedded as Base64). Designed voice profiles are stored on the server as well, but are not exportable.
 - **Model library** – search, filter, download with progress and resume, SHA-256 verification, activate, unload/switch, and delete models directly in the UI.
@@ -59,14 +59,35 @@ No system Python installation is required; `Start.bat` uses the bundled `python_
 
 Close RealTTS Portable, then double-click `Update.bat` (or run `Update.bat --check` to only check without installing, or `Update.bat --yes` to install without prompting).
 
-- Queries the latest commit on `main` of `https://github.com/truekry/RealTTS-Portable` and compares it with the local `.realtts-commit` marker via the GitHub compare API.
+- Queries the latest commit on `main` of `https://github.com/truekry/RealTTS-Portable`, resolves it to an exact commit SHA, and compares that SHA with the local `.realtts-commit` marker via the GitHub compare API. The compare call and all downloaded files are pinned to that exact commit SHA, not a moving branch name.
+- **Verified TLS only:** Python verifies HTTPS connections using the Windows certificate store plus the bundled Mozilla CA bundle at `app/cacert.pem` (sourced from <https://curl.se/ca/cacert.pem>). If Python's trust chain fails, the updater falls back to Windows `curl.exe` with certificate and hostname verification enabled. Only HTTPS URLs are allowed, including redirects (`--proto =https --proto-redir =https`); `-k`, `--insecure`, and unverified SSL contexts are never used. If no verified connection can be established, the updater aborts with a clear error and links to the manual download on GitHub Releases.
 - **Strictly newer only:** updates are installed only when GitHub `main` is a newer descendant of the local commit (`status: ahead`). If the remote is the same, older (`behind`), or history diverged, or the marker is missing/invalid, nothing is downloaded and no files are overwritten.
-- **Minimal download:** only files changed between the local commit and the remote commit that are part of the managed source scope (`app/`, `bin/`, `tests/`, `config/models.json`, `config/config.yaml`, `README.md`, `Start.bat`, `Update.bat`, `package_release.py`, `LICENSE`) are downloaded individually from `raw.githubusercontent.com`. Unchanged files are never downloaded, removed upstream files are deleted, and all downloads are staged before any file is replaced.
+- **Minimal download with integrity check:** only files changed between the local commit and the target commit that are part of the managed source scope (`app/`, `bin/`, `tests/`, `config/models.json`, `config/config.yaml`, `README.md`, `Start.bat`, `Update.bat`, `package_release.py`, `LICENSE`) are downloaded individually from `raw.githubusercontent.com` at the exact commit SHA. Unchanged files are never downloaded. All downloads are staged in a temporary folder under `cache/update-*/` and checked against the Git blob SHA-1 reported by GitHub before any target file is replaced; an interrupted download, missing commit/hash, or hash mismatch aborts with all local files and the marker unchanged.
 - **Config preservation:** `config/config.yaml` is only installed when it does not exist locally; an existing `config.yaml` is always skipped so local settings are never overwritten by an update.
 - **Safe rollback:** if applying a file fails, all changed files are rolled back best-effort (files already matching their backup are skipped, newly created files are removed again, and the marker is restored). If a file cannot be restored (for example because it is locked), the remaining files are still processed and the backup folder under `cache/update-*/backup` is kept and named in the error message instead of being deleted.
-- **Self-update:** the updater also replaces `Update.bat` and adds `package_release.py`. `Update.bat` replaces itself while running: the current updater window finishes with the old lines, and the next `Update.bat` run uses the new version. If Windows blocks replacing the running batch file, the update reports an error and rolls back.
-- Preserves user data: `config/settings.json`, `config/access_token.txt`, `voices/`, `models/`, `logs/`, `cache/`, `python_embeded/`, and `.git/`.
+- **Commit marker last:** `.realtts-commit` is updated only after every downloaded file has been verified and all file replacements/removals have succeeded.
+- **Self-update:** the updater also replaces `Update.bat` and `package_release.py`. `Update.bat` replaces itself while running: the current updater window finishes with the old lines, and the next `Update.bat` run uses the new version. If Windows blocks replacing the running batch file, the update reports an error and rolls back.
+- Preserves user data: `config/settings.json`, `config/access_token.txt`, `config/config.yaml` (existing), `voices/`, `models/`, `logs/`, `cache/` (except temporary update staging), `python_embeded/`, and `.git/`.
 - Requires an internet connection; `--check` only reports the remote commit and the list of changed managed files and never modifies files.
+
+#### Manual update (including upgrading from 1.2 or 1.3)
+
+The updater shipped with RealTTS Portable 1.2 and 1.3 could fall back to an unverified TLS connection. Do not use that old `Update.bat` to upgrade from 1.2 or 1.3. Instead, perform a manual ZIP update:
+
+1. Close RealTTS Portable completely (close the `Start.bat` console window).
+2. Download the corrected release ZIP (`RealTTS-Portable-<version>-win64.zip`) from the [GitHub Releases page](https://github.com/truekry/RealTTS-Portable/releases/latest) in your browser.
+3. Extract the ZIP into a **new, empty folder**; do not extract it over the old folder.
+4. Copy your existing user data from the old folder into the same paths in the new folder:
+   - `config/settings.json` (active model, volume, speed, and other runtime settings)
+   - `config/access_token.txt` (if present; otherwise a new token is generated on first start)
+   - `config/config.yaml` **only if you customized it** (for example server mode, bind address, port, or a fixed access token); otherwise keep the new default
+   - `voices/` (uploaded reference voices, saved voice profiles, and `pronunciation.json`)
+   - `models/` (downloaded model weights; you can move instead of copy to avoid using extra disk space)
+   - optionally `logs/` if you want to keep old logs
+5. Leave `app/`, `bin/`, `tests/`, `Update.bat`, `package_release.py`, `README.md`, `Start.bat`, `python_embeded/`, and `.realtts-commit` from the new ZIP in place. Do not copy `cache/`, `.realtts-commit`, or the old program files from the old folder.
+6. Start the new folder with `Start.bat`, check that your voices and models are listed and your settings are applied, then remove the old folder when you no longer need it.
+
+Browser-stored UI preferences (interface language and playback buffer) stay in the browser's `localStorage` for the same server address; they do not need to be copied.
 
 ### Creating a clean release package
 
@@ -75,11 +96,12 @@ Do not copy or zip the working/release folder directly; a clean release must be 
 Build a clean release folder from the Git-tracked files plus `python_embeded` (runtime data, secrets, settings, logs, cache, model and voice files are excluded; tracked `.gitkeep` files and `config/models.json` / `config/config.yaml` are kept; a fresh `.realtts-commit` from the current Git `HEAD` is written for the updater):
 
 ```powershell
-python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.3
-python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.3 --zip
+python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.3.1
+python_embeded\python.exe package_release.py --dest ..\RealTTS-Portable-1.3.1 --zip
 ```
 
 - The packager refuses to build when tracked files have uncommitted changes (`git status --porcelain --untracked-files=no` is non-empty), so the release always matches its `.realtts-commit` marker. Commit or discard local edits first.
+- `app/cacert.pem` (the Mozilla CA bundle used by the updater) must be tracked in Git; the packager refuses to build a release ZIP without it.
 - The target folder must not exist as a non-empty directory, and the source folder (including its runtime secrets, user data and models) is never modified or deleted. The new folder is assembled in a temporary sibling directory and only renamed into place after all copies and the marker succeed; with `--zip`, the archive is written to a temporary file and only then replaces an existing `<dest>.zip`. A failed run therefore leaves no partial destination and keeps any previous archive.
 - If this folder has already been copied or shared with its runtime data, rotate the access token: delete `config/access_token.txt` (and clear any fixed `access-token` in `config/config.yaml`) so a new token is generated on the next start.
 
@@ -116,7 +138,8 @@ RealTTS-Portable/
 ├─ package_release.py         # Builds a clean release folder/zip from Git files + python_embeded
 ├─ app/
 │  ├─ main.py                 # Local HTTP server + browser UI launcher
-│  ├─ update.py               # GitHub source updater (stdlib only)
+│  ├─ update.py               # GitHub source updater (stdlib only, verified TLS)
+│  ├─ cacert.pem              # Bundled Mozilla CA bundle for updater TLS verification
 │  ├─ version.py              # Application version
 │  ├─ core/                   # Settings, playback worker, audio processing, clones, designs
 │  ├─ engines/                # Piper, Qwen3-TTS, OmniVoice adapters
@@ -173,7 +196,8 @@ This project builds on and integrates the work of these open-source projects and
 
 ### Runtime and libraries
 
-- **Python 3.12.10 Embeddable Package** – <https://www.python.org/> (PSF License)
+- **Python 3.12.10 Embeddable Package** - <https://www.python.org/> (PSF License)
+- **Mozilla CA Root Certificates (bundled as `app/cacert.pem`)** - extracted by curl from Mozilla's CA root store: <https://curl.se/docs/caextract.html> <https://curl.se/ca/cacert.pem>
 - **RealtimeTTS 0.8.10** – <https://github.com/KoljaB/RealtimeTTS> (MIT, with `LICENSING_ADDENDUM.md`)
 - **realtimetts-qwen-native / qwentts.cpp 0.2.0** – <https://pypi.org/project/realtimetts-qwen-native/> (MIT, CUDA 12 wheel)
 - **ONNX Runtime 1.32.0** – <https://github.com/microsoft/onnxruntime> (MIT)

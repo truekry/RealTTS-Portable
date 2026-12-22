@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import filecmp
+import hashlib
+import http.client
 import io
 import json
 import os
@@ -18,6 +20,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -35,6 +38,12 @@ BRANCH = "main"
 ROOT = Path(__file__).resolve().parents[1]
 MARKER_NAME = ".realtts-commit"
 USER_AGENT = "RealTTS-Portable-Updater"
+CACERT_FILE = _APP_DIR / "cacert.pem"
+RELEASES_URL = f"https://github.com/{REPO}/releases/latest"
+MANUAL_DOWNLOAD_HINT = (
+    f"Bitte das aktuelle Release-ZIP manuell von GitHub Releases herunterladen: {RELEASES_URL} "
+    "und die vorhandenen Benutzerdaten übernehmen (Anleitung in README.md)."
+)
 COMMITS_URL = f"https://api.github.com/repos/{REPO}/commits/{BRANCH}"
 COMPARE_URL = f"https://api.github.com/repos/{REPO}/compare/"
 RAW_URL = f"https://raw.githubusercontent.com/{REPO}/"
@@ -72,16 +81,90 @@ def _is_cert_error(exc: BaseException) -> bool:
     )
 
 
-def _cert_text_error(text: str) -> bool:
-    lowered = text.lower()
-    return any(token in lowered for token in (
-        "certificate", "ssl", "schannel", "issuer", "crl", "tls", "sec_e_",
+def _is_tls_error(exc: BaseException) -> bool:
+    if _is_cert_error(exc):
+        return True
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, ssl.SSLError) or isinstance(exc, ssl.SSLError):
+        return True
+    text = f"{reason} {exc}".lower()
+    return any(token in text for token in (
+        "certificate", "ssl", "tls", "schannel", "issuer", "sec_e_",
     ))
 
 
+def _network_error_message(prefix: str, exc: BaseException) -> str:
+    if _is_tls_error(exc):
+        return (
+            f"{prefix}: Sichere HTTPS-Verbindung fehlgeschlagen (TLS-Zertifikats- und "
+            f"Hostnamenprüfung). {MANUAL_DOWNLOAD_HINT} Details: {exc}"
+        )
+    return (
+        f"{prefix}: {exc}. Bitte Internetverbindung prüfen oder das Release-ZIP manuell "
+        f"von GitHub Releases herunterladen: {RELEASES_URL}"
+    )
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """Windows/system trust store plus bundled Mozilla CA bundle; verification always on."""
+    context = ssl.create_default_context()
+    if CACERT_FILE.is_file():
+        try:
+            context.load_verify_locations(cafile=str(CACERT_FILE))
+        except (OSError, ssl.SSLError) as exc:
+            raise UpdateError(
+                f"Mitgeliefertes CA-Bundle konnte nicht geladen werden ({CACERT_FILE}): {exc}. "
+                + MANUAL_DOWNLOAD_HINT
+            ) from exc
+    if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
+        raise UpdateError(
+            "TLS-Zertifikats- und Hostnamenprüfung sind nicht aktiv; es wird nichts geladen. "
+            + MANUAL_DOWNLOAD_HINT
+        )
+    return context
+
+
+def _require_https(url: str) -> None:
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != "https" or not parts.netloc:
+        raise UpdateError(
+            f"Unsichere URL abgelehnt (nur HTTPS erlaubt): {url!r}. {MANUAL_DOWNLOAD_HINT}"
+        )
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow HTTPS redirects only, never downgrade to HTTP or another scheme."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        if urllib.parse.urlsplit(target).scheme.lower() != "https":
+            raise UpdateError(
+                f"Weiterleitung auf eine unsichere Adresse wurde blockiert (nur HTTPS erlaubt): {target}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _urlopen_https(request: urllib.request.Request, timeout: float, context: ssl.SSLContext):
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=context),
+        _HttpsOnlyRedirectHandler(),
+    )
+    return opener.open(request, timeout=timeout)
+
+
+def _find_curl() -> str | None:
+    if os.name == "nt":
+        system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+        system_curl = Path(system_root) / "System32" / "curl.exe"
+        if system_curl.is_file():
+            return str(system_curl)
+    return shutil.which("curl.exe") or shutil.which("curl")
+
+
 def _curl_fetch(request: urllib.request.Request, timeout: float) -> bytes:
-    """Fallback via Windows/system curl when Python's OpenSSL trust chain fails."""
-    curl = shutil.which("curl.exe") or shutil.which("curl")
+    """Fallback via Windows/system curl with verified TLS and HTTPS-only redirects."""
+    _require_https(request.full_url)
+    curl = _find_curl()
     if not curl:
         raise OSError("curl nicht gefunden")
     header_args: list[str] = []
@@ -89,67 +172,48 @@ def _curl_fetch(request: urllib.request.Request, timeout: float) -> bytes:
         if key.lower() == "host":
             continue
         header_args.extend(["-H", f"{key}: {value}"])
-    base = [
-        curl, "-sS", "-L", "-f",
+    args = [
+        curl, "-q", "-sS", "-L", "-f",
+        "--proto", "=https",
+        "--proto-redir", "=https",
         "--connect-timeout", str(max(1, min(15, int(timeout)))),
         "--max-time", str(max(1, int(timeout))),
-    ]
-    errors: list[str] = []
-    for insecure in (False, True):
-        args = list(base)
-        if insecure:
-            args.append("-k")
-        args += header_args + [request.full_url]
-        try:
-            proc = subprocess.run(
-                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=float(timeout) + 5.0,
-                creationflags=0x08000000 if os.name == "nt" else 0,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            errors.append(str(exc))
-            break
-        if proc.returncode == 0:
-            if insecure:
-                print(
-                    "[RealTTS-Update] Hinweis: TLS-Zertifikatsprüfung über Python/curl nicht möglich; "
-                    "verwende curl-Fallback ohne Zertifikatsprüfung.",
-                    file=sys.stderr,
-                )
-            return proc.stdout
-        message = proc.stderr.decode("utf-8", "replace").strip() or f"curl Exit-Code {proc.returncode}"
-        errors.append(message)
-        if insecure or not _cert_text_error(message):
-            break
-    raise OSError("; ".join(errors) or "curl-Fehler")
+    ] + header_args + [request.full_url]
+    try:
+        proc = subprocess.run(
+            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=float(timeout) + 5.0,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise OSError(str(exc)) from exc
+    if proc.returncode == 0:
+        return proc.stdout
+    message = proc.stderr.decode("utf-8", "replace").strip() or f"curl Exit-Code {proc.returncode}"
+    raise OSError(message)
 
 
 def _open_url(request: urllib.request.Request, timeout: float):
-    """urllib.request.urlopen mit Wiederholungen und Zertifikats-Fallback."""
+    """HTTPS-only fetch with TLS verification, Windows curl fallback and no insecure retry."""
+    _require_https(request.full_url)
     last: BaseException | None = None
     for attempt in range(3):
         try:
-            return urllib.request.urlopen(request, timeout=timeout)
+            return _urlopen_https(request, timeout, _ssl_context())
+        except UpdateError:
+            raise
         except urllib.error.HTTPError:
             raise
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            if _is_cert_error(exc):
+        except (urllib.error.URLError, TimeoutError, OSError, ssl.SSLError) as exc:
+            if _is_tls_error(exc):
                 try:
                     return io.BytesIO(_curl_fetch(request, timeout))
                 except OSError as curl_exc:
-                    try:
-                        print(
-                            "[RealTTS-Update] Hinweis: TLS-Zertifikatsprüfung nicht möglich; "
-                            "verwende Python-Fallback ohne Zertifikatsprüfung.",
-                            file=sys.stderr,
-                        )
-                        return urllib.request.urlopen(
-                            request, timeout=timeout, context=ssl._create_unverified_context()
-                        )
-                    except Exception as fallback_exc:  # noqa: BLE001
-                        raise urllib.error.URLError(
-                            f"{exc}; curl: {curl_exc}; ungeprüft: {fallback_exc}"
-                        ) from fallback_exc
+                    raise UpdateError(
+                        "Sichere HTTPS-Verbindung fehlgeschlagen (TLS-Zertifikats- und "
+                        f"Hostnamenprüfung). Details: {exc}; curl: {curl_exc}. "
+                        + MANUAL_DOWNLOAD_HINT
+                    ) from curl_exc
             last = exc
             if attempt < 2:
                 time.sleep(0.3 * (attempt + 1))
@@ -177,12 +241,12 @@ def check_remote() -> dict[str, str]:
     try:
         with _open_url(request, API_TIMEOUT) as response:
             payload = json.loads(response.read().decode("utf-8"))
+    except UpdateError as exc:
+        raise UpdateError(f"GitHub-Abfrage fehlgeschlagen: {exc}") from exc
     except urllib.error.HTTPError as exc:
         raise UpdateError(f"GitHub-Abfrage fehlgeschlagen: HTTP {exc.code} {exc.reason}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise UpdateError(
-            f"GitHub-Abfrage fehlgeschlagen. Bitte Internetverbindung prüfen. Details: {exc}"
-        ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError, ssl.SSLError, http.client.HTTPException) as exc:
+        raise UpdateError(_network_error_message("GitHub-Abfrage fehlgeschlagen", exc)) from exc
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise UpdateError("GitHub-Antwort konnte nicht gelesen werden (ungültiges JSON).") from exc
 
@@ -194,7 +258,7 @@ def check_remote() -> dict[str, str]:
         url = payload.get("html_url", "")
     except (KeyError, TypeError) as exc:
         raise UpdateError("Unerwartete Antwort von GitHub (erwartete Felder fehlen).") from exc
-    if not isinstance(sha, str) or not sha.strip():
+    if not isinstance(sha, str) or not _SHA_RE.match(sha.strip()):
         raise UpdateError("Unerwartete Antwort von GitHub (ungültiger Commit-Hash).")
     return {
         "sha": sha.strip(),
@@ -216,17 +280,17 @@ def compare_commits(base: str, head: str) -> dict:
     try:
         with _open_url(request, API_TIMEOUT) as response:
             payload = json.loads(response.read().decode("utf-8"))
+    except UpdateError as exc:
+        raise UpdateError(f"GitHub-Vergleich fehlgeschlagen: {exc}") from exc
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise UpdateError(
                 f"Vergleich fehlgeschlagen: Commit {base[:7]} ist auf GitHub nicht bekannt. "
-                "Bitte das aktuelle Release-Archiv verwenden."
+                f"Bitte das aktuelle Release-ZIP manuell von GitHub Releases herunterladen: {RELEASES_URL}"
             ) from exc
         raise UpdateError(f"GitHub-Vergleich fehlgeschlagen: HTTP {exc.code} {exc.reason}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise UpdateError(
-            f"GitHub-Vergleich fehlgeschlagen. Bitte Internetverbindung prüfen. Details: {exc}"
-        ) from exc
+    except (urllib.error.URLError, TimeoutError, OSError, ssl.SSLError, http.client.HTTPException) as exc:
+        raise UpdateError(_network_error_message("GitHub-Vergleich fehlgeschlagen", exc)) from exc
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise UpdateError("GitHub-Antwort konnte nicht gelesen werden (ungültiges JSON).") from exc
 
@@ -249,7 +313,8 @@ def compare_commits(base: str, head: str) -> dict:
     if len(raw_files) >= 300:
         raise UpdateError(
             "Der Vergleich umfasst 300 oder mehr geänderte Dateien; GitHub liefert höchstens 300 "
-            "Einträge, das Update wäre unvollständig. Bitte das aktuelle Release-Archiv verwenden."
+            f"Einträge, das Update wäre unvollständig. Bitte das aktuelle Release-ZIP manuell von "
+            f"GitHub Releases herunterladen: {RELEASES_URL}"
         )
     files: list[dict] = []
     for item in raw_files:
@@ -262,6 +327,7 @@ def compare_commits(base: str, head: str) -> dict:
             "filename": item["filename"],
             "status": str(item.get("status") or ""),
             "previous_filename": str(item.get("previous_filename") or ""),
+            "sha": str(item.get("sha") or ""),
         })
     return {"status": status, "ahead_by": ahead_by, "behind_by": behind_by, "files": files}
 
@@ -302,10 +368,23 @@ def plan_file_changes(root: Path, files: list[dict]) -> tuple[list[str], list[st
     return downloads, removals
 
 
+def _git_blob_sha_file(path: Path) -> str:
+    """Git-Blob-SHA-1 einer Datei berechnen (wie GitHub sie im Compare-API liefert)."""
+    size = path.stat().st_size
+    digest = hashlib.sha1()
+    digest.update(f"blob {size}\0".encode("ascii"))
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def download_file(rel: str, sha: str, dest: Path) -> None:
-    """Eine einzelne Datei des Ziel-Commits herunterladen (raw.githubusercontent.com)."""
+    """Eine einzelne Datei des konkreten Ziel-Commits herunterladen (raw.githubusercontent.com)."""
     if not _valid_rel_path(rel):
         raise UpdateError(f"Unsicherer Dateipfad im Update: {rel!r}")
+    if not _SHA_RE.match(str(sha or "")):
+        raise UpdateError("Kein gültiger Commit-Hash angegeben.")
     url = RAW_URL + urllib.parse.quote(sha, safe="") + "/" + urllib.parse.quote(rel, safe="/")
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
@@ -313,10 +392,12 @@ def download_file(rel: str, sha: str, dest: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         with _open_url(request, DOWNLOAD_TIMEOUT) as response, open(dest, "wb") as out:
             shutil.copyfileobj(response, out, length=64 * 1024)
+    except UpdateError as exc:
+        raise UpdateError(f"Download von {rel} fehlgeschlagen: {exc}") from exc
     except urllib.error.HTTPError as exc:
         raise UpdateError(f"Download von {rel} fehlgeschlagen: HTTP {exc.code} {exc.reason}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise UpdateError(f"Download von {rel} fehlgeschlagen. Bitte Internetverbindung prüfen. Details: {exc}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError, ssl.SSLError, http.client.HTTPException) as exc:
+        raise UpdateError(_network_error_message(f"Download von {rel} fehlgeschlagen", exc)) from exc
 
 
 def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None) -> tuple[int, int, int]:
@@ -337,19 +418,47 @@ def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None)
     if not downloads and not removals:
         _write_marker(root, sha)
         return 0, 0, 0
-    staging = root / "cache" / f"update-{os.getpid()}"
-    backup_dir = staging / "backup"
+
+    expected_hashes: dict[str, str] = {}
+    for item in files or []:
+        filename = str(item.get("filename") or "")
+        blob_sha = str(item.get("sha") or "").strip()
+        if filename and _SHA_RE.match(blob_sha):
+            expected_hashes[filename] = blob_sha.lower()
+    missing_hashes = [rel for rel in downloads if rel not in expected_hashes]
+    if missing_hashes:
+        raise UpdateError(
+            "Integritätsprüfung nicht möglich: GitHub hat für folgende Dateien keinen gültigen "
+            f"Datei-Hash geliefert: {', '.join(missing_hashes[:5])}. Es wurde nichts installiert. "
+            + MANUAL_DOWNLOAD_HINT
+        )
+
+    staging: Path | None = None
+    backup_dir: Path | None = None
     keep_staging = False
     try:
-        if staging.exists():
-            shutil.rmtree(staging)
-        staging.mkdir(parents=True, exist_ok=True)
+        cache_dir = root / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f"update-{os.getpid()}-", dir=cache_dir))
+        backup_dir = staging / "backup"
         total_bytes = 0
         for rel in downloads:
             dest = staging.joinpath(*rel.split("/"))
             dest.parent.mkdir(parents=True, exist_ok=True)
             fetch(rel, sha, dest)
-            total_bytes += dest.stat().st_size if dest.is_file() else 0
+            if not dest.is_file():
+                raise UpdateError(
+                    f"Download von {rel} unvollständig: Datei fehlt im temporären Ordner. "
+                    "Es wurde nichts installiert. " + MANUAL_DOWNLOAD_HINT
+                )
+            actual = _git_blob_sha_file(dest)
+            expected = expected_hashes[rel]
+            if actual.lower() != expected:
+                raise UpdateError(
+                    f"Integritätsprüfung fehlgeschlagen für {rel}: erwarteter Git-Hash {expected}, "
+                    f"erhalten {actual}. Es wurde nichts installiert. " + MANUAL_DOWNLOAD_HINT
+                )
+            total_bytes += dest.stat().st_size
 
         # Alle betroffenen Dateien sichern, bevor der Zielbaum verändert wird.
         marker = root / MARKER_NAME
@@ -406,10 +515,10 @@ def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None)
         return installed, removed, total_bytes
     except UpdateError:
         raise
-    except (OSError, shutil.Error) as exc:
+    except (OSError, shutil.Error, http.client.HTTPException) as exc:
         raise UpdateError(f"Update fehlgeschlagen: {exc}") from exc
     finally:
-        if not keep_staging:
+        if staging is not None and not keep_staging:
             shutil.rmtree(staging, ignore_errors=True)
 
 
@@ -531,7 +640,7 @@ def main(argv: list[str] | None = None) -> int:
     if local is None:
         print("[RealTTS-Update] Fehler: Kein lokaler Update-Marker (.realtts-commit) vorhanden.")
         print("Ohne Marker ist nicht feststellbar, welche Dateien neuer sind – es wird nichts geladen.")
-        print("Bitte einmalig das aktuelle Release-Archiv verwenden (enthält den Marker).")
+        print(f"Bitte einmalig das aktuelle Release-ZIP manuell von GitHub Releases herunterladen: {RELEASES_URL}")
         return 1
     if local.lower() == sha.lower():
         print(f"Bereits aktuell (Commit {_short(sha)}).")

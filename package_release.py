@@ -1,7 +1,7 @@
 """Baut ein sauberes Release-Verzeichnis aus Git-Dateien plus python_embeded.
 
 Aufruf (im Projektordner):
-    python_embeded\\python.exe package_release.py --dest ..\\RealTTS-Portable-1.3 [--zip]
+    python_embeded\\python.exe package_release.py --dest ..\\RealTTS-Portable-1.3.1 [--zip]
 
 Kopiert nur von Git verfolgte Dateien (ohne Laufzeitdaten wie Zugriffstoken,
 Einstellungen, Logs, Cache, Stimmen oder Modelle) sowie python_embeded in einen
@@ -25,6 +25,8 @@ MARKER_NAME = ".realtts-commit"
 RUNTIME_DIRS = ("logs", "cache", "models", "voices")
 RUNTIME_FILES = frozenset({"config/settings.json", "config/access_token.txt", MARKER_NAME})
 CACHE_PARTS = frozenset({"__pycache__", ".pytest_cache"})
+# The updater requires the tracked Mozilla CA bundle in app/cacert.pem.
+REQUIRED_FILES = ("app/update.py", "app/cacert.pem")
 
 
 class PackageError(Exception):
@@ -104,6 +106,12 @@ def build_package(source: Path, dest: Path, make_zip: bool = False) -> tuple[Pat
     _ensure_clean_worktree(source)
     sha = _git_head(source)
     tracked = [rel for rel in _tracked_files(source) if not _is_runtime_data(rel)]
+    missing_required = [rel for rel in REQUIRED_FILES if rel not in tracked]
+    if missing_required:
+        raise PackageError(
+            "Erforderliche Updater-Dateien fehlen im Git-Index (bitte committen): "
+            + ", ".join(missing_required)
+        )
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     temp_dir: Path | None = Path(tempfile.mkdtemp(prefix=f".{dest.name}.tmp-", dir=dest.parent))

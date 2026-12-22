@@ -1,4 +1,4 @@
-"""RealTTS Portable 1.3 entry point: local web server + browser GUI + client-side audio.
+"""RealTTS Portable 1.3.1 entry point: local web server + browser GUI + client-side audio.
 
 Run with: python_embeded\\python.exe app\\main.py
 Configuration: config/config.yaml (server-mode, bind, port, access-token, open-browser).

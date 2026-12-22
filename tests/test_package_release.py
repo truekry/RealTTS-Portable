@@ -29,6 +29,8 @@ class PackageReleaseTests(unittest.TestCase):
         self.base = Path(self._tmp.name)
         self.repo = self.base / "repo"
         _write(self.repo / "app/main.py", "print('ok')\n")
+        _write(self.repo / "app/update.py", "# updater\n")
+        _write(self.repo / "app/cacert.pem", "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n")
         _write(self.repo / "config/models.json", "{}\n")
         _write(self.repo / "config/config.yaml", "server-mode: false\n")
         _write(self.repo / "README.md", "# Release\n")
@@ -69,12 +71,17 @@ class PackageReleaseTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         for rel in (
-            "app/main.py", "config/models.json", "config/config.yaml", "README.md",
+            "app/main.py", "app/update.py", "app/cacert.pem",
+            "config/models.json", "config/config.yaml", "README.md",
             "Start.bat", "Update.bat", "LICENSE",
             "logs/.gitkeep", "cache/.gitkeep", "models/.gitkeep", "voices/.gitkeep",
             "python_embeded/python.exe", "python_embeded/Lib/site-packages/mod.py",
         ):
             self.assertTrue((dest / rel).is_file(), rel)
+        self.assertEqual(
+            (dest / "app/cacert.pem").read_text(encoding="utf-8"),
+            (self.repo / "app/cacert.pem").read_text(encoding="utf-8"),
+        )
         for rel in (
             "config/access_token.txt", "config/settings.json", "logs/app.log",
             "cache/tmp.bin", "models/omnivoice/model.gguf", "voices/qwen/clones.json",
@@ -90,6 +97,7 @@ class PackageReleaseTests(unittest.TestCase):
         with zipfile.ZipFile(dest.parent / (dest.name + ".zip")) as archive:
             names = set(archive.namelist())
         self.assertIn("RealTTS-Portable/.realtts-commit", names)
+        self.assertIn("RealTTS-Portable/app/cacert.pem", names)
         self.assertIn("RealTTS-Portable/python_embeded/python.exe", names)
         self.assertNotIn("RealTTS-Portable/config/access_token.txt", names)
         # Keine temporären Arbeitsordner/Archive zurücklassen.
@@ -115,6 +123,19 @@ class PackageReleaseTests(unittest.TestCase):
         package_release.build_package(self.repo, dest)
         self.assertFalse((dest / "config/access_token.txt").exists())
         self.assertTrue((dest / ".realtts-commit").is_file())
+
+    def test_refuses_release_without_tracked_ca_bundle(self) -> None:
+        git = [
+            "git", "-C", str(self.repo),
+            "-c", "user.email=test@example.invalid", "-c", "user.name=Test", "-c", "commit.gpgsign=false",
+        ]
+        subprocess.run(["git", "-C", str(self.repo), "rm", "-q", "app/cacert.pem"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "remove cacert"], check=True)
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest)
+        self.assertIn("app/cacert.pem", str(ctx.exception))
+        self.assertFalse(dest.exists())
 
     def test_copy_failure_leaves_no_partial_dest_and_keeps_old_zip(self) -> None:
         out = self.base / "out"

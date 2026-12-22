@@ -1,4 +1,4 @@
-/* RealTTS Portable 1.3 - browser frontend: client-side Web Audio playback, light/dark themes */
+/* RealTTS Portable 1.3.1 - browser frontend: client-side Web Audio playback, light/dark themes */
 (() => {
   "use strict";
 

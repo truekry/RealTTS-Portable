@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import http.client
 import io
 import json
 import shutil
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -48,6 +51,19 @@ class _Resp:
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+def _blob_sha(data: bytes) -> str:
+    return hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data).hexdigest()
+
+
+def _entry(filename: str, status: str = "modified", previous: str = "", data: bytes | None = None) -> dict:
+    entry = {"filename": filename, "status": status, "previous_filename": previous}
+    if status != "removed":
+        if data is None:
+            data = ("NEU: " + filename).encode("utf-8")
+        entry["sha"] = _blob_sha(data)
+    return entry
 
 
 class UpdaterTests(unittest.TestCase):
@@ -88,28 +104,32 @@ class UpdaterTests(unittest.TestCase):
             "html_url": REMOTE["url"],
             "commit": {"message": "Testupdate\n\nDetails", "author": {"date": "2026-01-02T03:04:05Z"}},
         }
-        with mock.patch("urllib.request.urlopen", return_value=_Resp(json.dumps(payload).encode())) as urlopen:
+        with mock.patch.object(update, "_urlopen_https", return_value=_Resp(json.dumps(payload).encode())) as urlopen:
             remote = update.check_remote()
         self.assertEqual(remote["sha"], SHA)
         self.assertEqual(remote["message"], "Testupdate\n\nDetails")
         self.assertEqual(remote["date"], "2026-01-02T03:04:05Z")
         self.assertEqual(remote["url"], REMOTE["url"])
         request = urlopen.call_args.args[0]
+        context = urlopen.call_args.args[2]
         self.assertEqual(request.full_url, update.COMMITS_URL)
+        self.assertTrue(request.full_url.startswith("https://"))
         self.assertEqual(request.get_header("User-agent"), "RealTTS-Portable-Updater")
         self.assertEqual(request.get_header("Accept"), "application/vnd.github+json")
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
 
     def test_check_remote_errors(self) -> None:
-        with mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
+        with mock.patch.object(update, "_urlopen_https", side_effect=urllib.error.URLError("offline")):
             with self.assertRaises(update.UpdateError):
                 update.check_remote()
-        with mock.patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError(update.COMMITS_URL, 403, "rate limit", {}, None)):
+        with mock.patch.object(update, "_urlopen_https", side_effect=urllib.error.HTTPError(update.COMMITS_URL, 403, "rate limit", {}, None)):
             with self.assertRaises(update.UpdateError):
                 update.check_remote()
-        with mock.patch("urllib.request.urlopen", return_value=_Resp(b"kein json")):
+        with mock.patch.object(update, "_urlopen_https", return_value=_Resp(b"kein json")):
             with self.assertRaises(update.UpdateError):
                 update.check_remote()
-        with mock.patch("urllib.request.urlopen", return_value=_Resp(b'{"sha": "x"}')):
+        with mock.patch.object(update, "_urlopen_https", return_value=_Resp(b'{"sha": "x"}')):
             with self.assertRaises(update.UpdateError):
                 update.check_remote()
 
@@ -164,19 +184,19 @@ class UpdaterTests(unittest.TestCase):
         _write(self.root / ".realtts-commit", local + "\n")
         _write(self.root / "tests/x.py", "# unverändert\n")
         files = [
-            {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
-            {"filename": "app/new_file.py", "status": "added", "previous_filename": ""},
-            {"filename": "app/old_stale.py", "status": "removed", "previous_filename": ""},
-            {"filename": "bin/runtime.txt", "status": "modified", "previous_filename": ""},
-            {"filename": "tests/old_stale.py", "status": "removed", "previous_filename": ""},
+            _entry("app/main.py"),
+            _entry("app/new_file.py", "added"),
+            _entry("app/old_stale.py", "removed"),
+            _entry("bin/runtime.txt"),
+            _entry("tests/old_stale.py", "removed"),
             # tests/x.py steht absichtlich nicht in der Änderungsliste und bleibt unangetastet
-            {"filename": "config/config.yaml", "status": "modified", "previous_filename": ""},
-            {"filename": "config/models.json", "status": "modified", "previous_filename": ""},
-            {"filename": "extra/not_managed.txt", "status": "modified", "previous_filename": ""},
-            {"filename": "README.md", "status": "modified", "previous_filename": ""},
-            {"filename": "Update.bat", "status": "modified", "previous_filename": ""},
-            {"filename": "package_release.py", "status": "modified", "previous_filename": ""},
-            {"filename": "app/__pycache__/x.pyc", "status": "modified", "previous_filename": ""},
+            _entry("config/config.yaml"),
+            _entry("config/models.json"),
+            _entry("extra/not_managed.txt"),
+            _entry("README.md"),
+            _entry("Update.bat"),
+            _entry("package_release.py"),
+            _entry("app/__pycache__/x.pyc"),
         ]
         downloaded: list[str] = []
 
@@ -242,14 +262,17 @@ class UpdaterTests(unittest.TestCase):
 
     def test_compare_commits_parses_and_sends_headers(self) -> None:
         local = "a" * 40
+        blob = "c" * 40
         payload = {
             "status": "ahead", "ahead_by": 1, "behind_by": 0,
-            "files": [{"filename": "app/main.py", "status": "modified", "previous_filename": ""}],
+            "files": [{"filename": "app/main.py", "status": "modified", "previous_filename": "", "sha": blob}],
         }
-        with mock.patch("urllib.request.urlopen", return_value=_Resp(json.dumps(payload).encode())) as urlopen:
+        with mock.patch.object(update, "_urlopen_https", return_value=_Resp(json.dumps(payload).encode())) as urlopen:
             comp = update.compare_commits(local, SHA)
         self.assertEqual(comp["status"], "ahead")
-        self.assertEqual(comp["files"], [{"filename": "app/main.py", "status": "modified", "previous_filename": ""}])
+        self.assertEqual(comp["files"], [{
+            "filename": "app/main.py", "status": "modified", "previous_filename": "", "sha": blob,
+        }])
         request = urlopen.call_args.args[0]
         self.assertEqual(request.full_url, update.COMPARE_URL + local + "..." + SHA)
         self.assertEqual(request.get_header("User-agent"), "RealTTS-Portable-Updater")
@@ -258,12 +281,13 @@ class UpdaterTests(unittest.TestCase):
         local = "a" * 40
         files = [{"filename": f"app/f{i}.py", "status": "modified", "previous_filename": ""} for i in range(300)]
         payload = {"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": files}
-        with mock.patch("urllib.request.urlopen", return_value=_Resp(json.dumps(payload).encode())):
+        with mock.patch.object(update, "_urlopen_https", return_value=_Resp(json.dumps(payload).encode())):
             with self.assertRaises(update.UpdateError) as ctx:
                 update.compare_commits(local, SHA)
-        self.assertIn("Release-Archiv", str(ctx.exception))
+        self.assertIn("Release-ZIP", str(ctx.exception))
+        self.assertIn(update.RELEASES_URL, str(ctx.exception))
         payload["files"] = files[:299]
-        with mock.patch("urllib.request.urlopen", return_value=_Resp(json.dumps(payload).encode())):
+        with mock.patch.object(update, "_urlopen_https", return_value=_Resp(json.dumps(payload).encode())):
             comp = update.compare_commits(local, SHA)
         self.assertEqual(len(comp["files"]), 299)
 
@@ -280,11 +304,11 @@ class UpdaterTests(unittest.TestCase):
         ]
         for payload in malformed:
             with self.subTest(payload=payload):
-                with mock.patch("urllib.request.urlopen", return_value=_Resp(json.dumps(payload).encode())):
+                with mock.patch.object(update, "_urlopen_https", return_value=_Resp(json.dumps(payload).encode())):
                     with self.assertRaises(update.UpdateError):
                         update.compare_commits(local, SHA)
         identical = {"status": "identical", "ahead_by": 0, "behind_by": 0}
-        with mock.patch("urllib.request.urlopen", return_value=_Resp(json.dumps(identical).encode())):
+        with mock.patch.object(update, "_urlopen_https", return_value=_Resp(json.dumps(identical).encode())):
             comp = update.compare_commits(local, SHA)
         self.assertEqual(comp["status"], "identical")
         self.assertEqual(comp["files"], [])
@@ -320,8 +344,8 @@ class UpdaterTests(unittest.TestCase):
             dest.write_text("NEU", encoding="utf-8")
 
         files = [
-            {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
-            {"filename": "README.md", "status": "modified", "previous_filename": ""},
+            _entry("app/main.py", data=b"NEU"),
+            _entry("README.md", data=b"NEU"),
         ]
         with self.assertRaises(update.UpdateError):
             update.apply_file_changes(self.root, files, SHA, downloader=failing)
@@ -348,10 +372,10 @@ class UpdaterTests(unittest.TestCase):
             real_replace(src, dst)
 
         files = [
-            {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
-            {"filename": "app/new_file.py", "status": "added", "previous_filename": ""},
-            {"filename": "app/old_stale.py", "status": "removed", "previous_filename": ""},
-            {"filename": "README.md", "status": "modified", "previous_filename": ""},
+            _entry("app/main.py"),
+            _entry("app/new_file.py", "added"),
+            _entry("app/old_stale.py", "removed"),
+            _entry("README.md"),
         ]
         with mock.patch.object(update, "_replace_file", side_effect=failing_replace):
             with self.assertRaises(update.UpdateError):
@@ -381,10 +405,10 @@ class UpdaterTests(unittest.TestCase):
             real_replace(src, dst)
 
         files = [
-            {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
-            {"filename": "app/new_file.py", "status": "added", "previous_filename": ""},
-            {"filename": "app/old_stale.py", "status": "removed", "previous_filename": ""},
-            {"filename": "README.md", "status": "modified", "previous_filename": ""},
+            _entry("app/main.py"),
+            _entry("app/new_file.py", "added"),
+            _entry("app/old_stale.py", "removed"),
+            _entry("README.md"),
         ]
         with mock.patch.object(update, "_replace_file", side_effect=locked_readme):
             with self.assertRaises(update.UpdateError):
@@ -414,10 +438,10 @@ class UpdaterTests(unittest.TestCase):
             real_replace(src, dst)
 
         files = [
-            {"filename": "README.md", "status": "modified", "previous_filename": ""},
-            {"filename": "app/new_file.py", "status": "added", "previous_filename": ""},
-            {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
-            {"filename": "app/old_stale.py", "status": "removed", "previous_filename": ""},
+            _entry("README.md"),
+            _entry("app/new_file.py", "added"),
+            _entry("app/main.py"),
+            _entry("app/old_stale.py", "removed"),
         ]
         with mock.patch.object(update, "_replace_file", side_effect=flaky_lock):
             with self.assertRaises(update.UpdateError) as ctx:
@@ -442,8 +466,8 @@ class UpdaterTests(unittest.TestCase):
         try:
             with mock.patch.object(update, "check_remote", return_value=REMOTE), \
                     mock.patch.object(update, "compare_commits", return_value={"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": [
-                        {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
-                        {"filename": "README.md", "status": "modified", "previous_filename": ""},
+                        _entry("app/main.py"),
+                        _entry("README.md"),
                     ]}), \
                     mock.patch.object(update, "download_file") as download:
                 code, out = self._run_main(["--yes"])
@@ -467,7 +491,7 @@ class UpdaterTests(unittest.TestCase):
         try:
             with mock.patch.object(update, "check_remote", return_value=REMOTE), \
                     mock.patch.object(update, "compare_commits", return_value={"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": [
-                        {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
+                        _entry("app/main.py"),
                     ]}), \
                     mock.patch.object(update, "download_file") as download:
                 code, out = self._run_main(["--check"])
@@ -482,7 +506,7 @@ class UpdaterTests(unittest.TestCase):
         local = "a" * 40
         _write(self.root / ".realtts-commit", local + "\n")
         comparison = {"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": [
-            {"filename": "README.md", "status": "modified", "previous_filename": ""},
+            _entry("README.md"),
         ]}
         with mock.patch.object(update, "check_remote", return_value=REMOTE), \
                 mock.patch.object(update, "compare_commits", return_value=comparison), \
@@ -498,7 +522,7 @@ class UpdaterTests(unittest.TestCase):
         local = "a" * 40
         _write(self.root / ".realtts-commit", local + "\n")
         comparison = {"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": [
-            {"filename": "app/main.py", "status": "modified", "previous_filename": ""},
+            _entry("app/main.py"),
         ]}
         with mock.patch.object(update, "check_remote", return_value=REMOTE), \
                 mock.patch.object(update, "compare_commits", return_value=comparison), \
@@ -510,6 +534,21 @@ class UpdaterTests(unittest.TestCase):
         self.assertTrue(contender.acquire())
         contender.release()
 
+    def test_main_tls_error_never_changes_files_or_marker(self) -> None:
+        local = "a" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+        err = update.UpdateError(
+            "GitHub-Abfrage fehlgeschlagen. TLS-Zertifikatsprüfung fehlgeschlagen."
+        )
+        with mock.patch.object(update, "check_remote", side_effect=err), \
+                mock.patch.object(update, "download_file") as download:
+            code, out = self._run_main(["--yes"])
+        self.assertEqual(code, 1)
+        download.assert_not_called()
+        self.assertIn("TLS-Zertifikatsprüfung", out)
+        self.assertEqual((self.root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+        self.assertEqual((self.root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
+
     def test_main_network_error_has_no_traceback(self) -> None:
         err = update.UpdateError("GitHub-Abfrage fehlgeschlagen. Bitte Internetverbindung prüfen.")
         with mock.patch.object(update, "check_remote", side_effect=err):
@@ -519,53 +558,347 @@ class UpdaterTests(unittest.TestCase):
         self.assertNotIn("Traceback", out)
 
 
-class UpdaterTlsFallbackTests(unittest.TestCase):
+class UpdaterSecurityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
     def test_cert_error_detection(self) -> None:
         err = urllib.error.URLError(ssl.SSLCertVerificationError(
             "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get issuer certificate"
         ))
         self.assertTrue(update._is_cert_error(err))
+        self.assertTrue(update._is_tls_error(err))
         self.assertFalse(update._is_cert_error(urllib.error.URLError("offline")))
+        self.assertFalse(update._is_tls_error(urllib.error.URLError("offline")))
 
     def test_open_url_uses_curl_bytes_on_cert_error(self) -> None:
         cert_err = urllib.error.URLError(ssl.SSLCertVerificationError("certificate verify failed"))
         request = urllib.request.Request("https://api.github.com/test")
-        with mock.patch("urllib.request.urlopen", side_effect=cert_err), \
+        contexts: list[ssl.SSLContext] = []
+
+        def fail(request, timeout, context):
+            contexts.append(context)
+            raise cert_err
+
+        with mock.patch.object(update, "_urlopen_https", side_effect=fail), \
                 mock.patch.object(update, "_curl_fetch", return_value=b'{"ok": true}') as curl_fetch:
             response = update._open_url(request, 5.0)
             self.assertEqual(response.read(), b'{"ok": true}')
             curl_fetch.assert_called_once_with(request, 5.0)
+        self.assertEqual(len(contexts), 1)
+        self.assertEqual(contexts[0].verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(contexts[0].check_hostname)
 
-    def test_curl_fetch_retries_insecure_only_for_tls_error(self) -> None:
+    def test_ssl_context_enforces_verification_and_loads_bundle(self) -> None:
+        context = update._ssl_context()
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertTrue(update.CACERT_FILE.is_file())
+        self.assertGreater(context.cert_store_stats()["x509_ca"], 100)
+
+    def test_bundled_ca_bundle_is_mozilla_bundle(self) -> None:
+        text = update.CACERT_FILE.read_text(encoding="utf-8", errors="replace")
+        self.assertIn("Bundle of CA Root Certificates", text)
+        self.assertIn("BEGIN CERTIFICATE", text)
+        self.assertGreaterEqual(text.count("BEGIN CERTIFICATE"), 100)
+
+    def test_ssl_context_without_bundle_still_requires_verification(self) -> None:
+        with mock.patch.object(update, "CACERT_FILE", self.base / "missing-ca.pem"):
+            context = update._ssl_context()
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+
+    def test_ssl_context_rejects_broken_bundle(self) -> None:
+        broken = self.base / "broken-ca.pem"
+        broken.write_text("not a certificate\n", encoding="ascii")
+        with mock.patch.object(update, "CACERT_FILE", broken):
+            with self.assertRaises(update.UpdateError) as ctx:
+                update._ssl_context()
+        self.assertIn("CA-Bundle", str(ctx.exception))
+
+    def test_curl_fetch_uses_verified_curl_only(self) -> None:
         good = subprocess.CompletedProcess(["curl"], 0, b'{"ok": true}', b"")
+        with mock.patch.object(update, "_find_curl", return_value="C:/Windows/System32/curl.exe"), \
+                mock.patch.object(update.subprocess, "run", return_value=good) as run:
+            result = update._curl_fetch(urllib.request.Request("https://example.test/"), 5.0)
+        self.assertEqual(result, b'{"ok": true}')
+        args = run.call_args.args[0]
+        self.assertEqual(args[0], "C:/Windows/System32/curl.exe")
+        self.assertEqual(args[1], "-q")
+        self.assertIn("--proto", args)
+        self.assertIn("=https", args)
+        self.assertIn("--proto-redir", args)
+        self.assertEqual(args[args.index("--proto") + 1], "=https")
+        self.assertEqual(args[args.index("--proto-redir") + 1], "=https")
+        self.assertNotIn("-k", args)
+        self.assertNotIn("--insecure", args)
+
+    def test_curl_fetch_rejects_non_https(self) -> None:
+        with mock.patch.object(update, "_find_curl", return_value="curl.exe"), \
+                mock.patch.object(update.subprocess, "run") as run:
+            with self.assertRaises(update.UpdateError):
+                update._curl_fetch(urllib.request.Request("http://example.test/"), 5.0)
+        run.assert_not_called()
+
+    def test_curl_fetch_cert_failure_does_not_retry_insecure(self) -> None:
         cert_fail = subprocess.CompletedProcess(
             ["curl"], 60, b"", b"curl: (60) SSL certificate problem: unable to get local issuer certificate"
         )
-        with mock.patch.object(update.shutil, "which", return_value="curl.exe"), \
-                mock.patch.object(update.subprocess, "run", side_effect=[cert_fail, good]) as run:
-            result = update._curl_fetch(urllib.request.Request("https://example.test/"), 5.0)
-        self.assertEqual(result, b'{"ok": true}')
-        self.assertEqual(run.call_count, 2)
-        self.assertNotIn("-k", run.call_args_list[0].args[0])
-        self.assertIn("-k", run.call_args_list[1].args[0])
+        with mock.patch.object(update, "_find_curl", return_value="curl.exe"), \
+                mock.patch.object(update.subprocess, "run", side_effect=[cert_fail, cert_fail]) as run:
+            with self.assertRaises(OSError) as ctx:
+                update._curl_fetch(urllib.request.Request("https://example.test/"), 5.0)
+        self.assertIn("certificate", str(ctx.exception).lower())
+        self.assertEqual(run.call_count, 1)
+        args = run.call_args.args[0]
+        self.assertNotIn("-k", args)
+        self.assertNotIn("--insecure", args)
 
-    def test_open_url_falls_back_to_unverified_if_curl_missing(self) -> None:
+    def test_https_redirect_handler_allows_https_and_blocks_http(self) -> None:
+        handler = update._HttpsOnlyRedirectHandler()
+        request = urllib.request.Request("https://example.test/a")
+        allowed = handler.redirect_request(request, None, 302, "Found", {}, "https://example.test/b")
+        self.assertEqual(allowed.full_url, "https://example.test/b")
+        with self.assertRaises(update.UpdateError):
+            handler.redirect_request(request, None, 302, "Found", {}, "http://example.test/b")
+        with self.assertRaises(update.UpdateError):
+            handler.redirect_request(request, None, 302, "Found", {}, "ftp://example.test/b")
+
+    def test_open_url_rejects_non_https(self) -> None:
+        with mock.patch.object(update, "_urlopen_https") as urlopen:
+            with self.assertRaises(update.UpdateError):
+                update._open_url(urllib.request.Request("http://example.test/"), 5.0)
+        urlopen.assert_not_called()
+
+    def test_open_url_fails_closed_on_tls_error(self) -> None:
         cert_err = urllib.error.URLError(ssl.SSLCertVerificationError("unable to get issuer certificate"))
-        body = io.BytesIO(b"ok")
         contexts: list = []
 
-        def fake_urlopen(request, timeout=None, context=None):
-            if context is None:
-                raise cert_err
+        def fake_urlopen(request, timeout, context):
             contexts.append(context)
-            return body
+            raise cert_err
 
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), \
-                mock.patch.object(update, "_curl_fetch", side_effect=OSError("curl nicht gefunden")):
-            response = update._open_url(urllib.request.Request("https://example.test/"), 5.0)
-        self.assertEqual(response.read(), b"ok")
+        with mock.patch.object(update, "_urlopen_https", side_effect=fake_urlopen), \
+                mock.patch.object(update, "_curl_fetch", side_effect=OSError("curl cert fail")):
+            with self.assertRaises(update.UpdateError) as ctx:
+                update._open_url(urllib.request.Request("https://example.test/"), 5.0)
+        message = str(ctx.exception)
+        self.assertIn("TLS-Zertifikats", message)
+        self.assertIn("curl cert fail", message)
+        self.assertIn(update.RELEASES_URL, message)
         self.assertEqual(len(contexts), 1)
-        self.assertEqual(contexts[0].verify_mode, ssl.CERT_NONE)
+        self.assertEqual(contexts[0].verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(contexts[0].check_hostname)
+
+    def test_open_url_missing_curl_and_trust_fails_with_manual_hint(self) -> None:
+        cert_err = urllib.error.URLError(ssl.SSLCertVerificationError("unable to get issuer certificate"))
+        with mock.patch.object(update, "_urlopen_https", side_effect=cert_err), \
+                mock.patch.object(update, "_find_curl", return_value=None):
+            with self.assertRaises(update.UpdateError) as ctx:
+                update._open_url(urllib.request.Request("https://example.test/"), 5.0)
+        message = str(ctx.exception)
+        self.assertIn("curl nicht gefunden", message)
+        self.assertIn(update.RELEASES_URL, message)
+
+    def test_check_remote_cert_failure_mentions_manual_download(self) -> None:
+        cert_err = urllib.error.URLError(ssl.SSLCertVerificationError("unable to get issuer certificate"))
+        with mock.patch.object(update, "_urlopen_https", side_effect=cert_err), \
+                mock.patch.object(update, "_find_curl", return_value=None):
+            with self.assertRaises(update.UpdateError) as ctx:
+                update.check_remote()
+        message = str(ctx.exception)
+        self.assertIn("GitHub-Abfrage fehlgeschlagen", message)
+        self.assertIn(update.RELEASES_URL, message)
+
+    def test_download_file_uses_concrete_commit_sha_and_https(self) -> None:
+        dest = self.base / "staging" / "README.md"
+        captured: list[urllib.request.Request] = []
+
+        def fake_open(request, timeout):
+            captured.append(request)
+            return _Resp(b"new readme\n")
+
+        with mock.patch.object(update, "_open_url", side_effect=fake_open):
+            update.download_file("README.md", SHA, dest)
+        self.assertEqual(dest.read_bytes(), b"new readme\n")
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].full_url, update.RAW_URL + SHA + "/README.md")
+        self.assertNotIn(update.BRANCH + "/", captured[0].full_url)
+        self.assertTrue(captured[0].full_url.startswith("https://"))
+
+    def test_download_file_rejects_invalid_commit_sha(self) -> None:
+        with mock.patch.object(update, "_open_url") as open_url:
+            with self.assertRaises(update.UpdateError):
+                update.download_file("README.md", "main", self.base / "README.md")
+        open_url.assert_not_called()
+
+    def test_download_file_interrupted_raises_update_error(self) -> None:
+        class BrokenResp:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def read(self, size: int = -1) -> bytes:
+                self.calls += 1
+                if self.calls == 1:
+                    return b"partial"
+                raise http.client.IncompleteRead(b"partial", 100)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc) -> bool:
+                return False
+
+        with mock.patch.object(update, "_open_url", return_value=BrokenResp()):
+            with self.assertRaises(update.UpdateError) as ctx:
+                update.download_file("README.md", SHA, self.base / "README.md")
+        self.assertIn("Download von README.md fehlgeschlagen", str(ctx.exception))
+
+    def test_missing_curl_and_trust_leaves_installation_untouched(self) -> None:
+        root = self.base / "portable"
+        _write(root / "app/main.py", "alt main\n")
+        _write(root / ".realtts-commit", "a" * 40 + "\n")
+        cert_err = urllib.error.URLError(ssl.SSLCertVerificationError("unable to get issuer certificate"))
+        with mock.patch.object(update, "_urlopen_https", side_effect=cert_err), \
+                mock.patch.object(update, "_find_curl", return_value=None):
+            out = io.StringIO()
+            with mock.patch.object(update, "ROOT", root), contextlib.redirect_stdout(out):
+                code = update.main(["--yes"])
+        self.assertEqual(code, 1)
+        self.assertIn(update.RELEASES_URL, out.getvalue())
+        self.assertEqual((root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+        self.assertEqual((root / ".realtts-commit").read_text(encoding="utf-8").strip(), "a" * 40)
+
+    def test_update_file_with_spaces_loads_bundle(self) -> None:
+        portable = self.base / "RealTTS Portable Test"
+        app_dir = portable / "app"
+        (app_dir / "core").mkdir(parents=True)
+        shutil.copy2(APP_DIR / "update.py", app_dir / "update.py")
+        shutil.copy2(APP_DIR / "cacert.pem", app_dir / "cacert.pem")
+        shutil.copy2(APP_DIR / "core" / "__init__.py", app_dir / "core" / "__init__.py")
+        shutil.copy2(APP_DIR / "core" / "instance_lock.py", app_dir / "core" / "instance_lock.py")
+        expected_cacert = str(app_dir / "cacert.pem")
+        code = (
+            "import ssl, sys\n"
+            f"sys.path.insert(0, {str(app_dir)!r})\n"
+            "import update\n"
+            "assert update.CACERT_FILE.is_file(), update.CACERT_FILE\n"
+            f"assert str(update.CACERT_FILE) == {expected_cacert!r}, update.CACERT_FILE\n"
+            "assert ' ' in str(update.CACERT_FILE)\n"
+            "ctx = update._ssl_context()\n"
+            "assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname\n"
+            "print('OK')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("OK", result.stdout)
+
+    def test_mutation_during_download_never_replaces_files(self) -> None:
+        root = self.base / "portable"
+        local = "a" * 40
+        _write(root / ".realtts-commit", local + "\n")
+        _write(root / "app/main.py", "alt main\n")
+        _write(root / "app/stale.py", "stale\n")
+        files = [
+            _entry("app/main.py", data=b"expected main"),
+            _entry("app/stale.py", "removed"),
+        ]
+        destroyed: list[str] = []
+
+        def tampered(rel: str, sha: str, dest: Path) -> None:
+            destroyed.append(rel)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text("tampered", encoding="utf-8")
+
+        with self.assertRaises(update.UpdateError) as ctx:
+            update.apply_file_changes(root, files, SHA, downloader=tampered)
+        self.assertIn("Integritätsprüfung fehlgeschlagen", str(ctx.exception))
+        self.assertEqual((root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+        self.assertEqual((root / "app/stale.py").read_text(encoding="utf-8"), "stale\n")
+        self.assertEqual((root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
+        self.assertEqual(list((root / "cache").glob("update-*")), [])
+
+    def test_all_downloads_verified_before_install(self) -> None:
+        root = self.base / "portable"
+        local = "a" * 40
+        _write(root / ".realtts-commit", local + "\n")
+        _write(root / "app/main.py", "alt main\n")
+        _write(root / "app/old.py", "old\n")
+        files = [
+            _entry("app/main.py", data=b"good new main"),
+            _entry("app/old.py", "removed"),
+            _entry("README.md", data=b"expected readme"),
+        ]
+
+        def partial_tamper(rel: str, sha: str, dest: Path) -> None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if rel == "README.md":
+                dest.write_text("wrong readme", encoding="utf-8")
+            else:
+                dest.write_text("good new main", encoding="utf-8")
+
+        with self.assertRaises(update.UpdateError):
+            update.apply_file_changes(root, files, SHA, downloader=partial_tamper)
+        # Auch die zuvor korrekt geladene Datei und das Entfernen wurden nicht installiert.
+        self.assertEqual((root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+        self.assertEqual((root / "app/old.py").read_text(encoding="utf-8"), "old\n")
+        self.assertFalse((root / "README.md").exists())
+        self.assertEqual((root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
+        self.assertEqual(list((root / "cache").glob("update-*")), [])
+
+    def test_missing_expected_hash_refuses_before_install(self) -> None:
+        root = self.base / "portable"
+        _write(root / ".realtts-commit", "a" * 40 + "\n")
+        _write(root / "app/main.py", "alt main\n")
+        files = [{"filename": "app/main.py", "status": "modified", "previous_filename": ""}]
+        downloader = mock.Mock()
+        with self.assertRaises(update.UpdateError) as ctx:
+            update.apply_file_changes(root, files, SHA, downloader=downloader)
+        self.assertIn("Datei-Hash", str(ctx.exception))
+        downloader.assert_not_called()
+        self.assertEqual((root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+
+    def test_interrupted_download_never_installs_partial_file(self) -> None:
+        root = self.base / "portable"
+        local = "a" * 40
+        _write(root / ".realtts-commit", local + "\n")
+        _write(root / "app/main.py", "alt main\n")
+        files = [_entry("app/main.py", data=b"new main")]
+
+        class BrokenResp:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def read(self, size: int = -1) -> bytes:
+                self.calls += 1
+                if self.calls == 1:
+                    return b"new "
+                raise http.client.IncompleteRead(b"new ", 100)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc) -> bool:
+                return False
+
+        with mock.patch.object(update, "_open_url", return_value=BrokenResp()):
+            with self.assertRaises(update.UpdateError):
+                update.apply_file_changes(root, files, SHA)
+        self.assertEqual((root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
+        self.assertEqual((root / ".realtts-commit").read_text(encoding="utf-8").strip(), local)
+        self.assertEqual(list((root / "cache").glob("update-*")), [])
+
+    def test_no_insecure_tls_fallback_in_updater_source(self) -> None:
+        source = (APP_DIR / "update.py").read_text(encoding="utf-8")
+        self.assertNotIn("_create_unverified_context", source)
+        self.assertNotIn('"-k"', source)
+        self.assertNotIn("--insecure", source)
 
 
 if __name__ == "__main__":
