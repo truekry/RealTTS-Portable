@@ -34,8 +34,8 @@ OMNIVOICE_BINARY_SHA256 = {
     "omnivoice-tts-windows-x86_64.exe": "905271da142eeab98249a254d8ef5aec7c33f1632ccfcbc4dde47307c4a95b0b",
     "tts-server-windows-x86_64.exe": "f08af8f1f7becfdb8e49bef70c038f5996701903fe8d8141cdeb5ed4247128ab",
 }
-# Confirmed only after the separate B2 plugin build is reviewed; empty means no CUDA plugin is approved.
-OMNIVOICE_CUDA_PLUGIN_SHA256 = ""
+# Statisch geprüft: OmniVoice-CUDA-Plugin, GGML d5152bf4, sm_75, ABI 2, Hash freigegeben.
+OMNIVOICE_CUDA_PLUGIN_SHA256 = "d18085a8eac2e3c0e56b77fce534c8810060d81c08ab9fced7b8f6bc0fd63b26"
 _OMNIVOICE_SHIPPED_GGML_PLUGINS = frozenset({
     "ggml-base.dll",
     "ggml.dll",
