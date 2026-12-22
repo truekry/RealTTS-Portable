@@ -255,8 +255,9 @@ class PackageReleaseTests(unittest.TestCase):
         dest = self.base / "out" / "RealTTS-Portable"
         with self.assertRaises(package_release.PackageError) as ctx:
             package_release.build_package(self.repo, dest)
-        self.assertIn("OmniVoice-CUDA-Plugin", str(ctx.exception))
         self.assertIn("kein geprüfter SHA-256-Pin", str(ctx.exception))
+        self.assertIn("OMNIVOICE_CUDA_PLUGIN_SHA256", str(ctx.exception))
+        self.assertIn("Bundle blockiert", str(ctx.exception))
         self.assertFalse(dest.exists())
 
     def test_complete_verified_bundles_are_packaged(self) -> None:

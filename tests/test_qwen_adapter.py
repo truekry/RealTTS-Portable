@@ -84,6 +84,8 @@ class QwenLoadCancelTests(unittest.TestCase):
                     self.speaker_names = ["Anna"]
                     self.last_error = None
                     self.instruction_control = False
+                    self.native_version = "test-native"
+                    self.model_type = "custom_voice"
                     cancel.set()  # Stopp trifft während des nativen Ladens ein
 
                 def shutdown(self):
@@ -433,6 +435,8 @@ class QwenCandidateLibraryTests(unittest.TestCase):
                 self.speaker_names = ["Anna"]
                 self.last_error = None
                 self.instruction_control = False
+                self.native_version = "test-native"
+                self.model_type = "custom_voice"
 
             def shutdown(self):
                 pass

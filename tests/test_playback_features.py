@@ -301,6 +301,8 @@ class FakeEngine:
         self.chapter_backends = list(self.config.get("chapter_backends", []))
         if "chapter_backend" in self.config:
             self.chapter_backend = self.config["chapter_backend"]
+        elif self.chapter_backends:
+            self.chapter_backend = "unknown"
         if "engine_id" in self.config:
             self.engine_id = str(self.config["engine_id"])
         self.calls: list[dict] = []
@@ -1074,6 +1076,9 @@ class PlaybackFeatureTests(unittest.TestCase):
                 controller = self._controller()
                 chapter_id = controller.prepare("owner", {}, "fake", "Eins. Zwei.", "fake:de")
                 self._wait_chapter("owner", chapter_id, "ready")
+                engine = self._engine()
+                self.assertEqual([call["text"] for call in engine.calls], ["Eins.", "Zwei."])
+                self.assertEqual(engine.chapter_backends, [], "both backend values must be consumed")
                 self.assertEqual(self.store.finish_backends[-1], (chapter_id, expected))
 
     def test_prepare_without_backend_attribute_uses_legacy_finish(self) -> None:
