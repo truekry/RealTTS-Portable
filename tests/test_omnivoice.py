@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import io
 import json
@@ -21,16 +22,16 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from core import clones, designs, generation, performance  # noqa: E402
-from engines.base import AudioChunk, LoadCancelled, Voice  # noqa: E402
+from engines.base import AudioChunk, EngineError, LoadCancelled, Voice  # noqa: E402
 from engines.omnivoice_adapter import (  # noqa: E402
     OmniVoiceAdapter,
     _GpuCrash,
     _RunError,
     _ServerUnavailable,
+    _cuda_device_supported,
     _is_native_crash,
 )
 from model_manager.manager import ModelManager  # noqa: E402
-
 
 def _model() -> dict:
     return ModelManager().get("omnivoice-q8")
@@ -511,7 +512,7 @@ class OmniVoiceResidentCancelTests(unittest.TestCase):
         self.assertFalse(self.adapter._server_dirty)
         self.assertFalse(self.adapter._server_active)
 
-    def test_synthesize_stream_restarts_dirty_server_before_use(self) -> None:
+    def test_synthesize_stream_dirty_restart_failure_tries_each_backend_once(self) -> None:
         adapter = self.adapter
         adapter._loaded = True
         adapter._binary = Path(sys.executable)
@@ -521,16 +522,18 @@ class OmniVoiceResidentCancelTests(unittest.TestCase):
         adapter._server_active = True
         adapter._server_dirty = True
         voice = next(v for v in adapter.list_voices() if v.id == "preset:narrator_female:de")
-        calls: list[tuple[Path, bool]] = []
+        calls: list[str | None] = []
 
         def fake_start(root: Path, cancel=None, warmup: bool = True) -> bool:
-            calls.append((root, warmup))
-            return False  # restart failed -> CLI fallback
+            calls.append(adapter._attempt_backend)
+            return False
 
         with mock.patch.object(adapter, "_start_server", side_effect=fake_start), \
-                mock.patch.object(adapter, "_run_once", return_value=iter(())):
-            list(adapter.synthesize_stream("Hallo.", voice, threading.Event()))
-        self.assertEqual(calls, [(self.store.root, False)])
+                mock.patch.object(adapter, "_run_once", side_effect=AssertionError("kein CLI-Retry")):
+            with self.assertRaises(Exception):
+                list(adapter.synthesize_stream("Hallo.", voice, threading.Event()))
+        self.assertEqual(calls, ["vulkan", "cpu"])
+        self.assertEqual(adapter._failed_backends, {"vulkan", "cpu"})
         self.assertFalse(adapter._server_active)
 
 
@@ -584,11 +587,13 @@ class OmniVoiceDeadServerTests(unittest.TestCase):
                 ), \
                 mock.patch.object(adapter, "_run_once", return_value=iter(())), \
                 self.assertLogs(level="WARNING") as logs:
-            self.assertEqual(list(adapter.synthesize_stream("Hallo.", self.voice, threading.Event())), [])
+            with self.assertRaises(Exception):
+                list(adapter.synthesize_stream("Hallo.", self.voice, threading.Event()))
         joined = "\n".join(logs.output)
         self.assertNotIn(secret, joined)
-        self.assertIn("CLI-Fallback", joined)
+        self.assertIn("Backend-Fallback", joined)
         self.assertIn("HTTP 500", joined)
+        self.assertIn("vulkan", adapter._failed_backends)
 
     def test_server_start_failure_log_does_not_echo_exception_detail(self) -> None:
         adapter = self.adapter
@@ -601,9 +606,9 @@ class OmniVoiceDeadServerTests(unittest.TestCase):
             self.assertFalse(adapter._start_server(self.root))
         joined = "\n".join(logs.output)
         self.assertNotIn(secret, joined)
-        self.assertIn("CLI-Fallback", joined)
+        self.assertIn("Backend-Fallback", joined)
 
-    def test_dead_server_is_restarted_on_next_segment(self) -> None:
+    def test_dead_server_falls_back_to_next_backend_on_next_segment(self) -> None:
         adapter = self.adapter
         dead = _DeadServerProc(1)
         dead_log = io.BytesIO()
@@ -612,12 +617,13 @@ class OmniVoiceDeadServerTests(unittest.TestCase):
         adapter._server_log = dead_log
         adapter._server_dirty = False
         new_proc = _FakeServerProc()
-        starts: list[tuple[Path, bool]] = []
+        starts: list[tuple[Path, bool, str | None]] = []
 
         def fake_start(root: Path, cancel=None, warmup: bool = True) -> bool:
-            starts.append((root, warmup))
+            starts.append((root, warmup, adapter._attempt_backend))
             adapter._server_proc = new_proc
             adapter._server_port = 23456
+            adapter._server_backend = adapter._attempt_backend
             return True
 
         chunk = AudioChunk(pcm=b"\x01\x02" * 10, sample_rate=24000)
@@ -625,9 +631,10 @@ class OmniVoiceDeadServerTests(unittest.TestCase):
                 mock.patch.object(adapter, "_synthesize_via_server", return_value=iter([chunk])), \
                 mock.patch.object(adapter, "_run_once", side_effect=AssertionError("CLI darf nicht laufen")):
             chunks = list(adapter.synthesize_stream("Hallo.", self.voice, threading.Event()))
-        self.assertEqual(starts, [(self.root, False)])
+        self.assertEqual(starts, [(self.root, False, "cpu")])
         self.assertEqual(chunks, [chunk])
-        self.assertFalse(adapter._force_cpu)
+        self.assertTrue(adapter._force_cpu)
+        self.assertIn("vulkan", adapter._failed_backends)
         self.assertTrue(dead_log.closed)
         self.assertIs(adapter._server_proc, new_proc)
         self.assertEqual(adapter._server_port, 23456)
@@ -675,40 +682,43 @@ class OmniVoiceDeadServerTests(unittest.TestCase):
         adapter._server_proc = old_proc
         adapter._server_port = 12345
         adapter._server_dirty = False
-        cli_calls: list[bool] = []
+        chunk = AudioChunk(pcm=b"\x03\x04" * 10, sample_rate=24000)
+        starts: list[tuple[Path, bool, str | None]] = []
+        calls: list[int] = []
 
-        def fake_run_once(argv, text, cancel, cpu):
-            cli_calls.append(cpu)
-            return iter(())
-
-        with mock.patch.object(adapter, "_synthesize_via_server", side_effect=_ServerUnavailable("kaputt")), \
-                mock.patch.object(adapter, "_run_once", side_effect=fake_run_once):
-            self.assertEqual(list(adapter.synthesize_stream("Hallo.", self.voice, threading.Event())), [])
-        self.assertEqual(cli_calls, [False])
-        self.assertTrue(old_proc.terminated.is_set())
-        self.assertIsNone(adapter._server_proc)
-        self.assertIsNone(adapter._server_port)
-        self.assertTrue(adapter._server_dirty)
-        self.assertTrue(adapter._server_active)
-
-        new_proc = _FakeServerProc()
-        starts: list[tuple[Path, bool]] = []
+        def fake_server_synth(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise _ServerUnavailable("kaputt")
+            return iter([chunk])
 
         def fake_start(root: Path, cancel=None, warmup: bool = True) -> bool:
-            starts.append((root, warmup))
-            adapter._server_proc = new_proc
-            adapter._server_port = 23456
+            starts.append((root, warmup, adapter._attempt_backend))
+            if len(calls) >= 1:
+                adapter._server_proc = _FakeServerProc()
+                adapter._server_port = 23456
+                adapter._server_backend = adapter._attempt_backend
             return True
 
-        chunk = AudioChunk(pcm=b"\x03\x04" * 10, sample_rate=24000)
         with mock.patch.object(adapter, "_start_server", side_effect=fake_start), \
-                mock.patch.object(adapter, "_synthesize_via_server", return_value=iter([chunk])), \
+                mock.patch.object(adapter, "_synthesize_via_server", side_effect=fake_server_synth), \
                 mock.patch.object(adapter, "_run_once", side_effect=AssertionError("CLI darf nicht laufen")):
             chunks = list(adapter.synthesize_stream("Hallo.", self.voice, threading.Event()))
-        self.assertEqual(cli_calls, [False])
-        self.assertEqual(starts, [(self.root, False)])
         self.assertEqual(chunks, [chunk])
+        self.assertTrue(old_proc.terminated.is_set())
+        self.assertIn("vulkan", adapter._failed_backends)
+        self.assertTrue(adapter._force_cpu)
+        self.assertEqual(starts, [(self.root, False, "cpu")])
+        self.assertEqual(adapter._server_port, 23456)
         self.assertFalse(adapter._server_dirty)
+        self.assertTrue(adapter._server_active)
+
+        # Next segment uses the restarted CPU server without touching the failed backend.
+        with mock.patch.object(adapter, "_start_server", side_effect=AssertionError("kein Neustart")), \
+                mock.patch.object(adapter, "_synthesize_via_server", return_value=iter([chunk])), \
+                mock.patch.object(adapter, "_run_once", side_effect=AssertionError("CLI darf nicht laufen")):
+            again = list(adapter.synthesize_stream("Hallo.", self.voice, threading.Event()))
+        self.assertEqual(again, [chunk])
 
 
 class _CancelDuringWarmupHttp:
@@ -1015,9 +1025,15 @@ class OmniVoiceGenerationTests(unittest.TestCase):
         request.assert_not_called()
 
     def test_backend_status_marks_confirmed_unknown(self) -> None:
-        self.assertEqual(self.adapter.backend_status(), {"requested": "auto", "confirmed": "unknown"})
+        self.assertEqual(self.adapter.backend_status(), {
+            "requested": "auto", "confirmed": "unknown",
+            "codec": "unknown", "fallback_reason": "none",
+        })
         self.adapter._force_cpu = True
-        self.assertEqual(self.adapter.backend_status(), {"requested": "cpu", "confirmed": "unknown"})
+        self.assertEqual(self.adapter.backend_status(), {
+            "requested": "auto", "confirmed": "unknown",
+            "codec": "unknown", "fallback_reason": "none",
+        })
 
 
 class OmniVoicePerformanceTests(unittest.TestCase):
@@ -1145,6 +1161,857 @@ class OmniVoicePerformanceTests(unittest.TestCase):
         self.assertGreater(done["pcm_bytes"], 0)
         self.assertGreaterEqual(done["first_chunk_ms"], 0)
         self.assertEqual(done["returncode"], 0)
+
+
+def _layout_omni(root: Path, *, with_server: bool = True) -> tuple[dict, Path, Path]:
+    """Create the shipped relative layout bin/omnivoice + bin/omnivoice-cuda under root."""
+    omni_dir = root / "bin" / "omnivoice"
+    plugin_dir = root / "bin" / "omnivoice-cuda"
+    omni_dir.mkdir(parents=True, exist_ok=True)
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (omni_dir / "omnivoice-tts-windows-x86_64.exe").write_bytes(b"fake")
+    (omni_dir / "base.gguf").write_bytes(b"base")
+    (omni_dir / "tokenizer.gguf").write_bytes(b"token")
+    if with_server:
+        (omni_dir / "tts-server-windows-x86_64.exe").write_bytes(b"fake")
+    plugin = plugin_dir / "ggml-cuda.dll"
+    plugin.write_bytes(b"cuda-plugin")
+    for package, names in (
+        ("cublas", ("cublas64_12.dll", "cublasLt64_12.dll")),
+        ("cuda_runtime", ("cudart64_12.dll",)),
+    ):
+        bin_dir = root / "python_embeded" / "Lib" / "site-packages" / "nvidia" / package / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (bin_dir / name).write_bytes(b"nvidia-runtime")
+    model = dict(_model())
+    omni = dict(model["omnivoice"])
+    omni["binary"] = "bin/omnivoice/omnivoice-tts-windows-x86_64.exe"
+    omni["server_binary"] = "bin/omnivoice/tts-server-windows-x86_64.exe"
+    omni["base"] = str(omni_dir / "base.gguf")
+    omni["tokenizer"] = str(omni_dir / "tokenizer.gguf")
+    model["omnivoice"] = omni
+    return model, omni_dir, plugin
+
+
+def _wav_script(stderr_line: str = "") -> str:
+    return (
+        "import sys; "
+        f"sys.stderr.write({stderr_line!r}); sys.stderr.flush(); "
+        "data = b'\\x01\\x02' * 3000; "
+        "header = (b'RIFF' + (36 + len(data)).to_bytes(4, 'little') + b'WAVE' + "
+        "b'fmt ' + (16).to_bytes(4, 'little') + (1).to_bytes(2, 'little') + "
+        "(1).to_bytes(2, 'little') + (24000).to_bytes(4, 'little') + "
+        "(48000).to_bytes(4, 'little') + (2).to_bytes(2, 'little') + "
+        "(16).to_bytes(2, 'little') + b'data' + len(data).to_bytes(4, 'little')); "
+        "sys.stdout.buffer.write(header + data); sys.stdout.buffer.flush()"
+    )
+
+
+class OmniVoiceBackendContractTests(unittest.TestCase):
+    """Simulated E/F contract tests; no native runtime, GPU or network is touched."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="realtts-omni-contract-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.keep_dir = self.root / "keep_path"
+        self.qwen_dir = self.root / "python_embeded" / "Lib" / "site-packages" / "qwentts_cpp" / "lib"
+        self.toolkit_dir = self.root / "toolchain" / "cuda-12.9.1" / "bin"
+        for directory in (self.keep_dir, self.qwen_dir, self.toolkit_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        (self.qwen_dir / "qwen.dll").write_bytes(b"qwen")
+        (self.qwen_dir / "ggml-cuda.dll").write_bytes(b"qwen-ggml")
+        original_path = os.environ.get("PATH", "")
+        test_path = os.pathsep.join((str(self.qwen_dir), str(self.toolkit_dir), str(self.keep_dir)))
+        env_patch = mock.patch.dict(
+            os.environ,
+            {"PATH": test_path + (os.pathsep + original_path if original_path else "")},
+            clear=False,
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        for key in ("REALTTS_OMNIVOICE_BACKEND", "GGML_BACKEND_PATH", "GGML_BACKEND", "CUDA_PATH"):
+            os.environ.pop(key, None)
+        self.model, self.omni_dir, self.plugin = _layout_omni(self.root)
+        verify_patch = mock.patch.object(
+            generation, "verified_omnivoice_cuda", return_value=self.plugin,
+        )
+        self.verify = verify_patch.start()
+        self.addCleanup(verify_patch.stop)
+        gpu_patch = mock.patch(
+            "engines.omnivoice_adapter._cuda_device_supported", return_value=True,
+        )
+        self.gpu = gpu_patch.start()
+        self.addCleanup(gpu_patch.stop)
+
+    @staticmethod
+    def _line_for_env(env: dict[str, str]) -> bytes:
+        mode = env.get("GGML_BACKEND")
+        if mode == "CUDA0":
+            return b"[Load] LM backend: CUDA0 (CPU threads: 4)\n"
+        if mode == "CPU":
+            return b"[Load] LM backend: CPU (CPU threads: 4)\n"
+        return b"[Load] LM backend: Vulkan0 (CPU threads: 4)\n"
+
+    def _server_popen(self, captured: list[dict], line_for=None):
+        def fake_popen(argv, **kwargs):
+            env = dict(kwargs.get("env") or {})
+            index = len(captured)
+            captured.append({
+                "argv": list(argv), "env": env, "cwd": kwargs.get("cwd"),
+                "stdout": kwargs.get("stdout"),
+            })
+            line = line_for(index, env) if line_for is not None else self._line_for_env(env)
+            if line and kwargs.get("stdout") is not None:
+                kwargs["stdout"].write(line)
+                kwargs["stdout"].flush()
+            return _FakeServerProc()
+        return fake_popen
+
+    @staticmethod
+    def _http_ok(model_id: str = "base.gguf"):
+        def fake_http(method: str, path: str, payload, timeout: float) -> bytes:
+            if method == "GET" and path == "/v1/models":
+                return json.dumps({"data": [{"id": model_id}]}).encode("utf-8")
+            if method == "GET" and path == "/v1/audio/voices":
+                return b"{}"
+            if method == "POST" and path == "/v1/audio/speech":
+                return _wav_bytes()
+            raise AssertionError(f"Unerwarteter HTTP-Aufruf: {method} {path}")
+        return fake_http
+
+    def _voice(self, adapter: OmniVoiceAdapter) -> Voice:
+        preset = next(
+            (item for item in adapter._presets if item.get("id") == "narrator_female"),
+            adapter._presets[0],
+        )
+        return Voice(
+            id=f"preset:{preset['id']}:de", label=str(preset.get("label", preset["id"])),
+            language="de", language_name="German",
+            speaker=str(preset.get("instruct", "")),
+        )
+
+    def test_auto_stays_vulkan_cpu_and_never_checks_cuda(self) -> None:
+        captured: list[dict] = []
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                        side_effect=self._server_popen(captured)), \
+                mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+            adapter.load(self.root)
+            chunks = list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+        self.assertTrue(chunks)
+        self.assertEqual(len(captured), 1)
+        env = captured[0]["env"]
+        self.assertNotIn("GGML_BACKEND_PATH", env)
+        self.assertNotIn("GGML_BACKEND", env)
+        self.assertEqual(captured[0]["cwd"], str(self.omni_dir.resolve()))
+        self.verify.assert_not_called()
+        self.gpu.assert_not_called()
+        path_entries = [entry.lower() for entry in env["PATH"].split(os.pathsep)]
+        self.assertNotIn(str(self.qwen_dir).lower(), path_entries)
+        self.assertNotIn(str(self.toolkit_dir).lower(), path_entries)
+        self.assertIn(str(self.keep_dir).lower(), path_entries)
+        self.assertEqual(adapter.chapter_backend, "vulkan")
+        self.assertEqual(adapter.backend_status(), {
+            "requested": "auto", "confirmed": "vulkan",
+            "codec": "unknown", "fallback_reason": "none",
+        })
+
+    def test_explicit_cuda_env_verification_and_confirmation(self) -> None:
+        os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
+        os.environ["GGML_BACKEND_PATH"] = "C:\\inherited\\bogus.dll"
+        os.environ["GGML_BACKEND"] = "CPU"
+        captured: list[dict] = []
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                        side_effect=self._server_popen(captured)), \
+                mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+            adapter.load(self.root)
+            chunks = list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+        self.assertTrue(chunks)
+        self.assertEqual(len(captured), 1)
+        env = captured[0]["env"]
+        self.assertEqual(env["GGML_BACKEND"], "CUDA0")
+        if str(self.plugin.resolve()).isascii():
+            self.assertEqual(env["GGML_BACKEND_PATH"], str(self.plugin.resolve()))
+        else:
+            self.assertEqual(
+                (self.omni_dir.resolve() / env["GGML_BACKEND_PATH"]).resolve(),
+                self.plugin.resolve(),
+            )
+        entries = env["PATH"].split(os.pathsep)
+        expected_front = [
+            str(self.plugin.parent.resolve()),
+            str((self.root / "python_embeded" / "Lib" / "site-packages" / "nvidia" / "cublas" / "bin").resolve()),
+            str((self.root / "python_embeded" / "Lib" / "site-packages" / "nvidia" / "cuda_runtime" / "bin").resolve()),
+        ]
+        self.assertEqual(entries[:3], expected_front)
+        lowered = [entry.lower() for entry in entries]
+        self.assertNotIn(str(self.qwen_dir).lower(), lowered)
+        self.assertNotIn(str(self.toolkit_dir).lower(), lowered)
+        self.assertEqual(captured[0]["cwd"], str(self.omni_dir.resolve()))
+        self.verify.assert_called_once_with(self.root)
+        self.assertEqual(self.gpu.call_count, 1)
+        # Parent environment stays untouched.
+        self.assertEqual(os.environ["GGML_BACKEND_PATH"], "C:\\inherited\\bogus.dll")
+        self.assertEqual(os.environ["GGML_BACKEND"], "CPU")
+        self.assertEqual(adapter.chapter_backend, "cuda")
+        self.assertEqual(adapter.backend_status(), {
+            "requested": "cuda", "confirmed": "cuda",
+            "codec": "unknown", "fallback_reason": "none",
+        })
+
+    def test_unicode_install_root_uses_ascii_relative_plugin_path(self) -> None:
+        unicode_root = self.root / "Portable ÄÖÜ mit Leerzeichen"
+        model, omni_dir, plugin = _layout_omni(unicode_root)
+        self.verify.return_value = plugin
+        os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
+        captured: list[dict] = []
+        adapter = OmniVoiceAdapter(model)
+        self.addCleanup(adapter.unload)
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                        side_effect=self._server_popen(captured)), \
+                mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+            adapter.load(unicode_root)
+        env = captured[0]["env"]
+        relative = env["GGML_BACKEND_PATH"]
+        expected = os.path.relpath(str(plugin.resolve()), str(omni_dir.resolve()))
+        self.assertEqual(relative, expected)
+        self.assertTrue(relative.isascii())
+        self.assertEqual((omni_dir.resolve() / relative).resolve(), plugin.resolve())
+        self.assertEqual(captured[0]["cwd"], str(omni_dir.resolve()))
+
+    def test_missing_or_rejected_plugin_skips_cuda_without_loading_it(self) -> None:
+        os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
+        self.verify.return_value = None
+        captured: list[dict] = []
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                        side_effect=self._server_popen(captured)), \
+                mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+            adapter.load(self.root)
+            list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+        self.assertEqual(len(captured), 1)
+        env = captured[0]["env"]
+        self.assertEqual(env["GGML_BACKEND"], "Vulkan0")
+        self.assertNotIn("GGML_BACKEND_PATH", env)
+        self.assertNotIn(str(self.plugin.parent.resolve()).lower(),
+                         [entry.lower() for entry in env["PATH"].split(os.pathsep)])
+        self.gpu.assert_not_called()
+        self.assertIn("cuda", adapter._failed_backends)
+        self.assertEqual(adapter.chapter_backend, "vulkan")
+        self.assertEqual(adapter.backend_status(), {
+            "requested": "cuda", "confirmed": "vulkan",
+            "codec": "unknown", "fallback_reason": "cuda:plugin",
+        })
+
+    def test_unsupported_gpu_skips_cuda(self) -> None:
+        os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
+        self.gpu.return_value = False
+        captured: list[dict] = []
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                        side_effect=self._server_popen(captured)), \
+                mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+            adapter.load(self.root)
+            list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+        self.assertEqual(len(captured), 1)
+        env = captured[0]["env"]
+        self.assertEqual(env["GGML_BACKEND"], "Vulkan0")
+        self.assertNotIn("GGML_BACKEND_PATH", env)
+        self.verify.assert_called_once()
+        self.gpu.assert_called_once()
+        self.assertIn("cuda", adapter._failed_backends)
+        self.assertEqual(adapter.chapter_backend, "vulkan")
+        self.assertEqual(adapter.backend_status()["requested"], "cuda")
+        self.assertEqual(adapter.backend_status()["fallback_reason"], "cuda:gpu")
+
+    def test_explicit_vulkan_and_cpu_keep_clean_environment(self) -> None:
+        for mode, expected in (("vulkan", "Vulkan0"), ("cpu", "CPU")):
+            with self.subTest(mode=mode):
+                os.environ["REALTTS_OMNIVOICE_BACKEND"] = mode
+                os.environ["GGML_BACKEND_PATH"] = "C:\\inherited\\bogus.dll"
+                self.verify.reset_mock()
+                self.gpu.reset_mock()
+                captured: list[dict] = []
+                adapter = OmniVoiceAdapter(self.model)
+                with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                                side_effect=self._server_popen(captured)), \
+                        mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+                    adapter.load(self.root)
+                    list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+                try:
+                    env = captured[0]["env"]
+                    self.assertEqual(env["GGML_BACKEND"], expected)
+                    self.assertNotIn("GGML_BACKEND_PATH", env)
+                    entries = [entry.lower() for entry in env["PATH"].split(os.pathsep)]
+                    self.assertNotIn(str(self.plugin.parent.resolve()).lower(), entries)
+                    self.assertNotIn(str(self.toolkit_dir).lower(), entries)
+                    self.assertNotIn(str(self.qwen_dir).lower(), entries)
+                    self.verify.assert_not_called()
+                    self.gpu.assert_not_called()
+                    self.assertEqual(adapter.backend_status()["confirmed"],
+                                     "vulkan" if mode == "vulkan" else "cpu")
+                finally:
+                    adapter.unload()
+
+    def test_device_switch_marks_cuda_failed_and_uses_vulkan(self) -> None:
+        model, omni_dir, plugin = _layout_omni(self.root / "noserver", with_server=False)
+        self.verify.return_value = plugin
+        os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
+        adapter = OmniVoiceAdapter(model)
+        self.addCleanup(adapter.unload)
+        adapter.load(self.root / "noserver")
+        calls: list[str] = []
+
+        def fake_run(argv, text, cancel, cpu):
+            backend = adapter._attempt_backend
+            calls.append(backend)
+            adapter._attempt_backend_info["backend"] = backend
+            yield AudioChunk(pcm=b"\x01\x02" * 10, sample_rate=24000)
+
+        self.gpu.side_effect = [True, False]
+        with mock.patch.object(adapter, "_run_once", side_effect=fake_run):
+            first = list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+            self.assertEqual(first and adapter.chapter_backend, "cuda")
+            second = list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+        self.assertTrue(second)
+        self.assertEqual(calls, ["cuda", "vulkan"])
+        self.assertIn("cuda", adapter._failed_backends)
+        self.assertEqual(adapter.chapter_backend, "vulkan")
+        self.assertEqual(adapter.backend_status()["requested"], "cuda")
+
+    def test_both_gpu_paths_failed_fall_back_to_cpu_once_and_skip(self) -> None:
+        model, omni_dir, plugin = _layout_omni(self.root / "bothfail", with_server=False)
+        self.verify.return_value = plugin
+        os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
+        adapter = OmniVoiceAdapter(model)
+        self.addCleanup(adapter.unload)
+        adapter.load(self.root / "bothfail")
+        calls: list[str] = []
+        envs: list[dict[str, str]] = []
+
+        def fake_run(argv, text, cancel, cpu):
+            backend = adapter._attempt_backend
+            calls.append(backend)
+            envs.append(dict(adapter._attempt_env or {}))
+            if backend in {"cuda", "vulkan"}:
+                raise _GpuCrash("boom")
+            adapter._attempt_backend_info["backend"] = "cpu"
+            adapter._attempt_backend_info["codec"] = "cpu"
+            yield AudioChunk(pcm=b"\x01\x02" * 10, sample_rate=24000)
+
+        with mock.patch.object(adapter, "_run_once", side_effect=fake_run):
+            chunks = list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+            again = list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+        self.assertTrue(chunks and again)
+        self.assertEqual(calls, ["cuda", "vulkan", "cpu", "cpu"])
+        self.assertEqual(envs[0]["GGML_BACKEND"], "CUDA0")
+        self.assertIn("GGML_BACKEND_PATH", envs[0])
+        self.assertEqual(envs[1]["GGML_BACKEND"], "Vulkan0")
+        self.assertNotIn("GGML_BACKEND_PATH", envs[1])
+        self.assertEqual(envs[2]["GGML_BACKEND"], "CPU")
+        self.assertNotIn("GGML_BACKEND_PATH", envs[2])
+        self.assertEqual(adapter._failed_backends, {"cuda", "vulkan"})
+        self.assertTrue(adapter._force_cpu)
+        self.assertEqual(adapter.chapter_backend, "cpu")
+        self.assertEqual(adapter.backend_status(), {
+            "requested": "cuda", "confirmed": "cpu",
+            "codec": "cpu", "fallback_reason": "vulkan:gpu_crash",
+        })
+
+    def test_server_unconfirmed_cuda_log_triggers_fallback(self) -> None:
+        os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
+        captured: list[dict] = []
+
+        def line_for(index: int, env: dict[str, str]) -> bytes:
+            if index == 0:
+                return b"[Load] LM backend: Vulkan0 (CPU threads: 4)\n"
+            return self._line_for_env(env)
+
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                        side_effect=self._server_popen(captured, line_for=line_for)), \
+                mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+            adapter.load(self.root)
+            list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(captured[0]["env"]["GGML_BACKEND"], "CUDA0")
+        self.assertEqual(captured[1]["env"]["GGML_BACKEND"], "Vulkan0")
+        self.assertNotIn("GGML_BACKEND_PATH", captured[1]["env"])
+        self.assertIn("cuda", adapter._failed_backends)
+        self.assertEqual(adapter._server_backend, "vulkan")
+        self.assertEqual(adapter.chapter_backend, "vulkan")
+
+    def test_server_log_confirmation_ignores_stale_previous_process_lines(self) -> None:
+        log_dir = self.root / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "omnivoice-server.log").write_bytes(b"[Load] LM backend: CUDA0 (CPU threads: 4)\n")
+        captured: list[dict] = []
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                        side_effect=self._server_popen(captured)), \
+                mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+            adapter.load(self.root)
+            list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+            self.assertEqual(adapter.chapter_backend, "vulkan")
+
+            # A restarted process without a log line must not inherit the old confirmation.
+            adapter._stop_server()
+            adapter._server_active = True
+            with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                            side_effect=self._server_popen([], line_for=lambda index, env: b"")), \
+                    mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+                self.assertTrue(adapter._start_server(self.root, warmup=False))
+                list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+            self.assertEqual(adapter.chapter_backend, "unknown")
+
+            # A fresh CPU line is attributed again.
+            adapter._stop_server()
+            adapter._server_active = True
+
+            def cpu_line(index: int, env: dict[str, str]) -> bytes:
+                return b"[Load] LM backend: CPU (CPU threads: 4)\n"
+
+            with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                            side_effect=self._server_popen([], line_for=cpu_line)), \
+                    mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+                self.assertTrue(adapter._start_server(self.root, warmup=False))
+                list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+            self.assertEqual(adapter.chapter_backend, "cpu")
+
+    def test_cli_stderr_confirmation_parsed_and_unknown_without_line(self) -> None:
+        os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        adapter._root = self.root
+        adapter._binary = Path(sys.executable)
+        adapter._attempt_backend = "cuda"
+        info = {"backend": "unknown"}
+        adapter._attempt_backend_info = info
+        chunks = list(adapter._run_once(
+            [sys.executable, "-c", _wav_script("[Load] LM backend: CUDA0 (CPU threads: 4)\n")],
+            "Hallo.", threading.Event(), False,
+        ))
+        self.assertTrue(chunks)
+        self.assertEqual(info["backend"], "cuda")
+
+        adapter._attempt_backend_info = {"backend": "unknown"}
+        info2 = adapter._attempt_backend_info
+        chunks = list(adapter._run_once(
+            [sys.executable, "-c", _wav_script()], "Hallo.", threading.Event(), False,
+        ))
+        self.assertTrue(chunks)
+        self.assertEqual(info2["backend"], "unknown")
+
+    def test_cancel_does_not_mark_backend_or_retry(self) -> None:
+        model, omni_dir, plugin = _layout_omni(self.root / "cancel", with_server=False)
+        adapter = OmniVoiceAdapter(model)
+        self.addCleanup(adapter.unload)
+        adapter.load(self.root / "cancel")
+        calls: list[str] = []
+
+        def fake_run(argv, text, cancel, cpu):
+            calls.append(adapter._attempt_backend)
+            adapter._attempt_backend_info["backend"] = adapter._attempt_backend
+            yield AudioChunk(pcm=b"\x01\x02" * 10, sample_rate=24000)
+            yield AudioChunk(pcm=b"\x03\x04" * 10, sample_rate=24000)
+
+        cancel = threading.Event()
+        with mock.patch.object(adapter, "_run_once", side_effect=fake_run):
+            stream = adapter.synthesize_stream("Hallo.", self._voice(adapter), cancel)
+            first = next(stream)
+            self.assertTrue(first.pcm)
+            cancel.set()
+            rest = list(stream)
+            self.assertEqual(rest, [])
+            self.assertEqual(calls, ["vulkan"])
+            self.assertEqual(adapter._failed_backends, set())
+            again = list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+        self.assertTrue(again)
+        self.assertEqual(calls, ["vulkan", "vulkan"])
+        self.assertEqual(adapter.chapter_backend, "vulkan")
+
+    def test_text_or_model_error_is_not_repeated_on_another_backend(self) -> None:
+        model, omni_dir, plugin = _layout_omni(self.root / "texterr", with_server=False)
+        adapter = OmniVoiceAdapter(model)
+        self.addCleanup(adapter.unload)
+        adapter.load(self.root / "texterr")
+        calls: list[str] = []
+
+        def fake_run(argv, text, cancel, cpu):
+            calls.append(adapter._attempt_backend)
+            if len(calls) == 1:
+                raise _RunError(
+                    "OmniVoice-Stimmvorgabe ungültig. Bitte eine der vorgefertigten Stimmen wählen."
+                )
+            adapter._attempt_backend_info["backend"] = adapter._attempt_backend
+            yield AudioChunk(pcm=b"\x01\x02" * 10, sample_rate=24000)
+
+        with mock.patch.object(adapter, "_run_once", side_effect=fake_run):
+            with self.assertRaises(EngineError):
+                list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+            self.assertEqual(calls, ["vulkan"])
+            self.assertEqual(adapter._failed_backends, set())
+            chunks = list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+        self.assertTrue(chunks)
+        self.assertEqual(calls, ["vulkan", "vulkan"])
+
+    def test_audio_already_yielded_is_never_duplicated_on_crash(self) -> None:
+        model, omni_dir, plugin = _layout_omni(self.root / "dup", with_server=False)
+        adapter = OmniVoiceAdapter(model)
+        self.addCleanup(adapter.unload)
+        adapter.load(self.root / "dup")
+        calls: list[str] = []
+        os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
+
+        def fake_run(argv, text, cancel, cpu):
+            calls.append(adapter._attempt_backend)
+            adapter._attempt_backend_info["backend"] = adapter._attempt_backend
+            yield AudioChunk(pcm=b"\x01\x02" * 10, sample_rate=24000)
+            raise _GpuCrash("crash after audio")
+
+        received: list[AudioChunk] = []
+        with mock.patch.object(adapter, "_run_once", side_effect=fake_run):
+            with self.assertRaises(EngineError):
+                for chunk in adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()):
+                    received.append(chunk)
+        self.assertEqual(len(received), 1)
+        self.assertEqual(calls, ["cuda"])
+        self.assertIn("cuda", adapter._failed_backends)
+        self.assertEqual(adapter.chapter_backend, "cuda")
+
+    def test_server_audio_already_yielded_is_not_repeated_by_fallback(self) -> None:
+        captured: list[dict] = []
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                        side_effect=self._server_popen(captured)), \
+                mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+            adapter.load(self.root)
+        chunk = AudioChunk(pcm=b"\x01\x02" * 10, sample_rate=24000)
+        calls: list[int] = []
+
+        def failing_server_synth(*args, **kwargs):
+            calls.append(1)
+            yield chunk
+            raise _ServerUnavailable("mid-stream")
+
+        received: list[AudioChunk] = []
+        with mock.patch.object(adapter, "_synthesize_via_server", side_effect=failing_server_synth), \
+                mock.patch.object(adapter, "_run_once", side_effect=AssertionError("kein Retry")):
+            with self.assertRaises(EngineError):
+                for item in adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()):
+                    received.append(item)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(received), 1)
+        self.assertIn("vulkan", adapter._failed_backends)
+        self.assertEqual(adapter.chapter_backend, "vulkan")
+
+    def test_directory_check_rejects_before_server_and_cli_start(self) -> None:
+        os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        with mock.patch.object(generation, "check_omnivoice_directory",
+                               side_effect=ValueError("fremdes Plugin")) as check, \
+                mock.patch("engines.omnivoice_adapter.subprocess.Popen") as popen:
+            with self.assertRaises(EngineError):
+                adapter.load(self.root)
+        check.assert_called_once_with(self.omni_dir.resolve())
+        popen.assert_not_called()
+
+        adapter2 = OmniVoiceAdapter(dict(self.model, omnivoice=dict(
+            self.model["omnivoice"],
+            binary=str(self.omni_dir / "omnivoice-tts-windows-x86_64.exe"),
+            base=str(self.omni_dir / "base.gguf"),
+            tokenizer=str(self.omni_dir / "tokenizer.gguf"),
+        )))
+        adapter2._root = self.root
+        adapter2._binary = self.omni_dir / "omnivoice-tts-windows-x86_64.exe"
+        adapter2._attempt_backend = "cpu"
+        adapter2._attempt_env = adapter2._build_child_env("cpu", self.root)
+        with mock.patch.object(generation, "check_omnivoice_directory",
+                               side_effect=ValueError("fremdes Plugin")) as check2, \
+                mock.patch("engines.omnivoice_adapter.subprocess.Popen") as popen2:
+            with self.assertRaises(EngineError):
+                list(adapter2._run_once(["fake"], "Hallo.", threading.Event(), True))
+        check2.assert_called_once_with(self.omni_dir.resolve())
+        popen2.assert_not_called()
+
+    def test_directory_check_runs_before_every_new_child_process(self) -> None:
+        captured: list[dict] = []
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        adapter._binary = self.omni_dir / "omnivoice-tts-windows-x86_64.exe"
+        adapter._base = self.omni_dir / "base.gguf"
+        adapter._tokenizer = self.omni_dir / "tokenizer.gguf"
+        adapter._server_binary = self.omni_dir / "tts-server-windows-x86_64.exe"
+        adapter._root = self.root
+        adapter._loaded = True
+        with mock.patch.object(generation, "check_omnivoice_directory",
+                               wraps=generation.check_omnivoice_directory) as check, \
+                mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                           side_effect=self._server_popen(captured)), \
+                mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+            self.assertTrue(adapter._start_server(self.root))
+            self.assertTrue(adapter._start_server(self.root))
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual(len(captured), 2)
+
+    def test_missing_nvidia_dll_skips_cuda(self) -> None:
+        os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
+        cudart = (
+            self.root / "python_embeded" / "Lib" / "site-packages"
+            / "nvidia" / "cuda_runtime" / "bin" / "cudart64_12.dll"
+        )
+        cudart.unlink()
+        captured: list[dict] = []
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                        side_effect=self._server_popen(captured)), \
+                mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+            adapter.load(self.root)
+            list(adapter.synthesize_stream("Hallo.", self._voice(adapter), threading.Event()))
+        self.assertEqual(len(captured), 1)
+        env = captured[0]["env"]
+        self.assertEqual(env["GGML_BACKEND"], "Vulkan0")
+        self.assertNotIn("GGML_BACKEND_PATH", env)
+        self.assertIn("cuda", adapter._failed_backends)
+        self.gpu.assert_not_called()
+        self.assertEqual(adapter.backend_status(), {
+            "requested": "cuda", "confirmed": "vulkan",
+            "codec": "unknown", "fallback_reason": "cuda:nvidia",
+        })
+
+    def test_nvidia_dll_in_exe_dir_blocks_cuda(self) -> None:
+        os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
+        (self.omni_dir / "cublas64_12.dll").write_bytes(b"foreign-cublas")
+        captured: list[dict] = []
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                        side_effect=self._server_popen(captured)), \
+                mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+            adapter.load(self.root)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["env"]["GGML_BACKEND"], "Vulkan0")
+        self.assertNotIn("GGML_BACKEND_PATH", captured[0]["env"])
+        self.assertIn("cuda", adapter._failed_backends)
+        self.gpu.assert_not_called()
+        self.assertEqual(adapter.backend_status()["fallback_reason"], "cuda:nvidia")
+
+    def test_multiple_gpus_or_visible_devices_block_cuda_probe(self) -> None:
+        def probe(stdout: str) -> bool:
+            completed = subprocess.CompletedProcess(args=["nvidia-smi"], returncode=0,
+                                                    stdout=stdout, stderr="")
+            with mock.patch("engines.omnivoice_adapter.subprocess.run", return_value=completed):
+                return _cuda_device_supported()
+
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        self.assertTrue(probe("7.5\n"))
+        self.assertFalse(probe("7.5\n7.5\n"))
+        os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+        self.assertFalse(probe("7.5\n"))
+        os.environ["CUDA_VISIBLE_DEVICES"] = "GPU-00000000-0000-0000-0000-000000000000"
+        self.assertFalse(probe("7.5\n"))
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+
+    def test_final_server_start_failure_cleans_up_and_raises(self) -> None:
+        captured: list[dict] = []
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        with mock.patch(
+                    "engines.omnivoice_adapter.subprocess.Popen",
+                    side_effect=OSError("start kaputt"),
+                ) as popen, \
+                mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+            with self.assertRaises(EngineError) as ctx:
+                adapter.load(self.root)
+        self.assertEqual(popen.call_count, 2)
+        self.assertIn("konnte mit keinem Backend gestartet werden", str(ctx.exception))
+        self.assertFalse(adapter._loaded)
+        self.assertIsNone(adapter._root)
+        self.assertIsNone(adapter._binary)
+        self.assertIsNone(adapter._server_binary)
+        self.assertIsNone(adapter._base)
+        self.assertIsNone(adapter._tokenizer)
+        self.assertFalse(adapter._server_active)
+        self.assertIsNone(adapter._server_proc)
+        self.assertIsNone(adapter._server_log)
+        self.assertEqual(adapter._failed_backends, {"vulkan", "cpu"})
+        self.assertEqual(adapter.backend_status(), {
+            "requested": "auto", "confirmed": "unknown",
+            "codec": "unknown", "fallback_reason": "cpu:start",
+        })
+        self.assertNotIn("CLI", adapter.backend_status()["fallback_reason"])
+
+    def test_warmup_failure_is_not_ready(self) -> None:
+        for warmup_result in ("raise", "no-riff"):
+            with self.subTest(warmup_result=warmup_result):
+                captured: list[dict] = []
+                adapter = OmniVoiceAdapter(self.model)
+                self.addCleanup(adapter.unload)
+                adapter._binary = self.omni_dir / "omnivoice-tts-windows-x86_64.exe"
+                adapter._base = self.omni_dir / "base.gguf"
+                adapter._tokenizer = self.omni_dir / "tokenizer.gguf"
+                adapter._server_binary = self.omni_dir / "tts-server-windows-x86_64.exe"
+                adapter._root = self.root
+                adapter._loaded = True
+
+                def fake_http(method: str, path: str, payload, timeout: float) -> bytes:
+                    if method == "GET" and path == "/v1/models":
+                        return json.dumps({"data": [{"id": "base.gguf"}]}).encode("utf-8")
+                    if method == "GET" and path == "/v1/audio/voices":
+                        return b"{}"
+                    if method == "POST" and path == "/v1/audio/speech":
+                        if warmup_result == "raise":
+                            raise _ServerUnavailable("Warm-up kaputt")
+                        return b"NOT-A-WAV"
+                    raise AssertionError(f"Unerwarteter HTTP-Aufruf: {method} {path}")
+
+                with mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                                side_effect=self._server_popen(captured)), \
+                        mock.patch.object(adapter, "_http", side_effect=fake_http):
+                    self.assertFalse(adapter._start_server(self.root))
+                self.assertEqual(len(captured), 1)
+                self.assertTrue(captured[0]["stdout"].closed)
+                self.assertIsNone(adapter._server_proc)
+                self.assertIsNone(adapter._server_log)
+                self.assertIsNone(adapter._server_backend)
+                self.assertEqual(adapter.chapter_backend, "unknown")
+                self.assertEqual(adapter.codec_backend, "unknown")
+
+    def test_symlinked_or_redirected_nvidia_dir_blocks_cuda(self) -> None:
+        os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
+        cublas_bin = (
+            self.root / "python_embeded" / "Lib" / "site-packages"
+            / "nvidia" / "cublas" / "bin"
+        )
+        real_target = self.root / "redirected_cublas"
+        cublas_bin.rename(real_target)
+
+        def is_dir_link(path: Path) -> bool:
+            try:
+                if path.is_symlink():
+                    return True
+                is_junction = getattr(os.path, "isjunction", None)
+                return bool(is_junction(path)) if is_junction is not None else False
+            except OSError:
+                return False
+
+        def remove_link(path: Path) -> None:
+            try:
+                if is_dir_link(path):
+                    os.rmdir(path)
+            except OSError:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+        mechanism = ""
+        link_created = False
+        try:
+            os.symlink(real_target, cublas_bin, target_is_directory=True)
+            link_created = is_dir_link(cublas_bin)
+            mechanism = "symlink"
+        except (OSError, NotImplementedError):
+            pass
+        if not link_created:
+            if is_dir_link(cublas_bin):
+                remove_link(cublas_bin)
+            try:
+                completed = subprocess.run(
+                    ["cmd", "/d", "/c", "mklink", "/J", str(cublas_bin), str(real_target)],
+                    capture_output=True, text=True, timeout=10,
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                )
+                link_created = completed.returncode == 0 and is_dir_link(cublas_bin)
+                if link_created:
+                    mechanism = "junction"
+            except (OSError, subprocess.SubprocessError):
+                link_created = False
+        if link_created:
+            self.addCleanup(remove_link, cublas_bin)
+        else:
+            # Both real link forms are unavailable: restore the regular directory and
+            # simulate only the cublas_bin link check via a targeted Path.is_symlink mock.
+            if is_dir_link(cublas_bin):
+                remove_link(cublas_bin)
+            real_target.rename(cublas_bin)
+            mechanism = "simulated-is_symlink"
+
+        captured: list[dict] = []
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        if mechanism == "simulated-is_symlink":
+            # Fallback-Simulation: beide echten Linkformen waren nicht verfuegbar.
+            original_is_symlink = Path.is_symlink
+            target_name = os.path.normcase(os.path.abspath(str(cublas_bin)))
+
+            def fake_is_symlink(path_self: Path) -> bool:
+                current = os.path.normcase(os.path.abspath(str(path_self)))
+                if current == target_name:
+                    return True
+                return original_is_symlink(path_self)
+
+            symlink_override = mock.patch.object(Path, "is_symlink", fake_is_symlink)
+        else:
+            symlink_override = contextlib.nullcontext()
+        with symlink_override, \
+                mock.patch("engines.omnivoice_adapter.subprocess.Popen",
+                           side_effect=self._server_popen(captured)), \
+                mock.patch.object(adapter, "_http", side_effect=self._http_ok()):
+            adapter.load(self.root)
+        self.assertIn(mechanism, {"symlink", "junction", "simulated-is_symlink"})
+        self.assertEqual(captured[0]["env"]["GGML_BACKEND"], "Vulkan0")
+        self.assertNotIn("GGML_BACKEND_PATH", captured[0]["env"])
+        self.assertIn("cuda", adapter._failed_backends)
+        self.assertEqual(adapter.backend_status()["fallback_reason"], "cuda:nvidia")
+
+
+class OmniVoiceRealDirectoryCheckTests(unittest.TestCase):
+    """Use the real F directory check with a temporary foreign plugin before every Popen."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="realtts-omni-dircheck-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "layout"
+        self.model, self.omni_dir, self.plugin = _layout_omni(self.root)
+        (self.omni_dir / "ggml-cuda.dll").write_bytes(b"foreign-plugin")
+
+    def test_load_rejects_foreign_plugin_before_popen(self) -> None:
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen") as popen:
+            with self.assertRaises(EngineError) as ctx:
+                adapter.load(self.root)
+        popen.assert_not_called()
+        self.assertIn("Plugin", str(ctx.exception))
+        self.assertFalse(adapter._loaded)
+        self.assertIsNone(adapter._root)
+
+    def test_cli_rejects_foreign_plugin_before_popen(self) -> None:
+        adapter = OmniVoiceAdapter(self.model)
+        self.addCleanup(adapter.unload)
+        adapter._root = self.root
+        adapter._binary = self.omni_dir / "omnivoice-tts-windows-x86_64.exe"
+        adapter._base = self.omni_dir / "base.gguf"
+        adapter._tokenizer = self.omni_dir / "tokenizer.gguf"
+        adapter._attempt_backend = "cpu"
+        adapter._attempt_env = adapter._build_child_env("cpu", self.root)
+        with mock.patch("engines.omnivoice_adapter.subprocess.Popen") as popen:
+            with self.assertRaises(EngineError):
+                list(adapter._run_once(["fake"], "Hallo.", threading.Event(), True))
+        popen.assert_not_called()
 
 
 if __name__ == "__main__":
