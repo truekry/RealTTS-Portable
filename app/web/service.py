@@ -804,16 +804,16 @@ class AppService:
         origin_value = 0 if origin is None else origin
         if isinstance(origin_value, bool) or not isinstance(origin_value, int) or origin_value < 0:
             raise ApiError("Ungültiger Ursprung (origin muss eine nichtnegative ganze Zahl sein).")
-        if pauses_ms is not None:
-            self._pauses_option(pauses_ms)
+        pauses = self._pauses_option(pauses_ms)
         with self._lock:
             model_id, chosen, effective_instruct, resolved_generation = self._resolve_job_locked(
                 voice_id, instruct, speed, volume, generation,
             )
+            effective_speed = clamp(float(self.settings.get("speed")), 0.5, 2.0)
             try:
                 chapter_id = self.playback.prepare(
                     owner, origin_value, model_id, text, chosen.id, effective_instruct,
-                    resolved_generation,
+                    resolved_generation, speed=effective_speed, pauses_ms=pauses,
                 )
             except ValueError as exc:
                 raise _chapter_api_error(exc) from exc

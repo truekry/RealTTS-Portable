@@ -1315,6 +1315,12 @@ class ChapterApiTests(unittest.TestCase):
             "text": "Hallo Welt.", "origin": 0, "pauses_ms": {"line": -1},
         }, session=owner)
         self.assertEqual(status, 400, payload)
+        for bad_speed in ("abc", True):
+            with self.subTest(bad_speed=bad_speed):
+                status, payload, _ = self.post("/api/prepare", {
+                    "text": "Hallo Welt.", "origin": 0, "speed": bad_speed,
+                }, session=owner)
+                self.assertEqual(status, 400, payload)
         status, payload, _ = self.post("/api/prepare", {
             "text": "Hallo Welt.", "origin": 0, "generation": {"seed": 12},
         }, session=owner)
@@ -1533,6 +1539,55 @@ class PreparedFilesApiTests(unittest.TestCase):
         self.assertEqual(status, 404, payload)
         status, payload, _ = self.post("/api/files/delete", {"file_id": entry["id"]})
         self.assertEqual(status, 404, payload)
+
+    def test_prepare_applies_speed_and_pauses_to_file_audio(self) -> None:
+        original_speed = self.service.settings.get("speed")
+        self.addCleanup(lambda: self.service.playback.set_speed(original_speed))
+        self.addCleanup(lambda: self.service.settings.set("speed", original_speed, save=False))
+        owner = secrets.token_hex(16)
+        text = "Erster Absatz.\n\nZweiter Absatz."
+        status, before, _ = _http_json(self.base, "GET", "/api/files", token=self.token, content_type="")
+        self.assertEqual(status, 200, before)
+        before_ids = {item["id"] for item in before["files"]}
+        # speed 1.0 + paragraph 200 ms: two 4800-frame segments with 4800 zero frames between.
+        status, prep, _ = self.post("/api/prepare", {
+            "text": text, "speed": 1.0, "pauses_ms": {"paragraph": 200},
+        }, session=owner)
+        self.assertEqual(status, 200, prep)
+        self.wait_chapter(owner, prep["chapter_id"])
+        status, listing, _ = _http_json(self.base, "GET", "/api/files", token=self.token, content_type="")
+        self.assertEqual(status, 200, listing)
+        entry = next(item for item in listing["files"] if item["id"] not in before_ids)
+        self.assertAlmostEqual(entry["duration_seconds"], (4800 + 4800 + 4800) / 24000, places=6)
+        status, _headers, raw = _http_request(
+            self.base, "GET", f"/api/files/audio?id={entry['id']}", token=self.token, content_type="",
+        )
+        self.assertEqual(status, 200)
+        with wave.open(io.BytesIO(raw), "rb") as reader:
+            self.assertEqual(reader.getframerate(), 24000)
+            self.assertEqual(reader.getnframes(), 4800 + 4800 + 4800)
+            self.assertEqual(
+                reader.readframes(reader.getnframes()),
+                b"\x02\x00" * 4800 + b"\x00" * (48 * 200) + b"\x02\x00" * 4800,
+            )
+        # speed 2.0 without pauses: stored WAV is shorter than the raw 9600-frame speech.
+        status, prep2, _ = self.post("/api/prepare", {
+            "text": text, "speed": 2.0, "pauses_ms": {},
+        }, session=owner)
+        self.assertEqual(status, 200, prep2)
+        self.wait_chapter(owner, prep2["chapter_id"])
+        status, listing2, _ = _http_json(self.base, "GET", "/api/files", token=self.token, content_type="")
+        self.assertEqual(status, 200, listing2)
+        fast = next(item for item in listing2["files"]
+                    if item["id"] not in before_ids and item["id"] != entry["id"])
+        self.assertLess(fast["duration_seconds"], 9600 / 24000)
+        status, _headers, raw_fast = _http_request(
+            self.base, "GET", f"/api/files/audio?id={fast['id']}", token=self.token, content_type="",
+        )
+        self.assertEqual(status, 200)
+        with wave.open(io.BytesIO(raw_fast), "rb") as reader:
+            self.assertLess(reader.getnframes(), 9600)
+            self.assertGreater(reader.getnframes(), 0)
 
     def test_files_unknown_and_invalid_ids(self) -> None:
         entry = self._prepare_file("Gueltiger Text.")

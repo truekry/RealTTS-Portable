@@ -1403,6 +1403,12 @@ test("static UI exposes icon transport, mode switch and files tab without audiob
   assert.ok(app.includes("/api/files/delete"));
   assert.ok(app.includes('"X-App-Token": TOKEN'));
   assert.ok(css.includes(".mode-toggle") && css.includes(".file-item") && css.includes(".btn.icon-only"));
+  // Prepared WAVs already contain speed and pauses; the Files player must not re-scale them.
+  assert.equal(app.includes("playbackRate"), false, "app.js must not set playbackRate");
+  const playFileBody = app.slice(app.indexOf("async function playFile("), app.indexOf("async function downloadFile("));
+  assert.ok(playFileBody.includes("/api/files/audio") || playFileBody.includes("fetchFileBlob"));
+  assert.equal(/playbackRate|preservesPitch|pauses_ms|settings\.speed/.test(playFileBody), false,
+    "playFile must play the stored WAV without speed/pause re-application");
 });
 
 test("preparedFileName prefers server filename and falls back to safe title or id", () => {

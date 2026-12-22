@@ -3142,6 +3142,8 @@
       }
       const audio = new Audio(url);
       audio.preload = "auto";
+      // The stored WAV already includes speaking speed and configured pauses; play it as-is
+      // without re-scaling tempo or inserting pauses again.
       filePlayer.audio = audio;
       filePlayer.url = url;
       filePlayer.id = id;
@@ -3371,7 +3373,13 @@
     settingsTimer = setTimeout(async () => {
       const volume = Number($("volumeSlider").value) / 100;
       const speed = Number($("speedSlider").value) / 100;
-      try { await api("/api/settings", { volume, speed }); } catch (err) { if (err.status === 403) handleAuthExpired(); else showError(err.message); }
+      try {
+        const result = await api("/api/settings", { volume, speed });
+        if (ui.snapshot && result.settings) {
+          ui.snapshot.settings.speed = result.settings.speed;
+          ui.snapshot.settings.volume = result.settings.volume;
+        }
+      } catch (err) { if (err.status === 403) handleAuthExpired(); else showError(err.message); }
     }, 120);
   }
   $("speedSlider").addEventListener("input", () => {

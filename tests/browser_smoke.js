@@ -149,6 +149,49 @@ async function apiFiles() {
   const payload = await res.json();
   return Array.isArray(payload && payload.files) ? payload.files : [];
 }
+async function fetchFileAudioBytes(id) {
+  const res = await fetch(`${BASE}/api/files/audio?id=${encodeURIComponent(String(id))}`, {
+    headers: { "X-App-Token": TOKEN },
+  });
+  if (!res.ok) throw new Error(`GET /api/files/audio HTTP ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+function parseWavPcm(buf) {
+  let offset = 12;
+  let fmt = null;
+  let data = null;
+  while (offset + 8 <= buf.length) {
+    const id = buf.toString("ascii", offset, offset + 4);
+    const size = buf.readUInt32LE(offset + 4);
+    const body = offset + 8;
+    if (id === "fmt ") {
+      fmt = {
+        channels: buf.readUInt16LE(body + 2),
+        rate: buf.readUInt32LE(body + 4),
+        bits: buf.readUInt16LE(body + 14),
+      };
+    }
+    if (id === "data") { data = buf.subarray(body, body + size); break; }
+    offset = body + size + (size % 2);
+  }
+  if (!fmt || !data) throw new Error("WAV header/data chunk missing");
+  return { fmt, pcm: data };
+}
+function zeroRunStats(pcm) {
+  const frames = Math.floor(pcm.length / 2);
+  const runs = [];
+  let current = 0;
+  for (let i = 0; i < frames; i += 1) {
+    if (pcm.readInt16LE(i * 2) === 0) {
+      current += 1;
+    } else if (current > 0) {
+      runs.push(current);
+      current = 0;
+    }
+  }
+  if (current > 0) runs.push(current);
+  return { frames, runs, maxRun: runs.length ? Math.max(...runs) : 0 };
+}
 
 function instrumentationSource() {
   return `(() => {
@@ -277,7 +320,7 @@ function instrumentationSource() {
               media.events.push({ type: 'error', src: label(), t: performance.now(), code: err ? err.code : 0, message: err ? (err.message || '') : '' });
             });
           }
-          media.plays.push({ src, t: performance.now(), isBlob: /^blob:/.test(src), tag: this.tagName || '' });
+          media.plays.push({ src, t: performance.now(), isBlob: /^blob:/.test(src), tag: this.tagName || '', playbackRate: Number(this.playbackRate) });
         } catch (e) { rec.errors.push('media play hook: ' + e); }
         const out = origPlay.apply(this, arguments);
         if (out && typeof out.catch === 'function') {
@@ -1094,6 +1137,28 @@ async function main() {
       return await applyPauseValues(values);
     };
 
+    const setSpeed = async (speed) => {
+      await ensureReadTab();
+      const res = await evalPage(`(() => {
+        const el = document.getElementById('speedSlider');
+        if (!el) return { ok: false };
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        el.focus();
+        setter.call(el, String(Math.round(${Number(speed)} * 100)));
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ok: true, value: el.value, label: (document.getElementById('speedValue') || {}).textContent || '' };
+      })()`);
+      expect(res && res.ok, "speed slider missing");
+      await sleep(350);
+      const state = await apiState();
+      expect(Math.abs(Number(state.settings && state.settings.speed) - Number(speed)) < 0.01,
+        `server speed=${state.settings && state.settings.speed}, expected ${speed}`);
+      await evalPage("(() => { const el = document.getElementById('speedSlider'); if (el) el.blur(); })()");
+      await sleep(120);
+      return res;
+    };
+
     const mediaMark = async () => await evalPage("({ plays: window.__smoke.media.plays.length, events: window.__smoke.media.events.length, blobUrls: window.__smoke.media.blobUrls.length, revokedUrls: window.__smoke.media.revokedUrls.length })");
     const mediaSince = async (mark) => await evalPage(`({
       plays: window.__smoke.media.plays.slice(${mark.plays || 0}),
@@ -1668,6 +1733,49 @@ async function main() {
       expect(Number.isFinite(Number(ended.duration)) && Math.abs(Number(ended.duration) - 2.4) < 0.15,
         `file audio duration=${ended.duration}, expected ~2.4 s from two stored segments`);
       return { detail: `preparedFile=${prep.fileId}; prepareSegments=${JSON.stringify(prep.prepareTexts)}; filePlayEngineCalls=0; audioDuration=${Number(ended.duration).toFixed(2)}s; errorBanner=none` };
+    });
+
+    // ---- Cross-feature: Prepare with speed 2.0 + paragraph pause ----------------------
+    await runScenario("prepare_speed_pauses_file", "Prepared WAV stores speed 2.0 and paragraph pause; Files plays it unchanged", async () => {
+      await ensureReadTab();
+      await setMode("live");
+      await setSpeed(2.0);
+      await setPauses({ sentence: 0, line: 0, paragraph: 200 });
+      const fixture = "Erster Absatz.\n\nZweiter Absatz.";
+      await setEditorText(fixture, 0, 0);
+      await waitSpeakEnabled();
+      const prep = await prepareChapterViaButton();
+      expectEqual(prep.prepareTexts, ["Erster Absatz.", "Zweiter Absatz."], "prepare paragraph segments");
+      const wav = parseWavPcm(await fetchFileAudioBytes(prep.fileId));
+      expect(wav.fmt.rate === 24000 && wav.fmt.channels === 1 && wav.fmt.bits === 16,
+        "unexpected WAV format: " + JSON.stringify(wav.fmt));
+      const stats = zeroRunStats(wav.pcm);
+      // Each 1.2 s paragraph is time-stretched to ~0.6 s, plus exactly 200 ms (4800 frames) pause.
+      expect(stats.frames > 0 && stats.frames < 28800 * 2,
+        `speed 2.0 WAV frames=${stats.frames}, expected shorter than raw 57600 frames`);
+      expect(stats.runs.some((len) => len >= 4800 && len <= 4900),
+        `no paragraph pause zero run in ${JSON.stringify(stats.runs)}`);
+      const wavDuration = stats.frames / 24000;
+      const mediaStart = await mediaMark();
+      const replayEngineMark = engineMark();
+      await playFileViaFilesTab(prep.fileId);
+      const finished = await waitFileAudioFinished(mediaStart, 30000);
+      const replayEvents = eventsSince(replayEngineMark);
+      const replayTexts = replayEvents.filter((e) => e.type === "synthesize").map((e) => e.text);
+      const replayLoads = replayEvents.filter((e) => e.type === "load").length;
+      expect(replayTexts.length === 0 && replayLoads === 0,
+        `file playback touched engine: synthesize=${JSON.stringify(replayTexts)} loads=${replayLoads}`);
+      expect(!finished.media.events.some((e) => e.type === "error" || e.type === "play-rejected"),
+        "file audio error events: " + JSON.stringify(finished.media.events));
+      expect(finished.info.errorText === "", "file playback error banner: " + JSON.stringify(finished.info.errorText));
+      const ended = finished.media.events.find((e) => e.type === "ended") || {};
+      expect(Number.isFinite(Number(ended.duration)) && Math.abs(Number(ended.duration) - wavDuration) < 0.08,
+        `file audio duration=${ended.duration}, expected WAV duration ${wavDuration.toFixed(3)} s`);
+      expect(finished.media.plays.every((p) => Number(p.playbackRate) === 1),
+        "Files player changed playbackRate: " + JSON.stringify(finished.media.plays));
+      await setSpeed(1.0);
+      await setPauses({ sentence: 0, line: 0, paragraph: 0 });
+      return { detail: `preparedFile=${prep.fileId}; speed=2.0; paragraph=200ms; wavDuration=${wavDuration.toFixed(2)}s; pauseRuns=${JSON.stringify(stats.runs)}; filePlayEngineCalls=0; playbackRate=1; errorBanner=none` };
     });
 
     // ---- Cross-feature: Read from here after emoji synthesizes fresh suffix --------

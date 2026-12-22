@@ -681,7 +681,8 @@ class PlaybackController:
                 self._last_report_seq = -1
 
     # -- chapter preparation and replay ---------------------------------------------
-    def prepare(self, owner, origin, model_id, text, voice_id, instruct="", generation=None) -> str:
+    def prepare(self, owner, origin, model_id, text, voice_id, instruct="", generation=None,
+                speed=1.0, pauses_ms=None) -> str:
         if self._shutdown_event.is_set():
             raise ValueError("Wiedergabe wird beendet.")
         if not isinstance(owner, str) or not owner.strip():
@@ -691,6 +692,13 @@ class PlaybackController:
         model = self._models.get(model_id)
         if model is None:
             raise ValueError("Unbekanntes Modell.")
+        if isinstance(speed, bool):
+            raise ValueError("Ungültige Geschwindigkeit.")
+        speed_value = float(speed)
+        if not math.isfinite(speed_value):
+            raise ValueError("Ungültige Geschwindigkeit.")
+        speed_value = max(0.5, min(2.0, speed_value))
+        pauses = _validate_pauses(pauses_ms)
         validated_generation = _validate_generation(model, generation)
         seed = validated_generation.get("seed") if validated_generation else None
         if seed is None:
@@ -714,6 +722,7 @@ class PlaybackController:
                 "chapter_id": chapter_id, "owner": owner, "model_id": model_id, "text": text,
                 "voice_id": str(voice_id), "instruct": str(instruct or ""),
                 "generation": validated_generation, "cancel": cancel,
+                "speed": speed_value, "pauses_ms": pauses,
                 "seed": seed, "filename": filename,
                 "dictionary": dictionary, "pronunciation_seconds": pronunciation_seconds,
                 "queued_at": time.perf_counter(),
@@ -1959,6 +1968,13 @@ class PlaybackController:
             )
             tracks_chapter_backend = hasattr(adapter, "chapter_backend")
             prepared_backends: set[str] = set()
+            # Raw chunks go to the chapter store (replay re-applies speed/pauses); the
+            # persisted WAV already contains speed and configured pauses.
+            speed = float(job.get("speed", 1.0))
+            pauses = job.get("pauses_ms")
+            if pauses is None:
+                pauses = _validate_pauses(None)
+            processor = ChunkProcessor(speed)
             prepared_chunks: list[tuple[bytes, int]] = []
             stopped = False
             for index, (segment, _seg_start, _seg_end) in enumerate(segments):
@@ -1993,7 +2009,20 @@ class PlaybackController:
                 if not chunks:
                     raise RuntimeError("Synthese lieferte keine Audiodaten.")
                 self._chapters_store.append(chapter_id, index, chunks)
-                prepared_chunks.extend(chunks)
+                for pcm, rate in chunks:
+                    if not pcm:
+                        continue
+                    processed = processor.process(pcm, rate)
+                    if processed:
+                        prepared_chunks.append((processed, OUTPUT_RATE))
+                if index + 1 < len(segments):
+                    boundary = boundary_kinds[index] if index < len(boundary_kinds) else ""
+                    pause_ms = _pause_for_boundary(boundary, pauses)
+                    if pause_ms > 0:
+                        tail = processor.flush()
+                        if tail:
+                            prepared_chunks.append((tail, OUTPUT_RATE))
+                        prepared_chunks.append((b"\x00" * (48 * int(pause_ms)), OUTPUT_RATE))
                 if tracks_chapter_backend:
                     prepared_backends.add(_chapter_backend_value(
                         getattr(adapter, "chapter_backend", "unknown")
@@ -2007,6 +2036,9 @@ class PlaybackController:
             if stopped or aborted():
                 mark_cancelled()
                 return
+            tail = processor.flush()
+            if tail:
+                prepared_chunks.append((tail, OUTPUT_RATE))
             # Persist before finish so a visible ready chapter always has its prepared file.
             try:
                 self.prepared_files.save(text, prepared_chunks, filename=job.get("filename"))

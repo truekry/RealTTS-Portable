@@ -655,6 +655,12 @@ class PlaybackFeatureTests(unittest.TestCase):
             controller.prepare("", {}, "fake", "Hallo.", "fake:de")
         with self.assertRaises(ValueError):
             controller.prepare("owner", {}, "unknown", "Hallo.", "fake:de")
+        for bad_speed in (True, float("inf"), float("nan")):
+            with self.subTest(bad_speed=bad_speed):
+                with self.assertRaises(ValueError):
+                    controller.prepare("owner", {}, "fake", "Hallo.", "fake:de", speed=bad_speed)
+        with self.assertRaises(ValueError):
+            controller.prepare("owner", {}, "fake", "Hallo.", "fake:de", pauses_ms={"sentence": -1})
         with self.assertRaises(ValueError):
             controller.replay("owner", "missing", 0, 1.0, None, "u1")
         with self.assertRaises(ValueError):
@@ -931,7 +937,8 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertTrue(self.performance.events("playback.prepare"))
         self.assertEqual(self._silence_lengths([]), [])
 
-        # A complete mono s16le WAV of all paragraphs is persisted after prepare.
+        # A complete mono s16le WAV of all paragraphs is persisted after prepare; it is
+        # processed like playback (24 kHz output, configured speed/pauses), unlike raw chapters.
         files = controller.prepared_files.list()
         self.assertEqual(len(files), 1)
         entry = files[0]
@@ -939,19 +946,20 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertEqual(entry["title"], "Eins. Zwei. Drei. Vier. Fünf.")
         self.assertEqual(entry["preview"], "Eins. Zwei. Drei. Vier. Fünf.")
         self.assertEqual(entry["filename"], f"{datetime.now().strftime('%Y_%m_%d')}_0005.wav")
-        self.assertEqual(entry["sample_rate"], 16000)
+        self.assertEqual(entry["sample_rate"], audio.OUTPUT_RATE)
         self.assertAlmostEqual(entry["duration_seconds"], 0.4, places=6)
         wav = controller.prepared_files.get_audio(entry["id"])
         self.assertIsNotNone(wav)
         self.assertEqual(entry["size_bytes"], len(wav))
+        expected_wav_pcm = b"".join(
+            audio.resample_pcm16(pcm, rate, audio.OUTPUT_RATE)
+            for call in engine.calls for pcm, rate in call["yielded"]
+        )
         with wave.open(io.BytesIO(wav), "rb") as reader:
             self.assertEqual((reader.getnchannels(), reader.getsampwidth()), (1, 2))
-            self.assertEqual(reader.getframerate(), 16000)
-            self.assertEqual(reader.getnframes(), 6400)
-            self.assertEqual(
-                reader.readframes(reader.getnframes()),
-                b"".join(pcm for call in engine.calls for pcm, _rate in call["yielded"]),
-            )
+            self.assertEqual(reader.getframerate(), audio.OUTPUT_RATE)
+            self.assertEqual(reader.getnframes(), 9600)
+            self.assertEqual(reader.readframes(reader.getnframes()), expected_wav_pcm)
 
         loads_before = engine.loads
         calls_before = len(engine.calls)
@@ -1000,6 +1008,68 @@ class PlaybackFeatureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             controller.replay("owner-a", chapter_id, 0, 1.0, {"sentence": -5}, "bad-4")
         self.assertEqual(len(engine.calls), calls_before)
+
+    def test_prepare_applies_speed_to_stored_wav_and_keeps_raw_chapters(self) -> None:
+        text = "Eins. Zwei.\n\nDrei. Vier."
+        results: dict[float, tuple] = {}
+        for speed in (1.0, 2.0):
+            controller = self._controller()
+            self.factory.config.update(
+                sample_rate=24000, chunk_frames=2400, chunks_per_call=2, base_fill=0x0033,
+            )
+            chapter_id = controller.prepare("owner-sp", {}, "fake", text, "fake:de", speed=speed)
+            chapter = self._wait_chapter("owner-sp", chapter_id, "ready")
+            entry = controller.prepared_files.list()[0]
+            with wave.open(io.BytesIO(controller.prepared_files.get_audio(entry["id"])), "rb") as reader:
+                pcm = reader.readframes(reader.getnframes())
+            results[speed] = (chapter, pcm, entry, self._engine())
+        chapter1, pcm1, entry1, engine1 = results[1.0]
+        chapter2, pcm2, entry2, engine2 = results[2.0]
+        self.assertEqual(len(pcm1), 2 * 2 * 2400 * 2)
+        self.assertLess(len(pcm2), len(pcm1))
+        self.assertNotEqual(pcm2, pcm1)
+        self.assertLess(entry2["duration_seconds"], entry1["duration_seconds"])
+        # Raw chapter audio stays identical for replay (speed is not baked into chapters).
+        self.assertEqual(chapter1["segments"], chapter2["segments"])
+        self.assertEqual(
+            chapter1["segments"][0], engine1.calls[0]["yielded"],
+        )
+        self.assertEqual(
+            chapter2["segments"][0], engine2.calls[0]["yielded"],
+        )
+        # Replaying the speed=2.0 chapter at 1.0 uses the full raw audio, not the shortened WAV.
+        controller = self._controllers[-1]
+        raw_speech = b"".join(pcm for call in engine2.calls for pcm, _rate in call["yielded"])
+        uid = controller.replay("owner-sp", chapter2["chapter_id"], 0, 1.0, None, "rep-raw")
+        chunks = self._drain(controller, uid)
+        self._wait_done(controller)
+        self.assertEqual(self._silence_lengths(chunks), [])
+        self.assertEqual(b"".join(c["pcm"] for c in self._speech_chunks(chunks)), raw_speech)
+
+    def test_prepare_inserts_exact_paragraph_pause_into_stored_wav(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(
+            sample_rate=24000, chunk_frames=2400, chunks_per_call=2, base_fill=0x0044,
+        )
+        text = "Eins. Zwei.\n\nDrei. Vier."
+        pauses = {"sentence": 50, "line": 100, "paragraph": 200}
+        chapter_id = controller.prepare("owner-pause", {}, "fake", text, "fake:de",
+                                        speed=1.0, pauses_ms=pauses)
+        chapter = self._wait_chapter("owner-pause", chapter_id, "ready")
+        self.assertEqual(chapter["boundaries"], ["paragraph", ""])
+        engine = self._engine()
+        raw1 = b"".join(pcm for pcm, _rate in engine.calls[0]["yielded"])
+        raw2 = b"".join(pcm for pcm, _rate in engine.calls[1]["yielded"])
+        self.assertEqual(len(raw1), 4800 * 2)
+        entry = controller.prepared_files.list()[0]
+        with wave.open(io.BytesIO(controller.prepared_files.get_audio(entry["id"])), "rb") as reader:
+            self.assertEqual(reader.getframerate(), audio.OUTPUT_RATE)
+            self.assertEqual(reader.getnframes(), 4800 + 4800 + 4800)
+            self.assertEqual(
+                reader.readframes(reader.getnframes()),
+                raw1 + b"\x00" * (48 * 200) + raw2,
+            )
+        self.assertAlmostEqual(entry["duration_seconds"], 0.6, places=6)
 
     def test_prepare_synthesizes_whole_paragraph_in_one_adapter_call(self) -> None:
         controller = self._controller()
