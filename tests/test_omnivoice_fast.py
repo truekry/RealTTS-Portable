@@ -223,6 +223,7 @@ class OmniVoiceFastAdapterTests(unittest.TestCase):
             )
             env = adapter._build_child_env("vulkan", self.info["root"])
             self.assertEqual(env["PATH"].split(os.pathsep)[0], str(self.info["omni_dir"].resolve()))
+            self.assertEqual(env["GGML_BACKEND"], "Vulkan0")
             self.assertNotIn("GGML_BACKEND_PATH", env)
 
     def test_invalid_fast_install_raises_before_popen(self) -> None:

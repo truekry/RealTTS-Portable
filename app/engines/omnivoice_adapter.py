@@ -8,11 +8,12 @@ cloning from a reference clip (transcript required) and voice-design presets (fi
 tags + deterministic seed). Output: 24 kHz mono s16le.
 
 Backend selection (``REALTTS_OMNIVOICE_BACKEND``):
-- ``auto`` (default): original Vulkan -> CPU order; CUDA is never selected implicitly.
-- ``vulkan``: explicit Vulkan -> CPU.
+- ``auto`` (default): CUDA -> Vulkan; CUDA is selected only after the verified external plugin
+  and an sm_75 device check. There is no automatic CPU fallback for GPU models.
+- ``vulkan``: explicit Vulkan only; no CPU fallback.
 - ``cpu``: CPU only.
-- ``cuda``: explicit CUDA -> Vulkan -> CPU, only after the verified external plugin and an
-  sm_75 device check. A failed backend is skipped for the rest of the session.
+- ``cuda``: explicit CUDA -> Vulkan, same verified plugin/device checks; no CPU fallback.
+  A failed backend is skipped for the rest of the session.
 """
 
 from __future__ import annotations
@@ -58,7 +59,6 @@ _RESTART_REASON_CODES = {
 _BACKEND_ENV = "REALTTS_OMNIVOICE_BACKEND"
 _BACKEND_MODES = frozenset({"auto", "vulkan", "cpu", "cuda"})
 _KNOWN_BACKENDS = frozenset({"cuda", "vulkan", "cpu"})
-_GPU_BACKENDS = frozenset({"cuda", "vulkan"})
 _TARGET_CUDA_SM = "7.5"
 _NVIDIA_REQUIRED = (
     ("cublas", ("cublas64_12.dll", "cublasLt64_12.dll")),
@@ -455,6 +455,8 @@ class OmniVoiceAdapter(TTSEngine):
         self._attempt_root: Path | None = None
         self._attempt_backend_info: dict[str, str] | None = None
         self._runtime_cwd: Path | None = None
+        self._last_backend_log: str | None = None
+        self._selected_backend: str | None = None
 
     # -- backend selection -------------------------------------------------------
     @staticmethod
@@ -466,10 +468,10 @@ class OmniVoiceAdapter(TTSEngine):
         mode = self._requested_mode()
         if self._force_cpu or mode == "cpu":
             return ["cpu"]
-        if mode == "cuda":
-            return ["cuda", "vulkan", "cpu"]
-        # auto and explicit vulkan stay on the original Vulkan -> CPU path
-        return ["vulkan", "cpu"]
+        if mode == "vulkan":
+            return ["vulkan"]
+        # auto and cuda: CUDA preferred, Vulkan fallback; GPU models never fall back to CPU.
+        return ["cuda", "vulkan"]
 
     def _backend_plan(self) -> list[str]:
         return [backend for backend in self._unfiltered_plan() if backend not in self._failed_backends]
@@ -482,28 +484,20 @@ class OmniVoiceAdapter(TTSEngine):
         mode = self._requested_mode()
         if self._force_cpu or mode == "cpu":
             return "cpu"
-        return mode if mode in {"cuda", "vulkan"} else "vulkan"
+        return "vulkan" if mode == "vulkan" else "cuda"
 
     def _mark_backend_failed(self, backend: str | None, reason: str) -> None:
         if backend not in _KNOWN_BACKENDS:
             return
+        self._selected_backend = backend
         self._failed_backends.add(backend)
         self.last_fallback_reason = f"{backend}:{reason}"
         self.fallback_reason = self.last_fallback_reason
-        remaining = [b for b in self._unfiltered_plan() if b not in self._failed_backends]
-        was_forced = self._force_cpu
-        if "cpu" not in self._failed_backends and not any(b in _GPU_BACKENDS for b in remaining):
-            self._force_cpu = True
-        if self._force_cpu and not was_forced and backend in _GPU_BACKENDS:
-            code = (_RESTART_REASON_CODES["gpu_crash"] if reason == "gpu_crash"
-                    else _RESTART_REASON_CODES["server_error"])
-            performance.record(
-                "omnivoice_force_cpu",
-                reason_code=code,
-                generation=self._server_generation,
-                backend_cuda=1 if backend == "cuda" else 0,
-                backend_vulkan=1 if backend == "vulkan" else 0,
-            )
+
+    def _log_backend_once(self, message: str) -> None:
+        if message != self._last_backend_log:
+            logging.info("%s", message)
+            self._last_backend_log = message
 
     def _record_backend_result(self, stage: str, requested: str, confirmed: str,
                                *, previous_was_cuda: bool | None = None) -> None:
@@ -516,20 +510,20 @@ class OmniVoiceAdapter(TTSEngine):
         if previous_was_cuda is not None:
             fields["changed"] = 1 if previous_was_cuda else 0
         performance.record(f"omnivoice_backend_{stage}", **fields)
-        logging.info(
-            "OmniVoice-Backend %s: angefordert=%s bestätigt=%s",
-            stage, requested, confirmed if confirmed in _KNOWN_BACKENDS else "unbestätigt",
+        if requested in _KNOWN_BACKENDS:
+            self._selected_backend = requested
+        confirmed_label = confirmed if confirmed in _KNOWN_BACKENDS else "unbestätigt"
+        self._log_backend_once(
+            f"OmniVoice-Backend {stage}: modus={self._requested_mode()} "
+            f"ausgewählt={requested} bestätigt={confirmed_label}"
         )
 
     def _confirmation_matches(self, backend: str, confirmed: str) -> bool:
-        """Refuse a wrong or (for CUDA) unconfirmed LM backend attribution."""
-        mode = self._requested_mode()
+        """Refuse a wrong or unconfirmed LM backend attribution."""
         if backend == "cuda":
             return confirmed == "cuda"
         if backend == "vulkan":
-            if confirmed == "cuda":
-                return False
-            return mode != "vulkan" or confirmed in {"vulkan", "unknown"}
+            return confirmed in {"vulkan", "unknown"}
         if backend == "cpu":
             return confirmed in {"cpu", "unknown"}
         return False
@@ -656,7 +650,7 @@ class OmniVoiceAdapter(TTSEngine):
             _env_set(env, "PATH", os.pathsep.join(entries))
             if backend == "cpu":
                 _env_set(env, "GGML_BACKEND", "CPU")
-            elif backend == "vulkan" and self._requested_mode() != "auto":
+            elif backend == "vulkan":
                 _env_set(env, "GGML_BACKEND", "Vulkan0")
         if backend != "cuda":
             _env_pop(env, "GGML_BACKEND_PATH")
@@ -829,6 +823,7 @@ class OmniVoiceAdapter(TTSEngine):
         if cancel is not None and cancel.is_set():
             return False
         backend = self._attempt_backend or self._default_backend()
+        self._selected_backend = backend
         self._verify_runtime_before_start(root, self._server_binary.parent)
         env = self._attempt_env
         if env is None:
@@ -955,9 +950,10 @@ class OmniVoiceAdapter(TTSEngine):
             ready_fields.update(_backend_flags("confirmed", confirmed))
             performance.record("omnivoice_server_ready", **ready_fields)
             self._record_backend_result("server_ready", backend, confirmed)
-            logging.info(
-                "OmniVoice-Resident-Server bereit auf 127.0.0.1:%d (angefordert %s, bestätigt %s)",
-                port, backend, confirmed if confirmed in _KNOWN_BACKENDS else "unbestätigt",
+            confirmed_label = confirmed if confirmed in _KNOWN_BACKENDS else "unbestätigt"
+            self._log_backend_once(
+                f"OmniVoice-Resident-Server bereit auf 127.0.0.1:{port} "
+                f"(modus={self._requested_mode()} ausgewählt={backend} bestätigt={confirmed_label})"
             )
             return True
         except _StartCancelled:
@@ -1558,6 +1554,7 @@ class OmniVoiceAdapter(TTSEngine):
 
     def _run_once(self, argv: list[str], text: str, cancel: threading.Event, cpu: bool) -> Iterator[AudioChunk]:
         backend = self._attempt_backend or ("cpu" if cpu else self._default_backend())
+        self._selected_backend = backend
         root = self._attempt_root if self._attempt_root is not None else self._root
         binary = Path(self._binary).resolve() if self._binary is not None else Path(argv[0]).resolve()
         self._verify_runtime_before_start(root, binary.parent)
@@ -1828,12 +1825,14 @@ class OmniVoiceAdapter(TTSEngine):
         )
 
     def backend_status(self) -> dict:
-        """Report original mode, confirmed LM/codec backend and last anonymous fallback reason."""
+        """Report requested mode, selected and confirmed LM/codec backend and fallback reason."""
         mode = self._requested_mode()
+        selected = self._selected_backend if self._selected_backend in _KNOWN_BACKENDS else "unknown"
         confirmed = self.chapter_backend if self.chapter_backend in _KNOWN_BACKENDS else "unknown"
         codec = self.codec_backend if self.codec_backend in _KNOWN_BACKENDS else "unknown"
         return {
             "requested": mode,
+            "selected": selected,
             "confirmed": confirmed,
             "codec": codec,
             "fallback_reason": self.last_fallback_reason,
@@ -1856,6 +1855,8 @@ class OmniVoiceAdapter(TTSEngine):
         self._attempt_backend = self._attempt_env = self._attempt_root = None
         self._attempt_backend_info = None
         self._runtime_cwd = None
+        self._last_backend_log = None
+        self._selected_backend = None
         self._server_backend = None
         self._server_log_path = None
         self._server_log_offset = 0
