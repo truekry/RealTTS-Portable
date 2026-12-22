@@ -4,6 +4,10 @@ Only controls verified against a concrete installed runtime build are exposed.
 OmniVoice seed is pinned to the shipped ``omnivoice.cpp`` build (manifest and
 executable hashes); Qwen seed is pinned to the installed RealtimeTTS /
 qwentts_cpp binding and ``qwen.dll``.  Piper exposes none.
+
+The optional OmniVoice CUDA plugin and Qwen candidate DLL set are verified
+against hashes stored separately from the shipped runtime; both stay inactive
+until those hashes are confirmed.
 """
 
 from __future__ import annotations
@@ -30,6 +34,22 @@ OMNIVOICE_BINARY_SHA256 = {
     "omnivoice-tts-windows-x86_64.exe": "905271da142eeab98249a254d8ef5aec7c33f1632ccfcbc4dde47307c4a95b0b",
     "tts-server-windows-x86_64.exe": "f08af8f1f7becfdb8e49bef70c038f5996701903fe8d8141cdeb5ed4247128ab",
 }
+# Confirmed only after the separate B2 plugin build is reviewed; empty means no CUDA plugin is approved.
+OMNIVOICE_CUDA_PLUGIN_SHA256 = ""
+_OMNIVOICE_SHIPPED_GGML_PLUGINS = frozenset({
+    "ggml-base.dll",
+    "ggml.dll",
+    "ggml-vulkan.dll",
+    "ggml-cpu-alderlake.dll",
+    "ggml-cpu-cannonlake.dll",
+    "ggml-cpu-cascadelake.dll",
+    "ggml-cpu-haswell.dll",
+    "ggml-cpu-icelake.dll",
+    "ggml-cpu-sandybridge.dll",
+    "ggml-cpu-skylakex.dll",
+    "ggml-cpu-sse42.dll",
+    "ggml-cpu-x64.dll",
+})
 
 # Verified installed Qwen runtime: RealtimeTTS 0.8.10 / realtimetts-qwen-native 0.2.0 (ABI 5).
 QWEN_BUILD = "realtimetts 0.8.10 / qwentts_cpp 0.2.0 (ABI 5)"
@@ -38,6 +58,19 @@ QWEN_NATIVE_VERSION = "0.2.0"
 QWEN_ABI = 5
 QWEN_DLL_SHA256 = "f062b2c84623ad5629b4d52c2bb1602c34388dd26f84cc0e959430430324ef0e"
 QWEN_GGML_CUDA_SHA256 = "f44a66cfed86edafc809c0da3d5e27b030758390cb3813c4c2a196d851532d02"
+
+# Isolated A/B candidate under ROOT/bin/qwen-cuda; hash list stays empty until artifacts are confirmed.
+QWEN_CANDIDATE_ENV = "REALTTS_QWEN_CANDIDATE"
+QWEN_CANDIDATE_BUILD = f"{QWEN_BUILD} / Kandidat bin/qwen-cuda"
+QWEN_CANDIDATE_LIBRARY_NAME = "qwen.dll"
+QWEN_CANDIDATE_DLLS = (
+    "qwen.dll",
+    "ggml.dll",
+    "ggml-base.dll",
+    "ggml-cpu.dll",
+    "ggml-cuda.dll",
+)
+QWEN_CANDIDATE_SHA256: dict[str, str] = {}
 
 _hash_lock = threading.Lock()
 _hash_cache: dict[tuple[str, int, int], str] = {}
@@ -70,17 +103,18 @@ def _dir_stat_key(directory: Path) -> tuple:
     return tuple(sorted(items))
 
 
-def _sha256_file(path: Path) -> str:
+def _sha256_file(path: Path, *, fresh: bool = False) -> str:
     try:
         resolved = path.resolve()
         stat = resolved.stat()
     except OSError as exc:
         raise ValueError(f"Datei nicht lesbar: {path.name}") from exc
     key = (str(resolved), stat.st_size, stat.st_mtime_ns)
-    with _hash_lock:
-        cached = _hash_cache.get(key)
-    if cached is not None:
-        return cached
+    if not fresh:
+        with _hash_lock:
+            cached = _hash_cache.get(key)
+        if cached is not None:
+            return cached
     try:
         digest = hashlib.sha256()
         with resolved.open("rb") as handle:
@@ -89,8 +123,9 @@ def _sha256_file(path: Path) -> str:
     except OSError as exc:
         raise ValueError(f"Datei nicht lesbar: {resolved.name}") from exc
     value = digest.hexdigest()
-    with _hash_lock:
-        _hash_cache[key] = value
+    if not fresh:
+        with _hash_lock:
+            _hash_cache[key] = value
     return value
 
 
@@ -109,7 +144,139 @@ def _failed(engine: str, build: str, errors: list[str]) -> dict:
     return {"engine": engine, "verified": False, "build": build, "errors": errors}
 
 
-def _omnivoice_identity(model: dict) -> dict:
+def _omnivoice_plugin_root(binary: Path) -> Path | None:
+    try:
+        if binary.parent.name.lower() != "omnivoice" or binary.parent.parent.name.lower() != "bin":
+            return None
+        return binary.parents[2]
+    except IndexError:
+        return None
+
+
+def _isolated_dll_directory_error(directory: Path, allowed: frozenset[str]) -> str | None:
+    """Return an error label when an isolated DLL folder contains foreign or unreadable DLLs."""
+    try:
+        entries = list(os.scandir(Path(directory)))
+    except (OSError, TypeError, ValueError):
+        return "Ordner nicht lesbar"
+    for entry in entries:
+        name = entry.name.lower()
+        if not name.endswith(".dll"):
+            continue
+        if name not in allowed:
+            return f"Fremde DLL im isolierten Ordner: {entry.name}"
+        try:
+            is_link = entry.is_symlink()
+            is_file = entry.is_file()
+        except OSError:
+            return f"DLL nicht prüfbar: {entry.name}"
+        if is_link:
+            return f"Link im isolierten Ordner nicht erlaubt: {entry.name}"
+        if not is_file:
+            return f"DLL ist keine Datei: {entry.name}"
+    return None
+
+
+def _omnivoice_cuda_plugin_path(root: Path) -> Path | None:
+    """Cheap structural check of the isolated OmniVoice CUDA folder without hashing."""
+    try:
+        root_path = Path(root).resolve()
+        expected = root_path / "bin" / "omnivoice-cuda" / "ggml-cuda.dll"
+        if _isolated_dll_directory_error(expected.parent, frozenset({"ggml-cuda.dll"})) is not None:
+            return None
+        if expected.is_symlink():
+            return None
+        resolved = expected.resolve()
+        is_file = resolved.is_file()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+    if resolved != expected or not is_file:
+        return None
+    return resolved
+
+
+def _verify_omnivoice_cuda_plugin(root: Path) -> tuple[Path, str] | None:
+    """Return (path, sha256) for a freshly verified OmniVoice CUDA plugin, else None."""
+    trusted = str(OMNIVOICE_CUDA_PLUGIN_SHA256 or "").strip().lower()
+    if not trusted:
+        return None
+    resolved = _omnivoice_cuda_plugin_path(root)
+    if resolved is None:
+        return None
+    try:
+        digest = _sha256_file(resolved, fresh=True)
+    except (OSError, ValueError):
+        return None
+    if digest != trusted:
+        return None
+    return resolved, digest
+
+
+def verified_omnivoice_cuda(root: Path) -> Path | None:
+    """Return the verified bin/omnivoice-cuda/ggml-cuda.dll path or None.
+
+    Requires a verified original OmniVoice build under ``root`` and a fresh
+    match against the separately pinned plugin hash. No environment path is used.
+    """
+    trusted = str(OMNIVOICE_CUDA_PLUGIN_SHA256 or "").strip().lower()
+    if not trusted:
+        return None
+    try:
+        root_path = Path(root).resolve()
+        is_dir = root_path.is_dir()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+    if not is_dir:
+        return None
+    plugin_path = _omnivoice_cuda_plugin_path(root_path)
+    if plugin_path is None:
+        return None
+    model = {
+        "engine": "omnivoice",
+        "omnivoice": {
+            "binary": str(root_path / "bin" / "omnivoice" / "omnivoice-tts-windows-x86_64.exe"),
+            "server_binary": str(root_path / "bin" / "omnivoice" / "tts-server-windows-x86_64.exe"),
+        },
+    }
+    identity = _omnivoice_identity(model, fresh=True)
+    if not identity.get("verified"):
+        return None
+    confirmed = identity.get("cuda_plugin")
+    if not isinstance(confirmed, Mapping) or not confirmed.get("verified"):
+        return None
+    if str(confirmed.get("sha256", "")).lower() != trusted:
+        return None
+    return plugin_path
+
+
+def check_omnivoice_directory(directory: Path) -> None:
+    """Reject foreign GGML plugins next to the OmniVoice executables.
+
+    The original Vulkan/CPU path stays usable when checksums.sha256 is absent;
+    only GGML plugin files present in the EXE folder are inspected.
+    """
+    try:
+        entries = list(os.scandir(Path(directory)))
+    except (OSError, TypeError, ValueError) as exc:
+        raise ValueError("OmniVoice-Verzeichnis nicht lesbar") from exc
+    for entry in entries:
+        name = entry.name.lower()
+        if not (name.startswith("ggml") and name.endswith(".dll")):
+            continue
+        try:
+            is_link = entry.is_symlink()
+            is_file = entry.is_file()
+        except OSError as exc:
+            raise ValueError(f"GGML-Plugin nicht prüfbar: {entry.name}") from exc
+        if is_link:
+            raise ValueError(f"GGML-Plugin ist ein Link: {entry.name}")
+        if not is_file:
+            continue
+        if name not in _OMNIVOICE_SHIPPED_GGML_PLUGINS:
+            raise ValueError(f"Fremdes GGML-Plugin im OmniVoice-Ordner: {entry.name}")
+
+
+def _omnivoice_identity(model: dict, *, fresh: bool = False) -> dict:
     omni = (model or {}).get("omnivoice") or {}
     binary_value = omni.get("binary") or "bin/omnivoice/omnivoice-tts-windows-x86_64.exe"
     server_value = omni.get("server_binary") or "bin/omnivoice/tts-server-windows-x86_64.exe"
@@ -120,27 +287,52 @@ def _omnivoice_identity(model: dict) -> dict:
     except (OSError, ValueError) as exc:
         return _failed("omnivoice", OMNIVOICE_BUILD, [str(exc)])
     manifest = binary.parent / "checksums.sha256"
+    plugin_root = _omnivoice_plugin_root(binary)
+    plugin_dir = plugin_root / "bin" / "omnivoice-cuda" if plugin_root is not None else None
+    plugin_path = plugin_dir / "ggml-cuda.dll" if plugin_dir is not None else None
     cache_key = (
         str(binary), _stat_key(binary),
         str(server), _stat_key(server),
         str(manifest), _stat_key(manifest),
         _dir_stat_key(binary.parent),
+        str(plugin_root) if plugin_root is not None else "",
+        _stat_key(plugin_path) if plugin_path is not None else None,
+        _dir_stat_key(plugin_dir) if plugin_dir is not None else (),
+        str(OMNIVOICE_CUDA_PLUGIN_SHA256 or "").strip().lower(),
     )
-    with _hash_lock:
-        cached = _omnivoice_cache.get(cache_key)
-    if cached is not None:
-        return dict(cached)
+    if not fresh:
+        with _hash_lock:
+            cached = _omnivoice_cache.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+    memo: dict[Path, str] = {}
+
+    def hash_once(path: Path) -> str:
+        key = path
+        try:
+            key = path.resolve()
+        except (OSError, ValueError):
+            pass
+        if key not in memo:
+            memo[key] = _sha256_file(path, fresh=True) if fresh else _sha256_file(path)
+        return memo[key]
+
     try:
         for name, path in (
             ("omnivoice-tts-windows-x86_64.exe", binary),
             ("tts-server-windows-x86_64.exe", server),
         ):
             expected = OMNIVOICE_BINARY_SHA256[name]
-            if not path.is_file():
+            try:
+                is_file = path.is_file()
+            except OSError as exc:
+                errors.append(f"{name}: {exc}")
+                continue
+            if not is_file:
                 errors.append(f"{name}: Datei fehlt")
                 continue
             try:
-                if _sha256_file(path) != expected:
+                if hash_once(path) != expected:
                     errors.append(f"{name}: Build-Hash weicht ab")
             except (OSError, ValueError) as exc:
                 errors.append(f"{name}: {exc}")
@@ -153,7 +345,7 @@ def _omnivoice_identity(model: dict) -> dict:
             errors.append("checksums.sha256: Datei fehlt")
         else:
             try:
-                if _sha256_file(manifest) != OMNIVOICE_MANIFEST_SHA256:
+                if hash_once(manifest) != OMNIVOICE_MANIFEST_SHA256:
                     errors.append("checksums.sha256: Manifest-Hash weicht ab")
                 else:
                     lines = manifest.read_text(encoding="utf-8").splitlines()
@@ -170,10 +362,15 @@ def _omnivoice_identity(model: dict) -> dict:
                         if target.parent != binary.parent.resolve():
                             errors.append(f"checksums.sha256: ungültiger Pfad {name!r}")
                             break
-                        if not target.is_file():
+                        try:
+                            target_is_file = target.is_file()
+                        except OSError as exc:
+                            errors.append(f"{name}: {exc}")
+                            continue
+                        if not target_is_file:
                             errors.append(f"{name}: Datei fehlt")
                             continue
-                        if _sha256_file(target) != expected:
+                        if hash_once(target) != expected:
                             errors.append(f"{name}: Hash weicht ab")
             except (OSError, ValueError) as exc:
                 errors.append(f"checksums.sha256: {exc}")
@@ -182,17 +379,85 @@ def _omnivoice_identity(model: dict) -> dict:
 
     if errors:
         return _failed("omnivoice", OMNIVOICE_BUILD, errors)
+    cuda_plugin = None
+    if plugin_root is not None:
+        verified_plugin = _verify_omnivoice_cuda_plugin(plugin_root)
+        if verified_plugin is not None:
+            cuda_plugin = {"verified": True, "sha256": verified_plugin[1]}
     identity = {
         "engine": "omnivoice",
         "verified": True,
         "build": OMNIVOICE_BUILD,
         "binary_sha256": OMNIVOICE_BINARY_SHA256["omnivoice-tts-windows-x86_64.exe"],
         "server_sha256": OMNIVOICE_BINARY_SHA256["tts-server-windows-x86_64.exe"],
+        "cuda_plugin": cuda_plugin,
         "errors": [],
     }
-    with _hash_lock:
-        _omnivoice_cache[cache_key] = identity
+    if not fresh:
+        with _hash_lock:
+            _omnivoice_cache[cache_key] = identity
     return dict(identity)
+
+
+def _qwen_candidate_enabled() -> bool:
+    return os.environ.get(QWEN_CANDIDATE_ENV, "").strip() == "1"
+
+
+def _qwen_candidate_directory() -> Path:
+    try:
+        root = Path(ROOT).resolve()
+        expected = root / "bin" / "qwen-cuda"
+        resolved = expected.resolve()
+        is_dir = resolved.is_dir()
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise ValueError("Qwen-Kandidat: Pfad nicht lesbar") from exc
+    if resolved != expected or not is_dir:
+        raise ValueError("Qwen-Kandidat fehlt oder ist kein lokaler Ordner")
+    return resolved
+
+
+def _qwen_candidate_dll_names() -> frozenset[str]:
+    return frozenset(name.lower() for name in QWEN_CANDIDATE_DLLS)
+
+
+def _verify_qwen_candidate() -> tuple[Path, dict[str, str]]:
+    """Freshly verify all candidate DLLs against the separately pinned hash list."""
+    directory = _qwen_candidate_directory()
+    status_error = _isolated_dll_directory_error(directory, _qwen_candidate_dll_names())
+    if status_error is not None:
+        raise ValueError(f"Qwen-Kandidat: {status_error}")
+    hashes: dict[str, str] = {}
+    for name in QWEN_CANDIDATE_DLLS:
+        expected_hash = QWEN_CANDIDATE_SHA256.get(name)
+        if not isinstance(expected_hash, str) or len(expected_hash.strip()) != 64:
+            raise ValueError(f"Qwen-Kandidat: Hashliste unvollständig ({name})")
+        expected_hash = expected_hash.strip().lower()
+        path = directory / name
+        try:
+            if path.is_symlink():
+                raise ValueError(f"Qwen-Kandidat: Link nicht erlaubt ({name})")
+            resolved = path.resolve()
+            is_file = resolved.is_file()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"Qwen-Kandidat: Datei nicht lesbar ({name})") from exc
+        if resolved.parent != directory or not is_file:
+            raise ValueError(f"Qwen-Kandidat: Datei fehlt oder liegt außerhalb ({name})")
+        try:
+            digest = _sha256_file(resolved, fresh=True)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Qwen-Kandidat: Datei nicht lesbar ({name})") from exc
+        if digest != expected_hash:
+            raise ValueError(f"Qwen-Kandidat: Hash weicht ab ({name})")
+        hashes[name] = digest
+    return directory / QWEN_CANDIDATE_LIBRARY_NAME, hashes
+
+
+def qwen_candidate_library() -> Path | None:
+    """Return the verified bin/qwen-cuda/qwen.dll for isolated A/B tests, else None."""
+    if not _qwen_candidate_enabled():
+        return None
+    library, _hashes = _verify_qwen_candidate()
+    return library
 
 
 def _qwen_identity(model: dict) -> dict:
@@ -205,6 +470,17 @@ def _qwen_identity(model: dict) -> dict:
     cuda_hash = ""
     lib_dir: Path | None = None
     import_error: Exception | None = None
+    candidate_mode = _qwen_candidate_enabled()
+    candidate_hashes: dict[str, str] = {}
+    build = QWEN_CANDIDATE_BUILD if candidate_mode else QWEN_BUILD
+    if candidate_mode:
+        try:
+            lib_dir = _qwen_candidate_directory()
+        except ValueError as exc:
+            return _failed("qwen", build, [str(exc)])
+        status_error = _isolated_dll_directory_error(lib_dir, _qwen_candidate_dll_names())
+        if status_error is not None:
+            return _failed("qwen", build, [f"Qwen-Kandidat: {status_error}"])
     try:
         import qwentts_cpp
     except Exception as exc:  # noqa: BLE001 - missing/broken native binding means unverified
@@ -213,13 +489,29 @@ def _qwen_identity(model: dict) -> dict:
     cache_key: tuple | None = None
     if qwentts_cpp is not None:
         try:
-            lib_dir = Path(qwentts_cpp.__file__).resolve().parent / "lib"
-            lib_key = (
-                _stat_key(lib_dir / "qwen.dll"),
-                _stat_key(lib_dir / "ggml-cuda.dll"),
-            )
-            if None not in lib_key:
-                cache_key = lib_key
+            if not candidate_mode:
+                lib_dir = Path(qwentts_cpp.__file__).resolve().parent / "lib"
+            if lib_dir is not None:
+                if candidate_mode:
+                    stats = tuple((name, _stat_key(lib_dir / name)) for name in QWEN_CANDIDATE_DLLS)
+                    if all(stat is not None for _name, stat in stats):
+                        trusted = tuple(sorted(
+                            (str(key), str(value)) for key, value in QWEN_CANDIDATE_SHA256.items()
+                        ))
+                        cache_key = (
+                            True,
+                            str(lib_dir),
+                            trusted,
+                            stats,
+                            _dir_stat_key(lib_dir),
+                        )
+                else:
+                    lib_key = (
+                        _stat_key(lib_dir / "qwen.dll"),
+                        _stat_key(lib_dir / "ggml-cuda.dll"),
+                    )
+                    if None not in lib_key:
+                        cache_key = (False, str(lib_dir), lib_key)
         except Exception:  # noqa: BLE001 - broken module metadata means unverified
             lib_dir = None
     if cache_key is not None:
@@ -227,6 +519,12 @@ def _qwen_identity(model: dict) -> dict:
             cached = _qwen_verified
         if cached is not None and cached[0] == cache_key:
             return dict(cached[1])
+    if candidate_mode:
+        try:
+            candidate_library, candidate_hashes = _verify_qwen_candidate()
+        except ValueError as exc:
+            return _failed("qwen", build, [str(exc)])
+        lib_dir = candidate_library.parent
     try:
         realtime_version = importlib.metadata.version("realtimetts")
     except importlib.metadata.PackageNotFoundError:
@@ -245,8 +543,12 @@ def _qwen_identity(model: dict) -> dict:
             abi = int(getattr(qwentts_cpp, "QT_ABI_VERSION", 0))
             if lib_dir is None:
                 lib_dir = Path(qwentts_cpp.__file__).resolve().parent / "lib"
-            dll_hash = _sha256_file(lib_dir / "qwen.dll")
-            cuda_hash = _sha256_file(lib_dir / "ggml-cuda.dll")
+            if candidate_mode:
+                dll_hash = candidate_hashes.get("qwen.dll", "")
+                cuda_hash = candidate_hashes.get("ggml-cuda.dll", "")
+            else:
+                dll_hash = _sha256_file(lib_dir / "qwen.dll")
+                cuda_hash = _sha256_file(lib_dir / "ggml-cuda.dll")
         except Exception as exc:  # noqa: BLE001 - missing/broken native binding means unverified
             errors.append(f"qwentts_cpp: {exc}")
 
@@ -258,19 +560,20 @@ def _qwen_identity(model: dict) -> dict:
         errors.append(f"qwentts_cpp {module_version} != {QWEN_NATIVE_VERSION}")
     if abi and abi != QWEN_ABI:
         errors.append(f"qwentts_cpp ABI {abi} != {QWEN_ABI}")
-    if dll_hash and dll_hash != QWEN_DLL_SHA256:
-        errors.append("qwen.dll: Build-Hash weicht ab")
-    if cuda_hash and cuda_hash != QWEN_GGML_CUDA_SHA256:
-        errors.append("ggml-cuda.dll: Build-Hash weicht ab")
+    if not candidate_mode:
+        if dll_hash and dll_hash != QWEN_DLL_SHA256:
+            errors.append("qwen.dll: Build-Hash weicht ab")
+        if cuda_hash and cuda_hash != QWEN_GGML_CUDA_SHA256:
+            errors.append("ggml-cuda.dll: Build-Hash weicht ab")
     if not errors and (not realtime_version or not native_version or not module_version or not abi or not dll_hash or not cuda_hash):
         errors.append("Qwen-Laufzeit unvollständig")
 
     if errors:
-        return _failed("qwen", QWEN_BUILD, errors)
+        return _failed("qwen", build, errors)
     identity = {
         "engine": "qwen",
         "verified": True,
-        "build": QWEN_BUILD,
+        "build": build,
         "realtimetts": realtime_version,
         "qwentts_cpp": module_version,
         "abi": abi,
@@ -278,6 +581,10 @@ def _qwen_identity(model: dict) -> dict:
         "ggml_cuda_sha256": cuda_hash,
         "errors": [],
     }
+    if candidate_mode:
+        identity["candidate"] = True
+        identity["library_path"] = "bin/qwen-cuda/qwen.dll"
+        identity["candidate_dll_sha256"] = dict(candidate_hashes)
     if cache_key is not None:
         with _hash_lock:
             _qwen_verified = (cache_key, identity)

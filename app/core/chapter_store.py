@@ -51,6 +51,8 @@ _VERIFY_BLOCK_BYTES = 1024 * 1024
 _COMPATIBLE_IDENTITY_KEYS = (
     "model", "model_files", "codec_files", "runtime", "voice_id", "reference",
 )
+_KNOWN_BACKENDS = frozenset({"cuda", "vulkan", "cpu"})
+_VALID_BACKENDS = _KNOWN_BACKENDS | {"unknown"}
 _ACTIVE_DIRS: set[Path] = set()
 _ACTIVE_LOCK = threading.Lock()
 _FILE_HASH_CACHE: dict[tuple[str, int, int], str] = {}
@@ -426,6 +428,14 @@ def _require_chapter_id(chapter_id) -> str:
     return chapter_id
 
 
+def _validate_backend(backend) -> str | None:
+    if backend is None:
+        return None
+    if not isinstance(backend, str) or backend not in _VALID_BACKENDS:
+        raise ValueError("backend muss None, 'cuda', 'vulkan', 'cpu' oder 'unknown' sein.")
+    return backend
+
+
 def _check_cancel_event(cancel) -> None:
     if cancel is None:
         return
@@ -578,7 +588,7 @@ def _unlock_file(handle) -> None:
 class _Chapter:
     __slots__ = (
         "chapter_id", "owner", "origin", "state", "identity", "spans", "boundaries",
-        "starts", "segments", "error", "deleted", "dir", "last_access", "pending",
+        "starts", "segments", "error", "deleted", "dir", "last_access", "pending", "backend",
     )
 
     def __init__(self, chapter_id: str, owner: str, origin, directory: Path, last_access: float) -> None:
@@ -596,6 +606,7 @@ class _Chapter:
         self.dir = directory
         self.last_access = last_access
         self.pending: int | None = None
+        self.backend: str | None = None
 
     @property
     def byte_count(self) -> int:
@@ -1092,9 +1103,10 @@ class ChapterStore:
         else:
             self._temp_by_chapter.pop(chapter_id, None)
 
-    def finish(self, chapter_id) -> None:
+    def finish(self, chapter_id, *, backend=None) -> None:
         self._check_open()
         chapter_id = _require_chapter_id(chapter_id)
+        backend_value = _validate_backend(backend)
         with self._lock:
             chapter = self._get(chapter_id)
             if chapter.state != "rendering":
@@ -1128,13 +1140,16 @@ class ChapterStore:
                         break
                 if freed < need:
                     raise ValueError("Speicherkontingent für fertige Kapitel ist erschöpft.")
+            old_backend = chapter.backend
             chapter.state = "ready"
             chapter.error = ""
+            chapter.backend = backend_value
             self._touch_locked(chapter)
             try:
                 self._write_manifest(chapter)
             except Exception:
                 chapter.state = "rendering"
+                chapter.backend = old_backend
                 raise
             # Free old unused takes only after the new take is atomically complete.
             self._evict_locked(victims)
@@ -1183,19 +1198,25 @@ class ChapterStore:
             if self._pins.get(chapter_id, 0) <= 0:
                 _rmtree(chapter.dir)
 
-    def compatible(self, owner, chapter_id, model, voice_id) -> bool:
+    def compatible(self, owner, chapter_id, model, voice_id, *, backend=None) -> bool:
         """Compare current model/reference/runtime with the finished take's identity (no model load)."""
         self._check_open()
         owner = _require_owner(owner)
         chapter_id = _require_chapter_id(chapter_id)
         if not isinstance(model, (str, Mapping)):
             raise ValueError("model muss ein Modellobjekt oder eine Modell-ID sein.")
+        if voice_id is not None and not isinstance(voice_id, str):
+            raise ValueError("voice_id muss eine Zeichenkette sein.")
+        backend_value = _validate_backend(backend)
         with self._lock:
             self._check_open()
             chapter = self._get_owned(owner, chapter_id)
             if chapter.state != "ready":
                 raise ValueError("Kapitel ist nicht fertig und kann nicht wiedergegeben werden.")
             stored = {key: chapter.identity.get(key) for key in _COMPATIBLE_IDENTITY_KEYS}
+            stored_backend = chapter.backend
+        if stored_backend != backend_value or stored_backend == "unknown":
+            return False
         if isinstance(model, str):
             candidates = [model]
             resolved = _load_catalog_entry(model)
@@ -1278,6 +1299,7 @@ class ChapterStore:
             "boundaries": list(chapter.boundaries),
             "starts": list(chapter.starts),
             "segments": copy.deepcopy(chapter.segments),
+            "backend": chapter.backend,
         }
 
     def _write_manifest(self, chapter: _Chapter) -> None:
@@ -1310,6 +1332,7 @@ class ChapterStore:
             "boundaries": chapter.boundaries,
             "starts": chapter.starts,
             "segments": chapter.segments,
+            "backend": chapter.backend,
         }
 
     def _verify_manifest_locked(self, chapter: _Chapter, cancel=None) -> None:

@@ -6,7 +6,9 @@ Run: python tests/test_chapter_store.py
 from __future__ import annotations
 
 import builtins
+import contextlib
 import errno
+import hashlib
 import json
 import os
 import subprocess
@@ -1527,6 +1529,177 @@ class ChapterStoreTests(unittest.TestCase):
             replay.close()
         self.assertEqual(opened, ["seg-000000.pcm"])
         self.assertEqual(items, payload)
+
+    def test_finish_records_effective_backend_and_manifest_verifies_it(self) -> None:
+        spans = [("Hallo", 0, 5)]
+        chapter_id, _spans, _ = self._chapter(
+            self.store, self.owner, spans=spans, boundaries=["sentence"],
+        )
+        self.store.append(chapter_id, 0, [(pcm(20), 24000)])
+        self.store.finish(chapter_id, backend="cuda")
+        self.assertEqual(self.store._chapters[chapter_id].backend, "cuda")
+        manifest_path = self._chapter_dir(self.store, chapter_id) / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["backend"], "cuda")
+        manifest["backend"] = "vulkan"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.store.open_replay(self.owner, chapter_id, 0)
+
+    def test_finish_backend_validation_and_rollback(self) -> None:
+        spans = [("Hallo", 0, 5)]
+        chapter_id, _spans, _ = self._chapter(
+            self.store, self.owner, spans=spans, boundaries=["sentence"],
+        )
+        self.store.append(chapter_id, 0, [(pcm(20), 24000)])
+        for bad in ("CUDA", "metal", "auto", 1, True, ["cuda"]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.store.finish(chapter_id, backend=bad)
+                self.assertEqual(self.store.list(self.owner)[0]["state"], "rendering")
+                self.assertIsNone(self.store._chapters[chapter_id].backend)
+        with mock.patch.object(self.store, "_write_manifest", side_effect=OSError("Manifest kaputt")):
+            with self.assertRaises(OSError):
+                self.store.finish(chapter_id, backend="cuda")
+        self.assertEqual(self.store.list(self.owner)[0]["state"], "rendering")
+        self.assertIsNone(self.store._chapters[chapter_id].backend)
+        self.store.finish(chapter_id, backend="vulkan")
+        manifest = json.loads(
+            (self._chapter_dir(self.store, chapter_id) / "manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["backend"], "vulkan")
+        self.assertEqual(self.store._chapters[chapter_id].backend, "vulkan")
+
+    def test_compatible_requires_matching_known_backend_and_keeps_explicit_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "voices").mkdir()
+            (root / "config").mkdir()
+            model = {
+                "id": "omni-test", "engine": "omnivoice", "files": [],
+                "omnivoice": {"voices": [{"id": "narrator_female", "instruct": "female", "seed": 1101}]},
+            }
+            catalog = root / "config" / "models.json"
+            catalog.write_text(json.dumps({"schema": 1, "models": [model]}), encoding="utf-8")
+            runtime = {"engine": "omnivoice", "verified": True, "build": "build-one"}
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(chapter_store, "ROOT", root))
+                stack.enter_context(mock.patch.object(chapter_store, "VOICES_DIR", root / "voices"))
+                stack.enter_context(mock.patch.object(chapter_store, "CATALOG_FILE", catalog))
+                stack.enter_context(mock.patch.object(
+                    chapter_store.generation_options, "runtime_identity", return_value=runtime,
+                ))
+                voice = "preset:narrator_female:de"
+                identity = take_identity(model, voice, "", "de", "Text", ["Text"], {})
+
+                def ready(backend=None):
+                    cid = self.store.create(self.owner, 0)
+                    self.store.begin(cid, identity, [("Text", 0, 4)], ["sentence"])
+                    self.store.append(cid, 0, [(pcm(20), 24000)])
+                    self.store.finish(cid, backend=backend)
+                    return cid
+
+                cuda = ready("cuda")
+                vulkan = ready("vulkan")
+                cpu = ready("cpu")
+                unknown = ready("unknown")
+                legacy = ready(None)
+                self.assertTrue(self.store.compatible(self.owner, cuda, model, voice, backend="cuda"))
+                self.assertTrue(self.store.compatible(self.owner, vulkan, model, voice, backend="vulkan"))
+                self.assertTrue(self.store.compatible(self.owner, cpu, model, voice, backend="cpu"))
+                self.assertTrue(self.store.compatible(self.owner, legacy, model, voice, backend=None))
+                for stored_id, stored_backend in ((cuda, "cuda"), (vulkan, "vulkan"), (cpu, "cpu")):
+                    for other in ("cuda", "vulkan", "cpu", "unknown", None):
+                        if other == stored_backend:
+                            continue
+                        with self.subTest(stored=stored_backend, current=other):
+                            self.assertFalse(self.store.compatible(
+                                self.owner, stored_id, model, voice, backend=other,
+                            ))
+                for other in ("cuda", "vulkan", "cpu", "unknown", None):
+                    with self.subTest(stored="unknown", current=other):
+                        self.assertFalse(self.store.compatible(
+                            self.owner, unknown, model, voice, backend=other,
+                        ))
+                self.assertFalse(self.store.compatible(self.owner, legacy, model, voice, backend="cuda"))
+                for bad in ("CUDA", "metal", "auto", 1, True):
+                    with self.assertRaises(ValueError):
+                        self.store.compatible(self.owner, cuda, model, voice, backend=bad)
+                for cid in (cuda, unknown, legacy):
+                    replay = self.store.open_replay(self.owner, cid, 0)
+                    self.assertEqual(list(replay.chunks(0)), [(pcm(20), 24000)])
+                    replay.close()
+
+    def test_compatible_tracks_plugin_and_runtime_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin" / "omnivoice"
+            bin_dir.mkdir(parents=True)
+            binary = bin_dir / "omnivoice-tts-windows-x86_64.exe"
+            server = bin_dir / "tts-server-windows-x86_64.exe"
+            binary.write_bytes(b"omni-exe-one")
+            server.write_bytes(b"omni-server-one")
+            binary_hashes = {
+                "omnivoice-tts-windows-x86_64.exe": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                "tts-server-windows-x86_64.exe": hashlib.sha256(server.read_bytes()).hexdigest(),
+            }
+            manifest = bin_dir / "checksums.sha256"
+            manifest.write_text(
+                "".join(f"{binary_hashes[name]}  {name}\n" for name in sorted(binary_hashes)),
+                encoding="utf-8",
+            )
+            manifest_hash = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            plugin_dir = root / "bin" / "omnivoice-cuda"
+            plugin_dir.mkdir(parents=True)
+            plugin = plugin_dir / "ggml-cuda.dll"
+            plugin.write_bytes(b"plugin-one")
+            plugin_hash = hashlib.sha256(plugin.read_bytes()).hexdigest()
+            model = {
+                "id": "omni-test", "engine": "omnivoice", "files": [],
+                "omnivoice": {
+                    "binary": str(binary),
+                    "server_binary": str(server),
+                    "voices": [{"id": "narrator_female", "instruct": "female", "seed": 1101}],
+                },
+            }
+            (root / "voices").mkdir()
+            (root / "config").mkdir()
+            catalog = root / "config" / "models.json"
+            catalog.write_text(json.dumps({"schema": 1, "models": [model]}), encoding="utf-8")
+            gen = chapter_store.generation_options
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(chapter_store, "ROOT", root))
+                stack.enter_context(mock.patch.object(chapter_store, "VOICES_DIR", root / "voices"))
+                stack.enter_context(mock.patch.object(chapter_store, "CATALOG_FILE", catalog))
+                stack.enter_context(mock.patch.object(gen, "OMNIVOICE_BINARY_SHA256", binary_hashes))
+                stack.enter_context(mock.patch.object(gen, "OMNIVOICE_MANIFEST_SHA256", manifest_hash))
+                stack.enter_context(mock.patch.object(gen, "OMNIVOICE_CUDA_PLUGIN_SHA256", plugin_hash))
+                stack.enter_context(mock.patch.dict(gen._omnivoice_cache, {}, clear=True))
+                stack.enter_context(mock.patch.dict(gen._hash_cache, {}, clear=True))
+                voice = "preset:narrator_female:de"
+                before = take_identity(model, voice, "", "de", "Text", ["Text"], {})
+                chapter_id = self.store.create(self.owner, 0)
+                self.store.begin(chapter_id, before, [("Text", 0, 4)], ["sentence"])
+                self.store.append(chapter_id, 0, [(pcm(20), 24000)])
+                self.store.finish(chapter_id, backend="cuda")
+                self.assertTrue(self.store.compatible(self.owner, chapter_id, model, voice, backend="cuda"))
+                plugin.write_bytes(b"plugin-two-longer")
+                after_plugin = take_identity(model, voice, "", "de", "Text", ["Text"], {})
+                self.assertNotEqual(before["runtime"], after_plugin["runtime"])
+                self.assertFalse(self.store.compatible(self.owner, chapter_id, model, voice, backend="cuda"))
+                new_plugin_hash = hashlib.sha256(plugin.read_bytes()).hexdigest()
+                with mock.patch.object(gen, "OMNIVOICE_CUDA_PLUGIN_SHA256", new_plugin_hash):
+                    self.assertFalse(self.store.compatible(
+                        self.owner, chapter_id, model, voice, backend="cuda",
+                    ))
+                plugin.write_bytes(b"plugin-one")
+                self.assertTrue(self.store.compatible(self.owner, chapter_id, model, voice, backend="cuda"))
+                (plugin_dir / "ggml-extra.dll").write_bytes(b"foreign")
+                self.assertFalse(self.store.compatible(self.owner, chapter_id, model, voice, backend="cuda"))
+                (plugin_dir / "ggml-extra.dll").unlink()
+                self.assertTrue(self.store.compatible(self.owner, chapter_id, model, voice, backend="cuda"))
+                binary.write_bytes(b"omni-exe-two-longer")
+                self.assertFalse(self.store.compatible(self.owner, chapter_id, model, voice, backend="cuda"))
 
     def test_compatible_checks_model_reference_runtime_and_keeps_explicit_replay(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
