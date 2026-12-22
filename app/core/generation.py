@@ -59,9 +59,9 @@ QWEN_ABI = 5
 QWEN_DLL_SHA256 = "f062b2c84623ad5629b4d52c2bb1602c34388dd26f84cc0e959430430324ef0e"
 QWEN_GGML_CUDA_SHA256 = "f44a66cfed86edafc809c0da3d5e27b030758390cb3813c4c2a196d851532d02"
 
-# Isolated A/B candidate under ROOT/bin/qwen-cuda; hash list stays empty until artifacts are confirmed.
+# Isolated A/B candidate under ROOT/bin/qwen-cuda; hashes confirmed against native/qwen/MANIFEST.md (GGML c044c6f + Patch 353a246e, sm_75, ABI 5).
 QWEN_CANDIDATE_ENV = "REALTTS_QWEN_CANDIDATE"
-QWEN_CANDIDATE_BUILD = f"{QWEN_BUILD} / Kandidat bin/qwen-cuda"
+QWEN_CANDIDATE_BUILD = "qwentts.cpp b91bca4 / GGML c044c6f + Patch 353a246e / sm_75 ABI 5"
 QWEN_CANDIDATE_LIBRARY_NAME = "qwen.dll"
 QWEN_CANDIDATE_DLLS = (
     "qwen.dll",
@@ -70,7 +70,13 @@ QWEN_CANDIDATE_DLLS = (
     "ggml-cpu.dll",
     "ggml-cuda.dll",
 )
-QWEN_CANDIDATE_SHA256: dict[str, str] = {}
+QWEN_CANDIDATE_SHA256: dict[str, str] = {
+    "qwen.dll": "3b1f32e32e9c8c95caa0f46c407d3c3c88d9c8d2eacb61426318d13f95677faa",
+    "ggml.dll": "116c2ad85da50ac81f9eaf3ecd24a2a736d194feba9dbcf96971b4db3da6f716",
+    "ggml-base.dll": "58a81bb85a4064ea1c9df2c3d04881370de9812aa55899937a622757e291b255",
+    "ggml-cpu.dll": "2b8fb35b9af0a9f47604ee5d2816cf81ecb653ab12619347582b770780eb64ad",
+    "ggml-cuda.dll": "aaded5179f3feb41990cbcc8e8b6298c475d91968849b5967b458540c29625d0",
+}
 
 _hash_lock = threading.Lock()
 _hash_cache: dict[tuple[str, int, int], str] = {}

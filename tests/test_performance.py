@@ -1142,6 +1142,7 @@ class QwenCandidateContractTests(unittest.TestCase):
                 ))
                 stack.enter_context(mock.patch.object(generation, "_qwen_verified", None))
                 stack.enter_context(mock.patch.dict(generation._hash_cache, {}, clear=True))
+                stack.enter_context(mock.patch.object(generation, "QWEN_CANDIDATE_SHA256", {}))
                 with self.assertRaises(ValueError):
                     generation.qwen_candidate_library()
                 identity = generation.runtime_identity({"engine": "qwen"})
