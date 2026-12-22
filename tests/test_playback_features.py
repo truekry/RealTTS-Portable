@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import copy
+from datetime import datetime
 import io
 import math
 import queue
@@ -553,7 +554,7 @@ class PlaybackFeatureTests(unittest.TestCase):
         self._tmp.cleanup()
 
     # -- helpers ---------------------------------------------------------------------
-    def _controller(self) -> PlaybackController:
+    def _controller(self, model: dict | None = None) -> PlaybackController:
         callbacks = PlaybackCallbacks(
             on_state=lambda state: self.events.setdefault("states", []).append(state),
             on_error=lambda message: self.events.setdefault("errors", []).append(message),
@@ -561,7 +562,7 @@ class PlaybackFeatureTests(unittest.TestCase):
             on_metrics=lambda metrics: self.events.setdefault("metrics", []).append(metrics),
             on_model_loaded=lambda model_id, seconds: self.events.setdefault("loaded", []).append(model_id),
         )
-        controller = PlaybackController([dict(self.MODEL)], callbacks)
+        controller = PlaybackController([dict(model or self.MODEL)], callbacks)
         self._controllers.append(controller)
         return controller
 
@@ -937,6 +938,7 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertRegex(entry["id"], r"^file-[0-9a-f]{16}$")
         self.assertEqual(entry["title"], "Eins. Zwei. Drei. Vier. Fünf.")
         self.assertEqual(entry["preview"], "Eins. Zwei. Drei. Vier. Fünf.")
+        self.assertEqual(entry["filename"], f"{datetime.now().strftime('%Y_%m_%d')}_0005.wav")
         self.assertEqual(entry["sample_rate"], 16000)
         self.assertAlmostEqual(entry["duration_seconds"], 0.4, places=6)
         wav = controller.prepared_files.get_audio(entry["id"])
@@ -1019,6 +1021,39 @@ class PlaybackFeatureTests(unittest.TestCase):
             segmentation.split_paragraph_spans(text),
         )
         self.assertEqual(len(controller.prepared_files.list()), 1)
+
+    def test_prepare_without_seed_uses_random_seed_for_seed_model_and_filename(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x00E3)
+        caps = {"seed": {"min": 0, "max": 0x7FFFFFFF}}
+        with mock.patch.object(playback.generation_options, "capabilities", return_value=caps), \
+                mock.patch.object(playback.secrets, "randbelow", return_value=42) as randbelow:
+            chapter_id = controller.prepare("owner", {}, "fake", "Ohne Seed.", "fake:de")
+            chapter = self._wait_chapter("owner", chapter_id, "ready")
+        randbelow.assert_called_once_with(0x7FFFFFFF + 1)
+        engine = self._engine()
+        self.assertTrue(engine.calls)
+        self.assertTrue(all(call["has_generation"] for call in engine.calls))
+        self.assertTrue(all(call["generation"]["seed"] == 42 for call in engine.calls))
+        self.assertEqual(self.identity_calls[0][6], {"seed": 42})
+        files = controller.prepared_files.list()
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0]["filename"], f"{datetime.now().strftime('%Y_%m_%d')}_0042.wav")
+        self.assertEqual(chapter["segments"][0], engine.calls[0]["yielded"])
+
+    def test_prepare_without_seed_for_non_seed_model_uses_filename_only(self) -> None:
+        controller = self._controller({**self.MODEL, "engine": "piper"})
+        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x00E4)
+        with mock.patch.object(playback.secrets, "randbelow", return_value=123456):
+            chapter_id = controller.prepare("owner", {}, "fake", "Piper Text.", "fake:de")
+            self._wait_chapter("owner", chapter_id, "ready")
+        engine = self._engine()
+        self.assertTrue(engine.calls)
+        self.assertTrue(all(not call["has_generation"] for call in engine.calls))
+        self.assertEqual(self.identity_calls[0][6], None)
+        files = controller.prepared_files.list()
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0]["filename"], f"{datetime.now().strftime('%Y_%m_%d')}_1234.wav")
 
     def test_prepared_file_survives_controller_shutdown_and_new_store_instance(self) -> None:
         controller = self._controller()

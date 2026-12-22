@@ -13,10 +13,12 @@ import json
 import logging
 import math
 import os
+import secrets
 import threading
 import time
 from collections import deque
 from contextlib import nullcontext
+from types import MappingProxyType
 
 from engines.registry import create_engine
 from . import chapter_store, pacing, performance, prepared_files, pronunciation, segmentation
@@ -690,6 +692,18 @@ class PlaybackController:
         if model is None:
             raise ValueError("Unbekanntes Modell.")
         validated_generation = _validate_generation(model, generation)
+        seed = validated_generation.get("seed") if validated_generation else None
+        if seed is None:
+            seed = (
+                secrets.randbelow(generation_options.SEED_MAX - generation_options.SEED_MIN + 1)
+                + generation_options.SEED_MIN
+            )
+            if "seed" in generation_options.capabilities(model):
+                merged = dict(validated_generation)
+                merged["seed"] = seed
+                validated_generation = MappingProxyType(merged)
+        seed = int(seed)
+        filename = prepared_files.prepared_filename(seed)
         dictionary, pronunciation_seconds = _snapshot_dictionary()
         with self._submit_lock:
             if not self._commands.has_capacity():
@@ -700,6 +714,7 @@ class PlaybackController:
                 "chapter_id": chapter_id, "owner": owner, "model_id": model_id, "text": text,
                 "voice_id": str(voice_id), "instruct": str(instruct or ""),
                 "generation": validated_generation, "cancel": cancel,
+                "seed": seed, "filename": filename,
                 "dictionary": dictionary, "pronunciation_seconds": pronunciation_seconds,
                 "queued_at": time.perf_counter(),
             }
@@ -1994,7 +2009,7 @@ class PlaybackController:
                 return
             # Persist before finish so a visible ready chapter always has its prepared file.
             try:
-                self.prepared_files.save(text, prepared_chunks)
+                self.prepared_files.save(text, prepared_chunks, filename=job.get("filename"))
             except Exception as exc:  # noqa: BLE001 - chapter stays ready if file persistence fails
                 _log_error("prepared-file-save", exc)
             if tracks_chapter_backend:

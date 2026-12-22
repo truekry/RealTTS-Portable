@@ -2098,9 +2098,10 @@ class PreparedFileStoreTests(unittest.TestCase):
         entry = entries[0]
         self.assertEqual(
             set(entry),
-            {"id", "title", "preview", "created_at", "duration_seconds", "size_bytes", "sample_rate"},
+            {"id", "filename", "title", "preview", "created_at", "duration_seconds", "size_bytes", "sample_rate"},
         )
         self.assertRegex(entry["id"], r"^file-[0-9a-f]{16}$")
+        self.assertEqual(entry["filename"], f"{entry['id']}.wav")
         self.assertEqual(entry["title"], normalized[:80])
         self.assertEqual(entry["preview"], normalized[:200])
         self.assertNotIn("GEHEIM-MARKER", entry["title"])
@@ -2195,6 +2196,53 @@ class PreparedFileStoreTests(unittest.TestCase):
                 self.store.delete(saved["id"])
         self.assertEqual(outside.read_bytes(), b"outside")
         self.assertIsNotNone(self.store.get_audio(saved["id"]))
+
+    def test_prepared_filename_pattern_and_explicit_filename(self) -> None:
+        fixed = datetime(2026, 12, 22, 10, 30, 0)
+        self.assertEqual(prepared_files.prepared_filename(123456, fixed), "2026_12_22_1234.wav")
+        self.assertEqual(prepared_files.prepared_filename(42, fixed), "2026_12_22_0042.wav")
+        self.assertEqual(prepared_files.prepared_filename(0, fixed), "2026_12_22_0000.wav")
+        saved = self.store.save(
+            "Mit Dateinamen.", [(pcm(4, 0x21), 24000)], filename="2026_12_22_1234.wav",
+        )
+        self.assertEqual(saved["filename"], "2026_12_22_1234.wav")
+        entry = self.store.list()[0]
+        self.assertEqual(entry["filename"], "2026_12_22_1234.wav")
+        self.assertEqual(self.store.filename_for(saved["id"]), "2026_12_22_1234.wav")
+        self.assertRegex(entry["title"], r"Mit Dateinamen\.")
+        with self.assertRaises(ValueError):
+            self.store.filename_for("../evil")
+
+    def test_legacy_index_without_filename_falls_back_to_id(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        file_id = "file-" + "a" * 16
+        wav = prepared_files._wav_bytes(pcm(3, 0x22), 24000)
+        (self.root / f"{file_id}.wav").write_bytes(wav)
+        (self.root / "index.json").write_text(json.dumps({
+            "version": 1,
+            "files": [{
+                "id": file_id, "title": "Alt", "preview": "Alt", "created_at": "2026-01-01T00:00:00+00:00",
+                "duration_seconds": 3 / 24000, "size_bytes": len(wav), "sample_rate": 24000,
+            }],
+        }), encoding="utf-8")
+        reopened = PreparedFileStore(root=self.root)
+        entries = reopened.list()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["filename"], f"{file_id}.wav")
+        self.assertEqual(reopened.filename_for(file_id), f"{file_id}.wav")
+        self.assertEqual(reopened.get_audio(file_id), wav)
+
+    def test_duplicate_filenames_keep_distinct_audio_and_unsafe_name_falls_back(self) -> None:
+        first = self.store.save("Eins.", [(pcm(2, 0x31), 24000)], filename="2026_12_22_1234.wav")
+        second = self.store.save("Zwei.", [(pcm(3, 0x32), 24000)], filename="2026_12_22_1234.wav")
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(first["filename"], second["filename"])
+        self.assertEqual(self.store.get_audio(first["id"]), prepared_files._wav_bytes(pcm(2, 0x31), 24000))
+        self.assertEqual(self.store.get_audio(second["id"]), prepared_files._wav_bytes(pcm(3, 0x32), 24000))
+        for bad in ("../evil.wav", 'a"\r\nX-Test: 1.wav', "sub/dir.wav", "kein_wav.txt", ""):
+            with self.subTest(bad=bad):
+                saved = self.store.save("Unsicher.", [(pcm(2, 0x33), 24000)], filename=bad)
+                self.assertEqual(saved["filename"], f"{saved['id']}.wav")
 
 
 if __name__ == "__main__":

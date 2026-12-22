@@ -19,11 +19,26 @@ from .audio import resample_pcm16
 _INDEX_NAME = "index.json"
 _INDEX_VERSION = 1
 _ID_RE = re.compile(r"^file-[0-9a-f]{16}$")
+_FILENAME_RE = re.compile(r"^[0-9A-Za-z_-]{1,120}\.wav$")
 _TITLE_CHARS = 80
 _PREVIEW_CHARS = 200
 _PUBLIC_FIELDS = (
-    "id", "title", "preview", "created_at", "duration_seconds", "size_bytes", "sample_rate",
+    "id", "filename", "title", "preview", "created_at", "duration_seconds", "size_bytes",
+    "sample_rate",
 )
+
+
+def prepared_filename(seed: int, now: datetime | None = None) -> str:
+    """Return the user-facing name YYYY_MM_DD_<first 4 seed digits>.wav (local date)."""
+    stamp = (now if now is not None else datetime.now()).strftime("%Y_%m_%d")
+    digits = f"{int(seed):04d}"[:4]
+    return f"{stamp}_{digits}.wav"
+
+
+def safe_filename(value, fallback: str) -> str:
+    if isinstance(value, str) and _FILENAME_RE.fullmatch(value):
+        return value
+    return fallback
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -139,6 +154,7 @@ class PreparedFileStore:
             rate = item.get("sample_rate")
             entries.append({
                 "id": file_id,
+                "filename": safe_filename(item.get("filename"), f"{file_id}.wav"),
                 "title": item.get("title") if isinstance(item.get("title"), str) else "",
                 "preview": item.get("preview") if isinstance(item.get("preview"), str) else "",
                 "created_at": item.get("created_at") if isinstance(item.get("created_at"), str) else "",
@@ -157,7 +173,7 @@ class PreparedFileStore:
         )
         _atomic_write(self._index_path, payload.encode("utf-8"))
 
-    def save(self, text: str, chunks) -> dict:
+    def save(self, text: str, chunks, filename: str | None = None) -> dict:
         if not isinstance(text, str):
             raise ValueError("text muss eine Zeichenkette sein.")
         normalized = " ".join(text.split())
@@ -178,6 +194,7 @@ class PreparedFileStore:
             _atomic_write(audio_path, wav_data)
             entry = {
                 "id": file_id,
+                "filename": safe_filename(filename, f"{file_id}.wav"),
                 "title": normalized[:_TITLE_CHARS],
                 "preview": normalized[:_PREVIEW_CHARS],
                 "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -212,6 +229,15 @@ class PreparedFileStore:
                 return path.read_bytes()
             except OSError:
                 return None
+
+    def filename_for(self, file_id) -> str | None:
+        self._audio_path(file_id)
+        with self._lock:
+            entries = self._load_entries()
+        for entry in entries:
+            if entry["id"] == file_id:
+                return entry["filename"]
+        return None
 
     def delete(self, file_id) -> bool:
         path = self._audio_path(file_id)

@@ -1587,9 +1587,14 @@ async function main() {
       expect(prepCalls.some((c) => c.path === "/api/files" && c.method === "GET" && c.token),
         "prepare did not refresh /api/files with token header: " + JSON.stringify(prepCalls.map((c) => c.path)));
       expect(/Kapitel eins/.test(prep.file.title || ""), "prepared file title missing text: " + JSON.stringify(prep.file.title));
+      expect(/^\d{4}_\d{2}_\d{2}_\d{4}\.wav$/.test(prep.file.filename || ""),
+        "prepared file filename does not match YYYY_MM_DD_SSSS.wav: " + JSON.stringify(prep.file.filename));
       const replayEngineMark = engineMark();
       const mediaStart = await mediaMark();
       await playFileViaFilesTab(prep.fileId);
+      const filesRow = await waitFilesRow(prep.fileId);
+      expect(filesRow.title === prep.file.filename,
+        "Files tab row does not show prepared filename: " + JSON.stringify({ row: filesRow.title, filename: prep.file.filename }));
       const finished = await waitFileAudioFinished(mediaStart, 15000);
       const replayTexts = synthTextsSince(replayEngineMark);
       const plays = finished.media.plays;
@@ -2120,7 +2125,9 @@ async function main() {
       await clickSelector("#tabBtnFiles", { requireEnabled: false });
       const uiFiles = await pollUntil(
         () => evalPage(`Array.from(document.querySelectorAll('#fileList .file-item')).map((el) => ({ id: el.dataset.id || '', title: ((el.querySelector('.file-title') || {}).textContent || '') }))`),
-        (rows) => rows.length === filesAfter.length && !rows.some((r) => /^Neu 1 im Abbruchkapitel\./.test(r.title)),
+        (rows) => rows.length === filesAfter.length
+          && rows.map((r) => r.id).sort().join(",") === filesAfter.join(",")
+          && rows.every((r) => /^\d{4}_\d{2}_\d{2}_\d{4}\.wav$/.test(r.title)),
         5000, "files tab after reload excludes cancelled prepare");
       expect(reloadMs < 5000, `reload during prepare took ${reloadMs} ms; orphan prepare not cancelled promptly`);
       return { detail: `heartbeatPrepare=${prepareCall.body.request_id}; heartbeatChaptersGETs=${heartbeatChapters}; reloadCancel=${cancelCall.body.request_id}; reloadIdleMs=${reloadMs}; filesAfterReload=${filesAfter.length} (no cancelled file); uiFiles=${uiFiles.length}` };
@@ -2232,7 +2239,7 @@ async function main() {
       expect(live.checked === "false" && live.stored === "live", "Live mode toggle persistence wrong: " + JSON.stringify(live));
 
       const mockSetup = await evalPage(`(() => {
-        window.__filesMock = { files: [{ id: 'f1', title: 'Mein Kapitel', preview: 'Vorschau text', created_at: '2026-01-02T03:04:05Z', duration_seconds: 12.5, size_bytes: 2048 }], calls: [], confirmText: '' };
+        window.__filesMock = { files: [{ id: 'f1', filename: '2026_01_02_0042.wav', title: 'Mein Kapitel', preview: 'Vorschau text', created_at: '2026-01-02T03:04:05Z', duration_seconds: 12.5, size_bytes: 2048 }], calls: [], confirmText: '' };
         window.__smokeOrigFilesFetch = window.fetch;
         window.fetch = function (input, init) {
           const raw = typeof input === 'string' ? input : (input && input.url) || '';
@@ -2281,7 +2288,7 @@ async function main() {
           preview: (el.querySelector('.file-preview') || {}).textContent || '', meta: (el.querySelector('.file-meta') || {}).textContent || '',
           buttons: Array.from(el.querySelectorAll('button')).map((b) => (b.textContent || '').trim()) };
       })()`);
-      expect(row.id === "f1" && row.title === "Mein Kapitel" && /Vorschau text/.test(row.preview) && /12/.test(row.meta) && /2/.test(row.meta),
+      expect(row.id === "f1" && row.title === "2026_01_02_0042.wav" && /Vorschau text/.test(row.preview) && /12/.test(row.meta) && /2/.test(row.meta),
         "files row content wrong: " + JSON.stringify(row));
       expectEqual(row.buttons, ["Play", "Download", "Delete"], "files row actions");
 
@@ -2302,7 +2309,7 @@ async function main() {
         4000, "file play fetch + blob");
       await clickFileButton("Download");
       await pollUntil(async () => await evalPage("({ info: window.__downloadInfo || null, calls: window.__filesMock.calls.slice() })"),
-        (v) => v.info && /Mein Kapitel/.test(v.info.download) && /\.wav$/.test(v.info.download) && /^blob:/.test(v.info.href)
+        (v) => v.info && v.info.download === "2026_01_02_0042.wav" && /^blob:/.test(v.info.href)
           && v.calls.some((c) => c.path === "/api/files/audio" && /download=1/.test(c.search)), 4000, "file download fetch + anchor");
       await clickFileButton("Delete");
       await pollUntil(async () => await evalPage(`({
@@ -2326,7 +2333,7 @@ async function main() {
       })()`);
       expect(fileResult.allToken, "files API calls missing X-App-Token header");
       expect(fileResult.noTokenInUrl, "files API URL contained a token");
-      expect(/Mein Kapitel/.test(fileResult.confirmText), "file delete confirmation missing title: " + JSON.stringify(fileResult.confirmText));
+      expect(/2026_01_02_0042\.wav/.test(fileResult.confirmText), "file delete confirmation missing filename: " + JSON.stringify(fileResult.confirmText));
       expect(/deleted/.test(fileResult.toast), "file delete toast missing: " + JSON.stringify(fileResult.toast));
       return { detail: `modeToggle role=switch persisted; files calls=${fileResult.calls} tokenHeader=${fileResult.allToken}; played=${fileResult.played}; download="${fileResult.download}"; confirm="${fileResult.confirmText}"; toast="${fileResult.toast}"` };
     });

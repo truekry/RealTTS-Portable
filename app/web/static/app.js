@@ -9,7 +9,7 @@
     audioBufferDecision, playbackPauseDecision, snapshotPlayerAction, shouldSendFinish,
     modelDetailSignature, editedVoiceSpeedTarget,
     utf16ToCp, normalizeNewlines, selectionLeftEdge, selectionSuffix, makeChapterSession,
-    makeRequestId, modelCleanupState,
+    makeRequestId, modelCleanupState, preparedFileName,
     playbackMode, parsePauseMillis, parsePauses, serializePauseSettings, parseStoredPauseSettings,
     generationCapabilitiesFor, visibleAdvancedControls, validateGeneration,
     startupPlan, feedbackReport, scheduleGap,
@@ -3043,9 +3043,7 @@
   }
 
   function fileDownloadName(file) {
-    const raw = String((file && (file.title || file.id)) || "audio").trim();
-    const cleaned = raw.replace(/[\\/:*?"<>|\x00-\x1f]+/g, "_").replace(/\s+/g, " ").slice(0, 80).trim() || "audio";
-    return /\.wav$/i.test(cleaned) ? cleaned : `${cleaned}.wav`;
+    return preparedFileName(file);
   }
 
   async function fetchFileBlob(id, download = false) {
@@ -3085,7 +3083,7 @@
     for (const file of files) {
       const id = String(file.id || "");
       if (!id) continue;
-      const title = String(file.title || t("files.unknownTitle"));
+      const title = String(file.filename || file.title || t("files.unknownTitle"));
       const metaParts = [];
       if (file.duration_seconds !== undefined && file.duration_seconds !== null) metaParts.push(formatSeconds(file.duration_seconds));
       if (file.size_bytes !== undefined && file.size_bytes !== null) metaParts.push(formatBytes(file.size_bytes));
@@ -3194,7 +3192,7 @@
 
   async function deleteFile(file) {
     if (!file || !file.id) return;
-    const title = String(file.title || t("files.unknownTitle"));
+    const title = String(file.filename || file.title || t("files.unknownTitle"));
     if (!window.confirm(t("files.deleteConfirm", { title }))) return;
     try {
       await api("/api/files/delete", { file_id: String(file.id) });

@@ -1464,9 +1464,11 @@ class PreparedFilesApiTests(unittest.TestCase):
         entry = next(item for item in listing["files"] if marker in item["preview"])
         self.assertEqual(
             set(entry),
-            {"id", "title", "preview", "created_at", "duration_seconds", "size_bytes"},
+            {"id", "filename", "title", "preview", "created_at", "duration_seconds", "size_bytes"},
         )
         self.assertRegex(entry["id"], r"^file-[0-9a-f]{16}$")
+        self.assertRegex(entry["filename"], r"^\d{4}_\d{2}_\d{2}_\d{4}\.wav$")
+        self.assertTrue(entry["filename"].startswith(datetime.now().strftime("%Y_%m_%d") + "_"))
         self.assertEqual(entry["title"], f"{marker}. Zweiter Satz. Dritter Absatz mit {marker}.")
         self.assertEqual(entry["preview"], entry["title"])
         datetime.fromisoformat(entry["created_at"])
@@ -1499,7 +1501,7 @@ class PreparedFilesApiTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("Content-Type"), "audio/wav")
-        self.assertTrue(headers.get("Content-Disposition", "").startswith(f'inline; filename="{entry["id"]}.wav"'))
+        self.assertTrue(headers.get("Content-Disposition", "").startswith(f'inline; filename="{entry["filename"]}"'))
         with wave.open(io.BytesIO(raw), "rb") as reader:
             self.assertEqual((reader.getnchannels(), reader.getsampwidth()), (1, 2))
             self.assertEqual(reader.getframerate(), 24000)
@@ -1514,7 +1516,7 @@ class PreparedFilesApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("Content-Type"), "audio/wav")
         self.assertTrue(headers.get("Content-Disposition", "").startswith("attachment;"))
-        self.assertIn(f'filename="{entry["id"]}.wav"', headers.get("Content-Disposition", ""))
+        self.assertIn(f'filename="{entry["filename"]}"', headers.get("Content-Disposition", ""))
         self.assertEqual(raw_download, raw)
 
         status, payload, _ = self.post(
@@ -1558,6 +1560,25 @@ class PreparedFilesApiTests(unittest.TestCase):
         status, payload, _ = self.post("/api/files/delete", {"file_id": entry["id"]})
         self.assertEqual(status, 200, payload)
         self.assertEqual(self.service.list_files()["files"], [])
+
+    def test_files_audio_content_disposition_rejects_unsafe_filename(self) -> None:
+        entry = self._prepare_file("Sicherer Name.")
+        unsafe = 'evil"\r\nX-Injected: 1.wav'
+        with mock.patch.object(
+            self.service.playback.prepared_files, "filename_for", return_value=unsafe,
+        ):
+            status, headers, raw = _http_request(
+                self.base, "GET", f"/api/files/audio?id={entry['id']}&download=1",
+                token=self.token, content_type="",
+            )
+        self.assertEqual(status, 200)
+        self.assertTrue(raw)
+        disposition = headers.get("Content-Disposition", "")
+        self.assertEqual(disposition, f'attachment; filename="{entry["id"]}.wav"')
+        self.assertNotIn("X-Injected", disposition)
+        self.assertNotIn("evil", disposition)
+        status, payload, _ = self.post("/api/files/delete", {"file_id": entry["id"]})
+        self.assertEqual(status, 200, payload)
 
 
 class ImportCloneOmniVoiceTests(unittest.TestCase):

@@ -917,7 +917,7 @@ class AppService:
 
     # -- persistent prepared files ------------------------------------------------------
     _FILE_PUBLIC_FIELDS = (
-        "id", "title", "preview", "created_at", "duration_seconds", "size_bytes",
+        "id", "filename", "title", "preview", "created_at", "duration_seconds", "size_bytes",
     )
 
     def list_files(self) -> dict:
@@ -938,6 +938,18 @@ class AppService:
         if audio_bytes is None:
             raise ApiError("Datei nicht gefunden.", 404)
         return audio_bytes
+
+    def get_file_filename(self, file_id) -> str:
+        file_id = str(file_id or "").strip()
+        if not file_id:
+            raise ApiError("file_id fehlt.")
+        try:
+            filename = self.playback.prepared_files.filename_for(file_id)
+        except ValueError:
+            raise ApiError("Ungültige Datei-ID.") from None
+        if filename is None:
+            raise ApiError("Datei nicht gefunden.", 404)
+        return filename
 
     def delete_file(self, file_id) -> dict:
         if not isinstance(file_id, str) or not file_id.strip():

@@ -738,6 +738,14 @@
     return !!payload && payload.compatible === true;
   }
 
+  // Download name for a prepared file: server filename first, then safe title/id fallback.
+  function preparedFileName(file) {
+    const entry = file && typeof file === "object" ? file : {};
+    const raw = String(entry.filename || entry.title || entry.id || "audio").trim();
+    const cleaned = raw.replace(/[\\/:*?"<>|\x00-\x1f]+/g, "_").replace(/\s+/g, " ").slice(0, 80).trim() || "audio";
+    return /\.wav$/i.test(cleaned) ? cleaned : `${cleaned}.wav`;
+  }
+
   // Installed models and leftover partial downloads can be cleaned; active/busy checks stay in the UI.
   function modelCleanupState(model) {
     const entry = model && typeof model === "object" ? model : {};
@@ -1123,6 +1131,7 @@
     modelDetailSignature, editedVoiceSpeedTarget,
     cpToUtf16, utf16ToCp, normalizeNewlines, selectionLeftEdge, selectionSuffix,
     makeChapterSession, makeRequestId, isChapterCompatibleResponse, modelCleanupState,
+    preparedFileName,
     playbackMode, parsePauseMillis, parsePauses, pausesAreZero,
     serializePauseSettings, parseStoredPauseSettings,
     generationCapabilitiesFor, visibleAdvancedControls, validateGeneration, canonicalGeneration,

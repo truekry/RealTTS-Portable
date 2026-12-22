@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,6 +17,8 @@ from .service import ApiError, AppService
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY_BYTES = 36 * 1024 * 1024  # base64 upload of up to 25 MB reference audio
+
+_SAFE_FILENAME_RE = re.compile(r"^[0-9A-Za-z_-]{1,120}\.wav$")
 
 _STATIC_FILES = {
     "/static/styles.css": ("styles.css", "text/css; charset=utf-8"),
@@ -240,10 +243,13 @@ class RequestHandler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
         file_id = (query.get("id") or [""])[0]
         download = (query.get("download") or [""])[0].strip().lower() in ("1", "true", "yes")
+        filename = self.app.service.get_file_filename(file_id)
         audio_bytes = self.app.service.get_file_audio(file_id)
+        if not _SAFE_FILENAME_RE.fullmatch(filename):
+            filename = f"{file_id}.wav"
         disposition = "attachment" if download else "inline"
         self._send(200, audio_bytes, "audio/wav", extra={
-            "Content-Disposition": f'{disposition}; filename="{file_id}.wav"',
+            "Content-Disposition": f'{disposition}; filename="{filename}"',
         })
 
     # -- GET -----------------------------------------------------------------------

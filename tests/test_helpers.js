@@ -32,6 +32,7 @@ const {
   makeRequestId,
   isChapterCompatibleResponse,
   modelCleanupState,
+  preparedFileName,
   playbackMode,
   parsePauseMillis,
   parsePauses,
@@ -1402,4 +1403,16 @@ test("static UI exposes icon transport, mode switch and files tab without audiob
   assert.ok(app.includes("/api/files/delete"));
   assert.ok(app.includes('"X-App-Token": TOKEN'));
   assert.ok(css.includes(".mode-toggle") && css.includes(".file-item") && css.includes(".btn.icon-only"));
+});
+
+test("preparedFileName prefers server filename and falls back to safe title or id", () => {
+  assert.equal(
+    preparedFileName({ filename: "2026_12_22_1234.wav", title: "Kapiteltext", id: "file-0000000000000000" }),
+    "2026_12_22_1234.wav",
+  );
+  assert.equal(preparedFileName({ title: "Mein Kapitel", id: "f1" }), "Mein Kapitel.wav");
+  assert.equal(preparedFileName({ id: "file-0000000000000000" }), "file-0000000000000000.wav");
+  assert.equal(preparedFileName({ filename: 'bad"name\r\n.wav' }), "bad_name_.wav");
+  assert.equal(preparedFileName({ filename: "../evil.wav" }), ".._evil.wav");
+  assert.equal(preparedFileName(null), "audio.wav");
 });
