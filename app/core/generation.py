@@ -36,6 +36,37 @@ OMNIVOICE_BINARY_SHA256 = {
 }
 # Statisch geprüft: OmniVoice-CUDA-Plugin, GGML d5152bf4, sm_75, ABI 2, Hash freigegeben.
 OMNIVOICE_CUDA_PLUGIN_SHA256 = "d18085a8eac2e3c0e56b77fce534c8810060d81c08ab9fced7b8f6bc0fd63b26"
+
+# Opt-in-Variante B: getrennte EXEs unter bin/omnivoice-fast, nur mit
+# REALTTS_OMNIVOICE_FAST=1 beim Prozessstart. Die Originale unter bin/omnivoice
+# bleiben bytegleich und sind Voraussetzung (gemeinsame GGML-Module).
+OMNIVOICE_FAST_ENV = "REALTTS_OMNIVOICE_FAST"
+OMNIVOICE_FAST_DIR_NAME = "omnivoice-fast"
+OMNIVOICE_ORIGINAL_DIR_NAME = "omnivoice"
+OMNIVOICE_FAST_EXE_NAMES = (
+    "omnivoice-tts-windows-x86_64.exe",
+    "tts-server-windows-x86_64.exe",
+)
+OMNIVOICE_FAST_RUNTIME_DLL_NAMES = (
+    "msvcp140.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "vcomp140.dll",
+)
+OMNIVOICE_FAST_RUNTIME_FILES = OMNIVOICE_FAST_EXE_NAMES + OMNIVOICE_FAST_RUNTIME_DLL_NAMES
+# Geprüfte Fast-Werte (22.12.2026): Build-Kennung, sechs Datei-Hashes und
+# Manifest-Hash des Fast-Ordners; gegen das geprüfte Fast-Manifest bestätigt.
+# Der Fast-Ordner enthält diese sechs Dateien plus checksums.sha256.
+OMNIVOICE_FAST_BUILD = "omnivoice.cpp df5059a (2026-12-22)"
+OMNIVOICE_FAST_BINARY_SHA256: dict[str, str] = {
+    "msvcp140.dll": "59d325227321d52b9a523ea401ce6787a5d59f78229a0ff3a6f124e5d3445685",
+    "omnivoice-tts-windows-x86_64.exe": "3bfebc30474b0832b034322c85c55e8de7276b845530c9d452cca550c15753e3",
+    "tts-server-windows-x86_64.exe": "178cf5a6a6f93b163f776c9ae2893285a79f29788e23bfa8f05c5c8b607f0921",
+    "vcomp140.dll": "294397f642d824a97de354aa625f993a97f34d729eca1bde56d5a897ae574888",
+    "vcruntime140.dll": "eb1ee979bf02324712346e5bdbfc59c785388bc50d18cc2688aae4b0734915a0",
+    "vcruntime140_1.dll": "a14b4a42a2c6df04d6d53a8340816023d953406f7f3d94996c7cab30c414ff63",
+}
+OMNIVOICE_FAST_MANIFEST_SHA256 = "06dc77a9438a606f88c4270d02936ed10925f1122125b32519b0004137aae85b"
 _OMNIVOICE_SHIPPED_GGML_PLUGINS = frozenset({
     "ggml-base.dll",
     "ggml.dll",
@@ -135,24 +166,53 @@ def _sha256_file(path: Path, *, fresh: bool = False) -> str:
     return value
 
 
-def _resolve_path(value) -> Path:
+def _resolve_path(value, root: Path | None = None) -> Path:
+    base = Path(root) if root is not None else ROOT
     path = Path(str(value)).expanduser()
     if path.is_absolute():
         return path.resolve()
-    candidate = (ROOT / path).resolve()
-    root = ROOT.resolve()
-    if candidate != root and root not in candidate.parents:
+    candidate = (base / path).resolve()
+    resolved_root = base.resolve()
+    if candidate != resolved_root and resolved_root not in candidate.parents:
         raise ValueError(f"Pfad verlässt den Portable-Ordner: {value}")
     return candidate
+
+
+def _is_sha256(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(char in "0123456789abcdefABCDEF" for char in value)
+    )
+
+
+def _is_link_path(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(os.path, "isjunction", None)
+        return bool(is_junction(path)) if is_junction is not None else False
+    except OSError:
+        return True
 
 
 def _failed(engine: str, build: str, errors: list[str]) -> dict:
     return {"engine": engine, "verified": False, "build": build, "errors": errors}
 
 
+def _omnivoice_fast_enabled() -> bool:
+    return os.environ.get(OMNIVOICE_FAST_ENV, "").strip() == "1"
+
+
+def omnivoice_fast_enabled() -> bool:
+    """True only when the process was started with REALTTS_OMNIVOICE_FAST=1."""
+    return _omnivoice_fast_enabled()
+
+
 def _omnivoice_plugin_root(binary: Path) -> Path | None:
     try:
-        if binary.parent.name.lower() != "omnivoice" or binary.parent.parent.name.lower() != "bin":
+        if (binary.parent.name.lower() not in ("omnivoice", OMNIVOICE_FAST_DIR_NAME)
+                or binary.parent.parent.name.lower() != "bin"):
             return None
         return binary.parents[2]
     except IndexError:
@@ -282,7 +342,354 @@ def check_omnivoice_directory(directory: Path) -> None:
             raise ValueError(f"Fremdes GGML-Plugin im OmniVoice-Ordner: {entry.name}")
 
 
+def _verify_exact_entries(directory: Path, allowed_names: frozenset[str], label: str) -> list[str]:
+    """Reject links, subdirectories and every entry outside the allowed file names."""
+    if _is_link_path(directory) or not directory.is_dir():
+        return [f"{label}: Ordner fehlt oder ist ein Link"]
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return [f"{label}: Ordner nicht lesbar"]
+    errors: list[str] = []
+    allowed_lower = {name.lower() for name in allowed_names}
+    for entry in entries:
+        name = entry.name
+        path = Path(entry.path)
+        if _is_link_path(path):
+            errors.append(f"{label}: Link nicht erlaubt: {name}")
+            continue
+        try:
+            is_dir = entry.is_dir(follow_symlinks=False)
+            is_file = entry.is_file(follow_symlinks=False)
+        except OSError:
+            errors.append(f"{label}: Eintrag nicht prüfbar: {name}")
+            continue
+        if is_dir:
+            errors.append(f"{label}: Unterordner nicht erlaubt: {name}")
+        elif not is_file:
+            errors.append(f"{label}: kein regulärer Eintrag: {name}")
+        elif name.lower() not in allowed_lower:
+            errors.append(f"{label}: unerwartete Datei: {name}")
+    return errors
+
+
+def _verify_pinned_manifest_tree(
+    directory: Path,
+    *,
+    pinned_names: tuple[str, ...],
+    exe_hashes: Mapping[str, str],
+    manifest_sha: str,
+    label: str,
+    hash_file,
+    allow_extra_files: bool,
+) -> tuple[list[str], dict[str, str]]:
+    """Verify pinned files, pinned manifest, every manifest entry and the exact directory contents."""
+    errors: list[str] = []
+    verified: dict[str, str] = {}
+    if _is_link_path(directory) or not directory.is_dir():
+        return [f"{label}: Ordner fehlt oder ist ein Link"], verified
+    normalized_pins = {
+        str(name).strip().lower(): str(value).strip().lower()
+        for name, value in (exe_hashes or {}).items()
+        if isinstance(value, str)
+    }
+    expected_pinned_lower = {name.lower(): name for name in pinned_names}
+    for name in pinned_names:
+        path = directory / name
+        if _is_link_path(path) or not path.is_file():
+            errors.append(f"{label}: {name}: Datei fehlt oder ist ein Link")
+            continue
+        expected = normalized_pins.get(name.lower(), "")
+        if not _is_sha256(expected):
+            errors.append(f"{label}: {name}: kein gültiger SHA-256-Pin")
+            continue
+        try:
+            digest = hash_file(path).lower()
+        except (OSError, ValueError):
+            errors.append(f"{label}: {name}: Datei nicht lesbar")
+            continue
+        if digest != expected:
+            errors.append(f"{label}: {name}: Build-Hash weicht ab")
+        else:
+            verified[name] = digest
+
+    manifest = directory / "checksums.sha256"
+    entries: dict[str, str] = {}
+    seen: set[str] = set()
+    if _is_link_path(manifest) or not manifest.is_file():
+        errors.append(f"{label}: checksums.sha256: Datei fehlt oder ist ein Link")
+        lines: list[str] = []
+    else:
+        try:
+            manifest_digest = hash_file(manifest).lower()
+        except (OSError, ValueError):
+            manifest_digest = ""
+            errors.append(f"{label}: checksums.sha256: Datei nicht lesbar")
+        if manifest_digest and manifest_digest != str(manifest_sha or "").strip().lower():
+            errors.append(f"{label}: checksums.sha256: Manifest-Hash weicht ab")
+        try:
+            lines = manifest.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            errors.append(f"{label}: checksums.sha256: nicht lesbar")
+            lines = []
+    try:
+        resolved_dir = directory.resolve()
+    except (OSError, ValueError):
+        resolved_dir = directory
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            errors.append(f"{label}: checksums.sha256: ungültige Zeile")
+            break
+        expected_hash, name = parts[0].strip().lower(), parts[1].strip()
+        key = name.lower()
+        if key in seen:
+            errors.append(f"{label}: checksums.sha256: doppelter Eintrag {name!r}")
+            continue
+        seen.add(key)
+        canonical = expected_pinned_lower.get(key)
+        if canonical is not None:
+            target_name = canonical
+            allowed_key = canonical
+        elif (allow_extra_files and name and ":" not in name
+              and not any(sep in name for sep in ("/", "\\"))):
+            target_name = name
+            allowed_key = name
+        else:
+            errors.append(f"{label}: checksums.sha256: unerwarteter Eintrag {name!r}")
+            continue
+        target = directory / target_name
+        try:
+            resolved_target = target.resolve()
+        except (OSError, ValueError):
+            resolved_target = target
+        if (os.path.normcase(str(resolved_target.parent)) != os.path.normcase(str(resolved_dir))
+                or _is_link_path(target)):
+            errors.append(f"{label}: checksums.sha256: ungültiger Pfad {name!r}")
+            continue
+        if not resolved_target.is_file():
+            errors.append(f"{label}: {name}: Datei fehlt")
+            continue
+        try:
+            actual = hash_file(resolved_target).lower()
+        except (OSError, ValueError):
+            errors.append(f"{label}: {name}: Datei nicht lesbar")
+            continue
+        if actual != expected_hash:
+            errors.append(f"{label}: {name}: Hash weicht ab")
+        else:
+            entries[allowed_key] = expected_hash
+    seen_lower = {name.lower() for name in seen}
+    for name in pinned_names:
+        if name.lower() not in seen_lower:
+            errors.append(f"{label}: checksums.sha256: Eintrag fehlt für {name}")
+    allowed = set(pinned_names) | set(entries) | {"checksums.sha256"}
+    errors.extend(_verify_exact_entries(directory, frozenset(allowed), label))
+    return errors, verified
+
+
+def _omnivoice_fast_layout(original_binary: Path, original_server: Path) -> dict:
+    original_dir = original_binary.parent
+    if (original_binary.name.lower() != OMNIVOICE_FAST_EXE_NAMES[0].lower()
+            or original_server.name.lower() != OMNIVOICE_FAST_EXE_NAMES[1].lower()):
+        raise ValueError("OmniVoice-Fast: Modellpfade müssen auf die beiden Standard-EXE-Dateien zeigen")
+    if (original_dir.name.lower() != OMNIVOICE_ORIGINAL_DIR_NAME
+            or original_dir.parent.name.lower() != "bin"
+            or os.path.normcase(str(original_server.parent)) != os.path.normcase(str(original_dir))):
+        raise ValueError("OmniVoice-Fast: Pfadpaar muss gemeinsam unter bin/omnivoice liegen")
+    fast_dir = original_dir.with_name(OMNIVOICE_FAST_DIR_NAME)
+    return {
+        "fast": True,
+        "binary": fast_dir / original_binary.name,
+        "server_binary": fast_dir / original_server.name,
+        "runtime_dir": fast_dir,
+        "original_dir": original_dir,
+        "original_binary": original_binary,
+        "original_server": original_server,
+        "cwd": original_dir,
+    }
+
+
+def omnivoice_runtime_layout(model: dict, *, root: Path | None = None) -> dict:
+    """Return the active executable pair and directories (original by default, opt-in fast otherwise)."""
+    omni = (model or {}).get("omnivoice") or {}
+    binary_value = omni.get("binary") or "bin/omnivoice/omnivoice-tts-windows-x86_64.exe"
+    server_value = omni.get("server_binary") or "bin/omnivoice/tts-server-windows-x86_64.exe"
+    original_binary = _resolve_path(binary_value, root=root)
+    original_server = _resolve_path(server_value, root=root)
+    if not _omnivoice_fast_enabled():
+        return {
+            "fast": False,
+            "binary": original_binary,
+            "server_binary": original_server,
+            "runtime_dir": original_binary.parent,
+            "original_dir": original_binary.parent,
+            "original_binary": original_binary,
+            "original_server": original_server,
+            "cwd": original_binary.parent,
+            "manifest": original_binary.parent / "checksums.sha256",
+        }
+    layout = _omnivoice_fast_layout(original_binary, original_server)
+    layout["manifest"] = layout["runtime_dir"] / "checksums.sha256"
+    return layout
+
+
+def _omnivoice_fast_identity(model: dict, *, fresh: bool = False) -> dict:
+    build = str(OMNIVOICE_FAST_BUILD or "").strip()
+    build_label = build or "omnivoice.cpp 040c8b3 + fast (Build-Kennung ausstehend)"
+    omni = (model or {}).get("omnivoice") or {}
+    binary_value = omni.get("binary") or "bin/omnivoice/omnivoice-tts-windows-x86_64.exe"
+    server_value = omni.get("server_binary") or "bin/omnivoice/tts-server-windows-x86_64.exe"
+    try:
+        original_binary = _resolve_path(binary_value)
+        original_server = _resolve_path(server_value)
+    except (OSError, ValueError) as exc:
+        return _failed("omnivoice", build_label, [str(exc)])
+    try:
+        layout = _omnivoice_fast_layout(original_binary, original_server)
+    except ValueError as exc:
+        return _failed("omnivoice", build_label, [str(exc)])
+    binary, server = layout["binary"], layout["server_binary"]
+    original_dir = original_binary.parent
+    errors: list[str] = []
+    raw_pins = OMNIVOICE_FAST_BINARY_SHA256
+    pins: dict[str, str] = {}
+    if not isinstance(raw_pins, Mapping):
+        errors.append("OmniVoice-Fast: OMNIVOICE_FAST_BINARY_SHA256 ist kein Objekt")
+    else:
+        for key, value in raw_pins.items():
+            if isinstance(value, str):
+                pins[str(key).strip().lower()] = value.strip().lower()
+        expected_keys = {name.lower() for name in OMNIVOICE_FAST_RUNTIME_FILES}
+        if set(pins) != expected_keys:
+            errors.append(
+                "OmniVoice-Fast: OMNIVOICE_FAST_BINARY_SHA256 muss genau die sechs "
+                "Fast-Dateien (zwei EXEs und vier VC-Runtime-DLLs) abbilden"
+            )
+        for name in OMNIVOICE_FAST_RUNTIME_FILES:
+            if not _is_sha256(pins.get(name.lower(), "")):
+                errors.append(f"OmniVoice-Fast: kein geprüfter SHA-256-Pin für {name}")
+    manifest_pin = str(OMNIVOICE_FAST_MANIFEST_SHA256 or "").strip().lower()
+    if not _is_sha256(manifest_pin):
+        errors.append("OmniVoice-Fast: kein geprüfter SHA-256-Pin für checksums.sha256")
+    if not build:
+        errors.append("OmniVoice-Fast: Build-Kennung fehlt (Build-Drone)")
+    if errors:
+        return _failed("omnivoice", build_label, errors)
+
+    manifest = binary.parent / "checksums.sha256"
+    original_manifest = original_dir / "checksums.sha256"
+    plugin_root = _omnivoice_plugin_root(binary)
+    plugin_dir = plugin_root / "bin" / "omnivoice-cuda" if plugin_root is not None else None
+    plugin_path = plugin_dir / "ggml-cuda.dll" if plugin_dir is not None else None
+    cache_key = (
+        "fast",
+        str(original_binary), _stat_key(original_binary),
+        str(original_server), _stat_key(original_server),
+        str(original_dir), _dir_stat_key(original_dir),
+        str(original_manifest), _stat_key(original_manifest),
+        str(binary), _stat_key(binary),
+        str(server), _stat_key(server),
+        str(binary.parent), _dir_stat_key(binary.parent),
+        str(manifest), _stat_key(manifest),
+        str(plugin_root) if plugin_root is not None else "",
+        _stat_key(plugin_path) if plugin_path is not None else None,
+        _dir_stat_key(plugin_dir) if plugin_dir is not None else (),
+        str(OMNIVOICE_CUDA_PLUGIN_SHA256 or "").strip().lower(),
+        build_label, manifest_pin,
+        tuple(sorted(pins.items())),
+        str(OMNIVOICE_MANIFEST_SHA256 or "").strip().lower(),
+        tuple(sorted(
+            (str(key).strip().lower(), str(value).strip().lower())
+            for key, value in (OMNIVOICE_BINARY_SHA256 or {}).items()
+        )),
+    )
+    if not fresh:
+        with _hash_lock:
+            cached = _omnivoice_cache.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+    memo: dict[Path, str] = {}
+
+    def hash_file(path: Path) -> str:
+        try:
+            key = path.resolve()
+        except (OSError, ValueError):
+            key = path
+        if key not in memo:
+            memo[key] = _sha256_file(path, fresh=True) if fresh else _sha256_file(path)
+        return memo[key]
+
+    original_errors, original_hashes = _verify_pinned_manifest_tree(
+        original_dir,
+        pinned_names=OMNIVOICE_FAST_EXE_NAMES,
+        exe_hashes=OMNIVOICE_BINARY_SHA256,
+        manifest_sha=OMNIVOICE_MANIFEST_SHA256,
+        label="OmniVoice-Original",
+        hash_file=hash_file,
+        allow_extra_files=True,
+    )
+    fast_errors, fast_hashes = _verify_pinned_manifest_tree(
+        binary.parent,
+        pinned_names=OMNIVOICE_FAST_RUNTIME_FILES,
+        exe_hashes=pins,
+        manifest_sha=manifest_pin,
+        label="OmniVoice-Fast",
+        hash_file=hash_file,
+        allow_extra_files=False,
+    )
+    errors.extend(original_errors)
+    errors.extend(fast_errors)
+    if errors:
+        return _failed("omnivoice", build_label, errors)
+    cuda_plugin = None
+    if plugin_root is not None:
+        verified_plugin = _verify_omnivoice_cuda_plugin(plugin_root)
+        if verified_plugin is not None:
+            cuda_plugin = {"verified": True, "sha256": verified_plugin[1]}
+    identity = {
+        "engine": "omnivoice",
+        "verified": True,
+        "fast": True,
+        "build": build_label,
+        "binary": str(binary),
+        "server_binary": str(server),
+        "binary_sha256": fast_hashes.get(OMNIVOICE_FAST_EXE_NAMES[0], ""),
+        "server_sha256": fast_hashes.get(OMNIVOICE_FAST_EXE_NAMES[1], ""),
+        "runtime_sha256": dict(sorted(fast_hashes.items())),
+        "manifest_sha256": manifest_pin,
+        "original_binary": str(original_binary),
+        "original_server_binary": str(original_server),
+        "original_binary_sha256": original_hashes.get(OMNIVOICE_FAST_EXE_NAMES[0], ""),
+        "original_server_sha256": original_hashes.get(OMNIVOICE_FAST_EXE_NAMES[1], ""),
+        "cuda_plugin": cuda_plugin,
+        "errors": [],
+    }
+    if not fresh:
+        with _hash_lock:
+            _omnivoice_cache[cache_key] = identity
+    return dict(identity)
+
+
+def verify_omnivoice_runtime(model: dict, *, root: Path | None = None, fresh: bool = False) -> dict:
+    """Verify the active runtime pair; with opt-in fast, model paths resolve under root."""
+    if not _omnivoice_fast_enabled():
+        return _omnivoice_identity(model, fresh=fresh)
+    layout = omnivoice_runtime_layout(model, root=root)
+    identity_model = dict(model or {})
+    omni = dict((model or {}).get("omnivoice") or {})
+    omni["binary"] = str(layout["original_binary"])
+    omni["server_binary"] = str(layout["original_server"])
+    identity_model["omnivoice"] = omni
+    return _omnivoice_fast_identity(identity_model, fresh=fresh)
+
+
 def _omnivoice_identity(model: dict, *, fresh: bool = False) -> dict:
+    if _omnivoice_fast_enabled():
+        return _omnivoice_fast_identity(model, fresh=fresh)
     omni = (model or {}).get("omnivoice") or {}
     binary_value = omni.get("binary") or "bin/omnivoice/omnivoice-tts-windows-x86_64.exe"
     server_value = omni.get("server_binary") or "bin/omnivoice/tts-server-windows-x86_64.exe"
@@ -626,11 +1033,11 @@ def _piper_identity() -> dict:
     return {"engine": "piper", "verified": True, "build": f"piper_tts {version}", "errors": []}
 
 
-def runtime_identity(model: dict) -> dict:
+def runtime_identity(model: dict, *, fresh: bool = False) -> dict:
     """Return the concrete installed runtime build and whether it is verified."""
     engine = str((model or {}).get("engine", ""))
     if engine == "omnivoice":
-        return _omnivoice_identity(model)
+        return _omnivoice_identity(model, fresh=fresh)
     if engine == "qwen":
         return _qwen_identity(model)
     if engine == "piper":

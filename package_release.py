@@ -9,12 +9,14 @@ Cache-Verzeichnisse und temporäre .pyc/.pyo/.part-Dateien) in einen neuen,
 leeren Zielordner und schreibt ``.realtts-commit`` aus dem aktuellen Git-HEAD
 hinein. Der Quell-/Release-Ordner wird nie verändert oder gelöscht.
 
-Optionale DLL-Bundles (bin/qwen-cuda, bin/omnivoice-cuda) werden automatisch
-geprüft, sobald dort Dateien vorhanden sind, oder per --with-qwen-cuda bzw.
---with-omnivoice-cuda erzwungen. Fehlende, unerwartete oder nicht gegen die
-festen SHA-256-Pins geprüfte Dateien verhindern den Paketbau. Die Pins kommen
-ausschließlich aus den einfachen Literal-Konstanten QWEN_CANDIDATE_SHA256 und
-OMNIVOICE_CUDA_PLUGIN_SHA256 in app/core/generation.py.
+Optionale DLL-Bundles (bin/qwen-cuda, bin/omnivoice-cuda, bin/omnivoice-fast)
+werden automatisch geprüft, sobald dort Dateien vorhanden sind, oder per
+--with-qwen-cuda, --with-omnivoice-cuda bzw. --with-omnivoice-fast erzwungen.
+Fehlende, unerwartete oder nicht gegen die festen SHA-256-Pins geprüfte Dateien
+verhindern den Paketbau. Die Pins kommen ausschließlich aus den einfachen
+Literal-Konstanten QWEN_CANDIDATE_SHA256, OMNIVOICE_CUDA_PLUGIN_SHA256,
+OMNIVOICE_FAST_BINARY_SHA256 und OMNIVOICE_FAST_MANIFEST_SHA256 in
+app/core/generation.py.
 """
 
 from __future__ import annotations
@@ -78,6 +80,22 @@ BUNDLE_SPECS = {
         "pin_name": "OMNIVOICE_CUDA_PLUGIN_SHA256",
         "files": (
             "ggml-cuda.dll",
+        ),
+    },
+    "omnivoice_fast": {
+        "directory": "bin/omnivoice-fast",
+        "label": "OmniVoice-Fast (Opt-in)",
+        "pin_name": "OMNIVOICE_FAST_BINARY_SHA256",
+        "manifest_pin_name": "OMNIVOICE_FAST_MANIFEST_SHA256",
+        "manifest_file": "checksums.sha256",
+        "files": (
+            "omnivoice-tts-windows-x86_64.exe",
+            "tts-server-windows-x86_64.exe",
+            "msvcp140.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "vcomp140.dll",
+            "checksums.sha256",
         ),
     },
 }
@@ -209,7 +227,39 @@ def _trusted_bundle_pins(source: Path, spec: dict) -> dict[str, str]:
     """SHA-256-Pins aus der einzigen vertrauenswürdigen Quelle generation.py lesen."""
     pin_name = str(spec["pin_name"])
     expected_names = set(spec["files"])
-    constants = _literal_constants(source / GENERATION_FILE, {pin_name})
+    manifest_pin_name = spec.get("manifest_pin_name")
+    manifest_file = spec.get("manifest_file")
+    constant_names = {pin_name}
+    if manifest_pin_name:
+        constant_names.add(str(manifest_pin_name))
+    constants = _literal_constants(source / GENERATION_FILE, constant_names)
+    if manifest_pin_name:
+        if pin_name not in constants:
+            raise PackageError(
+                f"kein geprüfter SHA-256-Pin {pin_name} in {GENERATION_FILE} hinterlegt; Bundle blockiert."
+            )
+        raw = constants[pin_name]
+        binary_names = expected_names - {manifest_file}
+        if not isinstance(raw, dict) or {str(key).lower() for key in raw} != {n.lower() for n in binary_names}:
+            raise PackageError(
+                f"kein geprüfter SHA-256-Pin: {pin_name} in {GENERATION_FILE} muss genau die "
+                f"Dateien {', '.join(sorted(binary_names))} abbilden; Bundle blockiert."
+            )
+        pins: dict[str, str] = {}
+        for key, value in raw.items():
+            name = next((expected for expected in binary_names if expected.lower() == str(key).lower()), None)
+            if name is None or not _is_sha256(value):
+                raise PackageError(
+                    f"kein geprüfter SHA-256-Pin für {key} in {pin_name} ({GENERATION_FILE}); Bundle blockiert."
+                )
+            pins[name] = value.lower()
+        manifest_pin = constants.get(str(manifest_pin_name))
+        if not _is_sha256(manifest_pin):
+            raise PackageError(
+                f"kein geprüfter SHA-256-Pin für {manifest_pin_name} in {GENERATION_FILE}; Bundle blockiert."
+            )
+        pins[str(manifest_file)] = manifest_pin.lower()
+        return pins
     if pin_name not in constants:
         raise PackageError(
             f"kein geprüfter SHA-256-Pin {pin_name} in {GENERATION_FILE} hinterlegt; Bundle blockiert."
@@ -316,6 +366,39 @@ def _validate_bundle(source: Path, tracked_all: list[str], key: str, spec: dict,
                 f"{label}: SHA-256-Prüfung fehlgeschlagen für {rel}: erwartet {expected_hash}, "
                 f"erhalten {actual}. Es wurde kein Paket erstellt."
             )
+    manifest_file = spec.get("manifest_file")
+    if manifest_file:
+        manifest_file = str(manifest_file)
+        manifest_rel = f"{directory_rel}/{manifest_file}"
+        binary_names = expected_names - {manifest_file}
+        manifest_path = source.joinpath(*manifest_rel.split("/"))
+        try:
+            manifest_lines = manifest_path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise PackageError(f"{label}: Manifest {manifest_rel} nicht lesbar: {exc}") from exc
+        manifest_entries: dict[str, str] = {}
+        for raw_line in manifest_lines:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split(None, 1)
+            if len(parts) != 2:
+                raise PackageError(f"{label}: Manifest {manifest_rel} enthält eine ungültige Zeile.")
+            declared_hash, name = parts[0].strip().lower(), parts[1].strip()
+            canonical = next((item for item in binary_names if item.lower() == name.lower()), None)
+            if canonical is None or canonical in manifest_entries:
+                raise PackageError(f"{label}: Manifest {manifest_rel} nennt eine unerwartete oder doppelte Datei: {name!r}.")
+            manifest_entries[canonical] = declared_hash
+        missing_manifest = sorted(binary_names - set(manifest_entries))
+        if missing_manifest:
+            raise PackageError(
+                f"{label}: Manifest {manifest_rel} ist unvollständig: {', '.join(missing_manifest)}."
+            )
+        for name in sorted(binary_names):
+            if manifest_entries[name] != pins[name]:
+                raise PackageError(
+                    f"{label}: Manifest {manifest_rel} stimmt nicht mit dem Pin für {name} überein."
+                )
 
 
 def _validate_bundles(
@@ -323,10 +406,12 @@ def _validate_bundles(
     tracked_all: list[str],
     with_qwen_cuda: bool = False,
     with_omnivoice_cuda: bool = False,
+    with_omnivoice_fast: bool = False,
 ) -> None:
     forced = {
         "qwen_cuda": bool(with_qwen_cuda),
         "omnivoice_cuda": bool(with_omnivoice_cuda),
+        "omnivoice_fast": bool(with_omnivoice_fast),
     }
     for key, spec in BUNDLE_SPECS.items():
         _validate_bundle(source, tracked_all, key, spec, forced.get(key, False))
@@ -338,6 +423,7 @@ def build_package(
     make_zip: bool = False,
     with_qwen_cuda: bool = False,
     with_omnivoice_cuda: bool = False,
+    with_omnivoice_fast: bool = False,
 ) -> tuple[Path, Path | None]:
     """Release-Ordner (und optional Zip) aus Git-Dateien + python_embeded erzeugen."""
     source = Path(source).resolve()
@@ -362,7 +448,9 @@ def build_package(
             "Erforderliche Release-Dateien fehlen im Git-Index (bitte committen): "
             + ", ".join(missing_required)
         )
-    _validate_bundles(source, tracked_all, with_qwen_cuda, with_omnivoice_cuda)
+    _validate_bundles(
+        source, tracked_all, with_qwen_cuda, with_omnivoice_cuda, with_omnivoice_fast,
+    )
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     temp_dir: Path | None = Path(tempfile.mkdtemp(prefix=f".{dest.name}.tmp-", dir=dest.parent))
@@ -441,12 +529,17 @@ def main(argv: list[str] | None = None) -> int:
         "--with-omnivoice-cuda", action="store_true",
         help="Optionales OmniVoice-CUDA-Plugin bin/omnivoice-cuda erzwingen und hashgeprüft verlangen",
     )
+    parser.add_argument(
+        "--with-omnivoice-fast", action="store_true",
+        help="Optionales OmniVoice-Fast-Bundle bin/omnivoice-fast erzwingen und hashgeprüft verlangen",
+    )
     args = parser.parse_args(argv)
     try:
         dest, zip_path = build_package(
             args.source, args.dest, args.zip,
             with_qwen_cuda=args.with_qwen_cuda,
             with_omnivoice_cuda=args.with_omnivoice_cuda,
+            with_omnivoice_fast=args.with_omnivoice_fast,
         )
     except (PackageError, OSError, shutil.Error) as exc:
         print(f"[RealTTS-Paket] Fehler: {exc}", file=sys.stderr)

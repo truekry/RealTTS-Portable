@@ -205,7 +205,8 @@ def _safe_directory(base: Path, parts: tuple[str, ...]) -> Path | None:
     return current
 
 
-def _verified_nvidia_dirs(root: Path, exe_dir: Path | None) -> list[Path] | None:
+def _verified_nvidia_dirs(root: Path, exe_dir: Path | None,
+                          extra_exe_dirs: tuple[Path, ...] = ()) -> list[Path] | None:
     """Require the three regular embedded NVIDIA DLLs; reject links, escapes and EXE-dir copies."""
     raw_root = Path(root)
     if _is_link_path(raw_root) or not raw_root.is_dir():
@@ -214,8 +215,11 @@ def _verified_nvidia_dirs(root: Path, exe_dir: Path | None) -> list[Path] | None
         root_path = raw_root.resolve()
     except OSError:
         return None
+    checked_dirs: list[Path] = []
     if exe_dir is not None:
-        exe_path = Path(exe_dir)
+        checked_dirs.append(Path(exe_dir))
+    checked_dirs.extend(Path(path) for path in extra_exe_dirs)
+    for exe_path in checked_dirs:
         try:
             if _is_link_path(exe_path) or not exe_path.is_dir():
                 return None
@@ -450,6 +454,7 @@ class OmniVoiceAdapter(TTSEngine):
         self._attempt_env: dict[str, str] | None = None
         self._attempt_root: Path | None = None
         self._attempt_backend_info: dict[str, str] | None = None
+        self._runtime_cwd: Path | None = None
 
     # -- backend selection -------------------------------------------------------
     @staticmethod
@@ -541,6 +546,44 @@ class OmniVoiceAdapter(TTSEngine):
                 f"OmniVoice-Laufzeitordner enthält nicht vertrauenswürdige Plugins: {exc}"
             ) from exc
 
+    def _fast_layout(self, root: Path | None) -> dict | None:
+        """Return the freshly verified opt-in fast layout or None without opt-in."""
+        if not generation_options.omnivoice_fast_enabled():
+            return None
+        base = Path(root) if root is not None else self._root
+        try:
+            layout = generation_options.omnivoice_runtime_layout(self.model, root=base)
+            identity = generation_options.verify_omnivoice_runtime(self.model, root=base, fresh=True)
+        except (OSError, ValueError) as exc:
+            raise _UntrustedRuntimeError(f"OmniVoice-Fast-Laufzeit ungültig: {exc}") from exc
+        if not identity.get("verified"):
+            details = "; ".join(str(error) for error in identity.get("errors") or [])
+            raise _UntrustedRuntimeError(
+                "OmniVoice-Fast ist nicht vertrauenswürdig und wird nicht gestartet"
+                + (f": {details}" if details else ".")
+            )
+        return layout
+
+    def _child_runtime_cwd(self, fallback: Path) -> Path:
+        return self._runtime_cwd if self._runtime_cwd is not None else fallback
+
+    def _verify_runtime_before_start(self, root: Path | None, exe_dir: Path) -> None:
+        """Check runtime trust before every child start; fast never falls back silently."""
+        layout = self._fast_layout(root)
+        if layout is None:
+            self._check_runtime_directory(exe_dir)
+            return
+        try:
+            expected_dir = Path(layout["runtime_dir"]).resolve()
+            actual_dir = Path(exe_dir).resolve()
+        except OSError as exc:
+            raise _UntrustedRuntimeError("OmniVoice-Fast: Laufzeitordner nicht prüfbar") from exc
+        if os.path.normcase(str(actual_dir)) != os.path.normcase(str(expected_dir)):
+            raise _UntrustedRuntimeError("OmniVoice-Fast: abweichender Laufzeitordner")
+        self._runtime_cwd = Path(layout["cwd"])
+        self._check_runtime_directory(Path(layout["runtime_dir"]))
+        self._check_runtime_directory(Path(layout["original_dir"]))
+
     def _build_child_env(self, backend: str, root: Path | None,
                          exe_dir: Path | None = None) -> dict[str, str]:
         """Build a fresh child environment; never inherit GGML_BACKEND_PATH or Qwen paths."""
@@ -556,6 +599,15 @@ class OmniVoiceAdapter(TTSEngine):
         entries = [entry for entry in _clean_child_path(path_value, tuple(toolkit_values)) if entry]
         plugin_dir = (Path(root) / "bin" / "omnivoice-cuda") if root is not None else None
         entries = [entry for entry in entries if not _is_plugin_path_entry(entry, plugin_dir)]
+        fast_original = None
+        if self._runtime_cwd is not None:
+            try:
+                fast_original = str(Path(self._runtime_cwd).resolve())
+            except OSError:
+                fast_original = str(self._runtime_cwd)
+            normalized = fast_original.replace("/", "\\").rstrip("\\").lower()
+            entries = [entry for entry in entries
+                       if entry.replace("/", "\\").rstrip("\\").lower() != normalized]
         if backend == "cuda":
             if root is None:
                 raise _BackendUnavailable("plugin")
@@ -571,13 +623,25 @@ class OmniVoiceAdapter(TTSEngine):
             plugin_raw = Path(plugin)
             plugin_path = (plugin_raw if plugin_raw.is_absolute()
                            else Path(root) / plugin_raw).resolve()
-            env_plugin_path = _relative_plugin_path(plugin_path, Path(exe_dir))
-            nvidia_dirs = _verified_nvidia_dirs(Path(root), Path(exe_dir))
+            plugin_base = Path(exe_dir) if fast_original is None else Path(fast_original)
+            env_plugin_path = _relative_plugin_path(plugin_path, plugin_base)
+            extra_dirs: tuple[Path, ...] = ()
+            if fast_original is not None:
+                try:
+                    exe_resolved = Path(exe_dir).resolve()
+                    original_resolved = Path(fast_original).resolve()
+                except OSError:
+                    raise _BackendUnavailable("nvidia") from None
+                if os.path.normcase(str(exe_resolved)) != os.path.normcase(str(original_resolved)):
+                    extra_dirs = (original_resolved,)
+            nvidia_dirs = _verified_nvidia_dirs(Path(root), Path(exe_dir), extra_dirs)
             if nvidia_dirs is None:
                 raise _BackendUnavailable("nvidia")
             if not _cuda_device_supported():
                 raise _BackendUnavailable("gpu")
             additions = [plugin_path.parent, *nvidia_dirs]
+            if fast_original is not None:
+                additions = [Path(fast_original), *additions]
             # Runtime and plugin folders belong at the front; never duplicate an existing entry.
             additions_lower = {str(path).replace("/", "\\").lower() for path in additions}
             entries = [entry for entry in entries
@@ -587,6 +651,8 @@ class OmniVoiceAdapter(TTSEngine):
             _env_set(env, "GGML_BACKEND", "CUDA0")
             _env_set(env, "GGML_BACKEND_PATH", env_plugin_path)
         else:
+            if fast_original is not None:
+                entries = [fast_original] + entries
             _env_set(env, "PATH", os.pathsep.join(entries))
             if backend == "cpu":
                 _env_set(env, "GGML_BACKEND", "CPU")
@@ -645,7 +711,11 @@ class OmniVoiceAdapter(TTSEngine):
         for key in ("binary", "base", "tokenizer"):
             if not self._omni.get(key):
                 raise EngineError(f"OmniVoice-Konfiguration unvollständig: '{key}' fehlt.")
-        binary = (root / self._omni["binary"]).resolve()
+        fast_layout = self._fast_layout(root) if generation_options.omnivoice_fast_enabled() else None
+        if fast_layout is not None:
+            binary = Path(fast_layout["binary"])
+        else:
+            binary = (root / self._omni["binary"]).resolve()
         base = (root / self._omni["base"]).resolve()
         tokenizer = (root / self._omni["tokenizer"]).resolve()
         if not binary.is_file():
@@ -655,9 +725,17 @@ class OmniVoiceAdapter(TTSEngine):
         if cancel is not None and cancel.is_set():
             raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
         self._binary, self._base, self._tokenizer = binary, base, tokenizer
-        server_rel = self._omni.get("server_binary")
-        server = (root / server_rel).resolve() if server_rel else binary.with_name("tts-server-windows-x86_64.exe")
-        self._server_binary = server if server.is_file() else None
+        if fast_layout is not None:
+            server = Path(fast_layout["server_binary"])
+            if not server.is_file():
+                raise _UntrustedRuntimeError("OmniVoice-Fast: tts-server-EXE fehlt")
+            self._server_binary = server
+            self._runtime_cwd = Path(fast_layout["cwd"])
+        else:
+            server_rel = self._omni.get("server_binary")
+            server = (root / server_rel).resolve() if server_rel else binary.with_name("tts-server-windows-x86_64.exe")
+            self._server_binary = server if server.is_file() else None
+            self._runtime_cwd = None
         self._root = root
         self._loaded = True
         started = False
@@ -751,6 +829,7 @@ class OmniVoiceAdapter(TTSEngine):
         if cancel is not None and cancel.is_set():
             return False
         backend = self._attempt_backend or self._default_backend()
+        self._verify_runtime_before_start(root, self._server_binary.parent)
         env = self._attempt_env
         if env is None:
             try:
@@ -758,7 +837,6 @@ class OmniVoiceAdapter(TTSEngine):
             except _BackendUnavailable as exc:
                 logging.warning("OmniVoice-Backend %s nicht verfügbar (%s).", backend, exc.reason)
                 return False
-        self._check_runtime_directory(self._server_binary.parent)
         started_at = time.perf_counter()
         self._server_generation += 1
         generation = self._server_generation
@@ -786,7 +864,8 @@ class OmniVoiceAdapter(TTSEngine):
             ]
             proc = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=log_handle, stderr=subprocess.STDOUT,
-                cwd=str(self._server_binary.resolve().parent), env=env,
+                cwd=str(self._child_runtime_cwd(self._server_binary.resolve().parent)),
+                env=env,
                 creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             _track_child(proc)
@@ -891,6 +970,9 @@ class OmniVoiceAdapter(TTSEngine):
             logging.info("OmniVoice-Resident-Server-Start abgebrochen; Server wird beendet.")
             self._stop_server()
             return False
+        except _UntrustedRuntimeError:
+            self._stop_server()
+            raise
         except Exception as exc:  # noqa: BLE001 - caller falls back to the next backend
             performance.record(
                 "omnivoice_server_start_failed",
@@ -1478,6 +1560,7 @@ class OmniVoiceAdapter(TTSEngine):
         backend = self._attempt_backend or ("cpu" if cpu else self._default_backend())
         root = self._attempt_root if self._attempt_root is not None else self._root
         binary = Path(self._binary).resolve() if self._binary is not None else Path(argv[0]).resolve()
+        self._verify_runtime_before_start(root, binary.parent)
         env = self._attempt_env
         if env is None:
             try:
@@ -1486,7 +1569,6 @@ class OmniVoiceAdapter(TTSEngine):
                 raise EngineError(f"OmniVoice-Backend {backend} nicht verfügbar ({exc.reason}).") from exc
         else:
             env = dict(env)
-        self._check_runtime_directory(binary.parent)
         backend_info = self._attempt_backend_info
         if backend_info is None:
             backend_info = {}
@@ -1498,7 +1580,7 @@ class OmniVoiceAdapter(TTSEngine):
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                cwd=str(binary.parent),
+                cwd=str(self._child_runtime_cwd(binary.parent)),
                 env=env,
                 creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
@@ -1773,6 +1855,7 @@ class OmniVoiceAdapter(TTSEngine):
         self._server_dirty = False
         self._attempt_backend = self._attempt_env = self._attempt_root = None
         self._attempt_backend_info = None
+        self._runtime_cwd = None
         self._server_backend = None
         self._server_log_path = None
         self._server_log_offset = 0
