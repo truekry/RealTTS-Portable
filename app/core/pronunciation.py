@@ -14,8 +14,12 @@ from .paths import VOICES_DIR
 PRONUNCIATION_FILE = VOICES_DIR / "pronunciation.json"
 MAX_WORD_CHARS = 200
 MAX_REPLACEMENT_CHARS = 500
+MAX_DICTIONARY_ENTRIES = 10000
+MAX_PHRASE_ENTRIES = 500
 
 _LOCK = threading.RLock()
+_WORD_TOKEN = re.compile(r"\w+")
+_CHAR_FOLD: dict[str, str] = {}
 
 
 class PronunciationError(ValueError):
@@ -57,12 +61,17 @@ def _validate_replacement(replacement) -> str:
     return value
 
 
+def _is_case_sensitive(value) -> bool:
+    """Only the JSON boolean true enables case-sensitive matching."""
+    return value is True
+
+
 def public_entry(entry: dict) -> dict:
     return {
         "id": entry["id"],
         "word": entry["word"],
         "replacement": entry["replacement"],
-        "case_sensitive": bool(entry.get("case_sensitive", False)),
+        "case_sensitive": _is_case_sensitive(entry.get("case_sensitive")),
         "created": entry.get("created", ""),
     }
 
@@ -72,12 +81,82 @@ def list_entries() -> list[dict]:
         return [public_entry(e) for e in _load_registry()]
 
 
+class _ConflictIndex:
+    """O(1) duplicate check matching _fold_word() case-folding semantics."""
+
+    __slots__ = ("_exact_sensitive", "_folded_sensitive", "_folded_insensitive")
+
+    def __init__(self) -> None:
+        self._exact_sensitive: set[str] = set()
+        self._folded_sensitive: set[str] = set()
+        self._folded_insensitive: set[str] = set()
+
+    def conflicts(self, word: str, case_sensitive: bool) -> bool:
+        folded = _fold_word(word)
+        if case_sensitive:
+            return word in self._exact_sensitive or folded in self._folded_insensitive
+        return folded in self._folded_sensitive or folded in self._folded_insensitive
+
+    def add(self, word: str, case_sensitive: bool) -> None:
+        if case_sensitive:
+            self._exact_sensitive.add(word)
+            self._folded_sensitive.add(_fold_word(word))
+        else:
+            self._folded_insensitive.add(_fold_word(word))
+
+
+def _fold_char(ch: str) -> str:
+    # Match Python re.IGNORECASE simple case folding, not full casefold (ß != SS).
+    if ch in "İı":
+        return "i"
+    folded = ch.casefold()
+    if len(folded) == 1:
+        return folded
+    lower = ch.lower()
+    return lower if len(lower) == 1 else ch
+
+
+def _fold_word(word: str) -> str:
+    if word.isascii():
+        return word.lower()
+    chars: list[str] = []
+    for ch in word:
+        mapped = _CHAR_FOLD.get(ch)
+        if mapped is None:
+            mapped = _fold_char(ch)
+            _CHAR_FOLD[ch] = mapped
+        chars.append(mapped)
+    return "".join(chars)
+
+
+def _is_phrase(word: str) -> bool:
+    return _WORD_TOKEN.fullmatch(word) is None
+
+
 def add_entry(word, replacement, case_sensitive: bool = False) -> dict:
     word_value = _validate_word(word)
     replacement_value = _validate_replacement(replacement)
+    sensitive = _is_case_sensitive(case_sensitive)
     with _LOCK:
         entries = _load_registry()
-        if any(str(e.get("word", "")).strip().casefold() == word_value.casefold() for e in entries):
+        if len(entries) >= MAX_DICTIONARY_ENTRIES:
+            raise PronunciationError(
+                f"Das Aussprache-Wörterbuch darf höchstens {MAX_DICTIONARY_ENTRIES} Einträge enthalten."
+            )
+        seen = _ConflictIndex()
+        phrases = 0
+        for e in entries:
+            stored_word = str(e.get("word", "")).strip()
+            stored_sensitive = _is_case_sensitive(e.get("case_sensitive"))
+            seen.add(stored_word, stored_sensitive)
+            if _is_phrase(stored_word):
+                phrases += 1
+        if _is_phrase(word_value) and phrases >= MAX_PHRASE_ENTRIES:
+            raise PronunciationError(
+                f"Das Aussprache-Wörterbuch darf höchstens {MAX_PHRASE_ENTRIES} Phrasen "
+                "(Einträge mit Leerzeichen oder Sonderzeichen) enthalten."
+            )
+        if seen.conflicts(word_value, sensitive):
             raise PronunciationError("Dieser Aussprache-Eintrag existiert bereits.")
         used = {e["id"] for e in entries}
         entry_id = "pron-" + secrets.token_hex(4)
@@ -87,7 +166,7 @@ def add_entry(word, replacement, case_sensitive: bool = False) -> dict:
             "id": entry_id,
             "word": word_value,
             "replacement": replacement_value,
-            "case_sensitive": bool(case_sensitive),
+            "case_sensitive": sensitive,
             "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
         entries.append(entry)
@@ -113,7 +192,7 @@ def export_data() -> dict:
             {
                 "word": e["word"],
                 "replacement": e["replacement"],
-                "case_sensitive": bool(e.get("case_sensitive", False)),
+                "case_sensitive": _is_case_sensitive(e.get("case_sensitive")),
             }
             for e in list_entries()
         ],
@@ -134,21 +213,34 @@ def import_data(payload) -> list[dict]:
     raw_entries = payload.get("entries")
     if not isinstance(raw_entries, list):
         raise PronunciationError("Die Wörterbuch-Datei enthält keine Eintragsliste.")
+    if len(raw_entries) > MAX_DICTIONARY_ENTRIES:
+        raise PronunciationError(
+            f"Die Wörterbuch-Datei enthält zu viele Einträge "
+            f"(höchstens {MAX_DICTIONARY_ENTRIES} erlaubt)."
+        )
     cleaned: list[dict] = []
-    seen_words: set[str] = set()
+    seen = _ConflictIndex()
+    phrases = 0
     for item in raw_entries:
         if not isinstance(item, dict):
             raise PronunciationError("Ungültiger Eintrag in der Wörterbuch-Datei.")
         word_value = _validate_word(item.get("word"))
         replacement_value = _validate_replacement(item.get("replacement"))
-        folded = word_value.casefold()
-        if folded in seen_words:
+        sensitive = _is_case_sensitive(item.get("case_sensitive"))
+        if _is_phrase(word_value):
+            phrases += 1
+            if phrases > MAX_PHRASE_ENTRIES:
+                raise PronunciationError(
+                    f"Die Wörterbuch-Datei enthält zu viele Phrasen "
+                    f"(höchstens {MAX_PHRASE_ENTRIES} erlaubt)."
+                )
+        if seen.conflicts(word_value, sensitive):
             raise PronunciationError(f"Doppelter Eintrag in der Wörterbuch-Datei: {word_value!r}")
-        seen_words.add(folded)
+        seen.add(word_value, sensitive)
         cleaned.append({
             "word": word_value,
             "replacement": replacement_value,
-            "case_sensitive": bool(item.get("case_sensitive", False)),
+            "case_sensitive": sensitive,
         })
     with _LOCK:
         used = {e["id"] for e in _load_registry()}
@@ -171,14 +263,6 @@ def import_data(payload) -> list[dict]:
         return [public_entry(e) for e in entries]
 
 
-def _word_boundary_pattern(entry: dict) -> str:
-    word = str(entry.get("word", "")).strip()
-    body = re.escape(word)
-    if not entry.get("case_sensitive", False):
-        body = f"(?i:{body})"
-    return r"(?<!\w)" + body + r"(?!\w)"
-
-
 class _DictionaryApplier:
     def __init__(self, entries: list[dict]) -> None:
         usable = [
@@ -187,12 +271,36 @@ class _DictionaryApplier:
             and str(e.get("replacement", "")).strip()
         ]
         usable.sort(key=lambda e: len(str(e.get("word", ""))), reverse=True)
-        self._replacements: list[str] = []
+        self._sensitive: dict[str, tuple[int, str]] = {}
+        self._insensitive: dict[str, tuple[int, str]] = {}
+        phrases: list[dict] = []
+        for order, entry in enumerate(usable):
+            word = str(entry.get("word", "")).strip()
+            replacement = str(entry.get("replacement", ""))
+            case_sensitive = _is_case_sensitive(entry.get("case_sensitive"))
+            if _is_phrase(word):
+                phrases.append({"word": word, "replacement": replacement,
+                                "case_sensitive": case_sensitive})
+            elif case_sensitive:
+                self._sensitive.setdefault(word, (order, replacement))
+            else:
+                self._insensitive.setdefault(_fold_word(word), (order, replacement))
+        self._phrase_replacements: list[str] = []
         parts: list[str] = []
-        for index, entry in enumerate(usable):
-            parts.append(f"(?P<e{index}>{_word_boundary_pattern(entry)})")
-            self._replacements.append(str(entry.get("replacement", "")))
-        self._pattern = re.compile("|".join(parts)) if parts else None
+        for index, entry in enumerate(phrases):
+            body = re.escape(entry["word"])
+            if not entry["case_sensitive"]:
+                body = f"(?i:{body})"
+            parts.append(f"(?P<p{index}>{body})")
+            self._phrase_replacements.append(entry["replacement"])
+        if not parts and not self._sensitive and not self._insensitive:
+            self._pattern: re.Pattern[str] | None = None
+            return
+        alternatives = []
+        if parts:
+            alternatives.append(r"(?<!\w)(?:" + "|".join(parts) + r")(?!\w)")
+        alternatives.append(r"(?P<tok>\w+)")
+        self._pattern = re.compile("|".join(alternatives))
 
     def apply(self, text: str) -> str:
         if self._pattern is None or not text:
@@ -200,9 +308,17 @@ class _DictionaryApplier:
 
         def replace(match: re.Match[str]) -> str:
             name = match.lastgroup
-            if not name:
-                return match.group(0)
-            return self._replacements[int(name[1:])]
+            if name == "tok":
+                token = match.group(0)
+                candidate = self._sensitive.get(token)
+                if self._insensitive:
+                    other = self._insensitive.get(_fold_word(token))
+                    if other is not None and (candidate is None or other[0] < candidate[0]):
+                        candidate = other
+                return candidate[1] if candidate is not None else token
+            if name:
+                return self._phrase_replacements[int(name[1:])]
+            return match.group(0)
 
         return self._pattern.sub(replace, text)
 

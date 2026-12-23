@@ -1,24 +1,13 @@
-"""Session-scoped lossless chapter store (disk-backed, no persistence, no accounts).
+"""Session-scoped lossless chapter store (in-memory metadata, session lock only).
 
-Chapters live in a per-instance directory below cache and are removed on shutdown or
-when a new session starts. Access is isolated by an opaque owner token supplied by the
-service; the token is never written to disk. Raw pre-WSOLA PCM chunks are stored with
-sample rate, chunk order/size and SHA-256 checksums so replay can use the exact same
-processing path without loading an engine.
+Chapters live in memory with no raw PCM payloads, manifests or segment files; the
+only filesystem artifact is a per-instance session directory holding ``session.lock``
+for cross-process cleanup. Access is isolated by an opaque owner token supplied by the
+service; the token is never written to disk. The controller streams rendered audio
+directly into the persistent prepared WAV writer.
 
-Boundaries (documented, not changed silently):
-- ``max_total_bytes`` is one store-wide quota across all owner tabs; eviction of old,
-  unpinned, inactive ready takes may therefore remove another tab's take. Per-tab quota
-  policy is a product decision and intentionally not changed here.
-- ``compatible`` compares model, model/codec files, runtime build, voice id and resolved
-  reference only (the fields derivable from model/voice without the job text). Text,
-  language, instructions, generation and resolved seeds remain part of the stored take
-  identity and are checked by the caller's request snapshot. Explicit replay deliberately
-  skips ``compatible`` so older prepared takes stay playable.
-- ``shutdown`` cannot interrupt an append iterator owned by another thread. It scrubs
-  leftover payloads, keeps the session lock marker until all other entries are gone, and
-  removes lock and directory as soon as the writer unwinds. The controller must cancel
-  and join its writer before shutdown for immediate removal.
+``shutdown`` scrubs leftover contents and removes the session directory and lock as
+soon as nothing else holds them.
 """
 
 from __future__ import annotations
@@ -38,19 +27,14 @@ from pathlib import Path
 from . import generation as generation_options
 from .paths import CACHE_DIR, CATALOG_FILE, ROOT, VOICES_DIR
 
-MANIFEST_VERSION = 1
 MAX_ERROR_CHARS = 400
-DEFAULT_MAX_TOTAL_BYTES = 4 * 1024 ** 3
-DEFAULT_MIN_FREE_BYTES = 512 * 1024 ** 2
+MAX_TERMINAL_CHAPTERS = 16
+_TERMINAL_STATES = frozenset({"failed", "cancelled"})
 _SESSION_PREFIX = "session-"
 _LOCK_FILE = "session.lock"
 _ORPHAN_GRACE_SECONDS = 60.0
 _FULL_HASH_LIMIT = 8 * 1024 * 1024
 _MAX_LOCK_ATTEMPTS = 8
-_VERIFY_BLOCK_BYTES = 1024 * 1024
-_COMPATIBLE_IDENTITY_KEYS = (
-    "model", "model_files", "codec_files", "runtime", "voice_id", "reference",
-)
 _KNOWN_BACKENDS = frozenset({"cuda", "vulkan", "cpu"})
 _VALID_BACKENDS = _KNOWN_BACKENDS | {"unknown"}
 _ACTIVE_DIRS: set[Path] = set()
@@ -436,18 +420,6 @@ def _validate_backend(backend) -> str | None:
     return backend
 
 
-def _check_cancel_event(cancel) -> None:
-    if cancel is None:
-        return
-    if not callable(getattr(cancel, "is_set", None)):
-        raise ValueError("cancel muss ein Event mit is_set() sein.")
-
-
-def _raise_if_cancelled(cancel) -> None:
-    if cancel is not None and cancel.is_set():
-        raise ValueError("Integritätsprüfung wurde abgebrochen.")
-
-
 def _sanitize_error(error) -> str:
     if error is None:
         return ""
@@ -585,13 +557,14 @@ def _unlock_file(handle) -> None:
         pass
 
 
+
 class _Chapter:
     __slots__ = (
         "chapter_id", "owner", "origin", "state", "identity", "spans", "boundaries",
-        "starts", "segments", "error", "deleted", "dir", "last_access", "pending", "backend",
+        "starts", "segments", "error", "deleted", "last_access", "pending", "backend",
     )
 
-    def __init__(self, chapter_id: str, owner: str, origin, directory: Path, last_access: float) -> None:
+    def __init__(self, chapter_id: str, owner: str, origin, last_access: float) -> None:
         self.chapter_id = chapter_id
         self.owner = owner
         self.origin = origin
@@ -603,7 +576,6 @@ class _Chapter:
         self.segments: list[dict] = []
         self.error = ""
         self.deleted = False
-        self.dir = directory
         self.last_access = last_access
         self.pending: int | None = None
         self.backend: str | None = None
@@ -613,68 +585,21 @@ class _Chapter:
         return int(sum(seg["bytes"] for seg in self.segments))
 
 
-class _ChapterReplay:
-    """Pinned replay view. Spans are the original subset, never rebased."""
-
-    def __init__(self, store: "ChapterStore", chapter: _Chapter, segment_index: int) -> None:
-        self._store = store
-        self._chapter = chapter
-        self._segment_index = segment_index
-        self._closed = False
-        self.spans = [
-            copy.deepcopy(span) if isinstance(span, (dict, list)) else span
-            for span in chapter.spans[segment_index:]
-        ]
-        self.boundaries = chapter.boundaries[segment_index:]
-
-    def chunks(self, i: int):
-        with self._store._lock:
-            if self._closed:
-                raise ValueError("Replay ist bereits geschlossen.")
-            if self._store._closed:
-                raise ValueError("ChapterStore wurde beendet.")
-            if isinstance(i, bool) or not isinstance(i, int) or i < 0:
-                raise ValueError("Segmentindex muss eine nicht negative Ganzzahl sein.")
-            if self._segment_index + i >= len(self._chapter.segments):
-                raise ValueError("Segmentindex liegt außerhalb des Kapitels.")
-            segment = self._chapter.segments[self._segment_index + i]
-            return self._store._iter_segment_chunks(self._chapter, segment)
-
-    def close(self) -> None:
-        with self._store._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._store._release_pin(self._chapter)
-
-
 class ChapterStore:
-    """Disk-backed chapter store for one session/controller."""
+    """Session-scoped in-memory chapter metadata store with a lock directory."""
 
     def __init__(self, root: str | Path | None = None, *,
-                 max_total_bytes: int | None = DEFAULT_MAX_TOTAL_BYTES,
-                 min_free_bytes: int = DEFAULT_MIN_FREE_BYTES, clock=time.monotonic) -> None:
-        if max_total_bytes is not None:
-            if isinstance(max_total_bytes, bool) or not isinstance(max_total_bytes, int) or max_total_bytes < 0:
-                raise ValueError("max_total_bytes muss eine nicht negative Ganzzahl sein.")
-        if isinstance(min_free_bytes, bool) or not isinstance(min_free_bytes, int) or min_free_bytes < 0:
-            raise ValueError("min_free_bytes muss eine nicht negative Ganzzahl sein.")
+                 clock=time.monotonic, on_remove=None) -> None:
         if not callable(clock):
             raise ValueError("clock muss aufrufbar sein.")
-        self.max_total_bytes = max_total_bytes
-        self.min_free_bytes = min_free_bytes
         self._clock = clock
+        self._on_remove = on_remove if callable(on_remove) else None
         base = Path(root) if root is not None else (CACHE_DIR / "chapter_store")
         base.mkdir(parents=True, exist_ok=True)
         self._base = base
         self._remove_base = root is None
         self._lock = threading.RLock()
         self._chapters: dict[str, _Chapter] = {}
-        self._pins: dict[str, int] = {}
-        self._temp_bytes = 0
-        self._temp_by_chapter: dict[str, int] = {}
-        self._unwritten_temp = 0
-        self._temp_handles: dict[str, object] = {}
         self._closed = False
         self._lock_handle = None
         session_dir = None
@@ -741,53 +666,6 @@ class ChapterStore:
             _unlock_file(handle)
             _remove_session_dir(entry, lock_path)
 
-    def _purge_session_root_locked(self, *, remove_lock: bool = True) -> bool:
-        lock_path = self._root / _LOCK_FILE
-        try:
-            entries = list(self._root.iterdir())
-        except OSError:
-            return False
-        for entry in entries:
-            if entry == lock_path:
-                continue
-            try:
-                if entry.is_dir() and not entry.is_symlink():
-                    _rmtree(entry)
-                else:
-                    entry.unlink()
-            except OSError:
-                pass
-        try:
-            remaining = [entry for entry in self._root.iterdir() if entry != lock_path]
-        except OSError:
-            return False
-        if remaining:
-            # A blocked writer may still hold one of our registered temp write handles open.
-            # Scrub only those handles; never reopen arbitrary leftover paths. The lock marker
-            # stays so the next startup retries without the 60 s grace.
-            self._scrub_active_temp_handles_locked()
-        if remaining or (not remove_lock and lock_path.exists()):
-            return False
-        try:
-            lock_path.unlink()
-        except OSError:
-            pass
-        try:
-            self._root.rmdir()
-        except OSError:
-            pass
-        return not self._root.exists()
-
-    def _scrub_active_temp_handles_locked(self) -> None:
-        """Flush then truncate only store-owned temp write handles that are still open (lock held)."""
-        for handle in list(self._temp_handles.values()):
-            try:
-                handle.flush()
-                handle.truncate(0)
-                handle.flush()
-            except (OSError, ValueError):
-                pass
-
     def shutdown(self) -> None:
         with self._lock:
             if self._closed:
@@ -796,14 +674,11 @@ class ChapterStore:
             for chapter in list(self._chapters.values()):
                 chapter.deleted = True
             self._chapters.clear()
-            self._pins.clear()
-            # Keep the session lock marker until all other data is gone.
-            self._purge_session_root_locked(remove_lock=False)
             handle = self._lock_handle
             self._lock_handle = None
             if handle is not None:
                 _unlock_file(handle)
-            self._purge_session_root_locked(remove_lock=True)
+            _remove_session_dir(self._root, self._root / _LOCK_FILE)
         with _ACTIVE_LOCK:
             _ACTIVE_DIRS.discard(self._root.resolve())
         if self._remove_base:
@@ -812,7 +687,7 @@ class ChapterStore:
             except OSError:
                 pass
 
-    # -- quota / eviction helpers (lock held) ---------------------------------------
+    # -- access clock and terminal pruning (lock held) ------------------------------
     def _next_access(self) -> float:
         try:
             return float(self._clock())
@@ -822,67 +697,33 @@ class ChapterStore:
     def _touch_locked(self, chapter: _Chapter) -> None:
         chapter.last_access = self._next_access()
 
-    def _total_bytes_locked(self) -> int:
-        return sum(chapter.byte_count for chapter in self._chapters.values()) + self._temp_bytes
-
-    def _total_ready_bytes_locked(self) -> int:
-        return sum(
-            chapter.byte_count for chapter in self._chapters.values()
-            if chapter.state == "ready"
-        )
-
-    def _free_bytes(self) -> int | None:
-        try:
-            usage = shutil.disk_usage(self._root)
-        except OSError:
-            return None
-        try:
-            return int(usage.free)
-        except (AttributeError, TypeError, ValueError):
-            return None
-
-    def _evictable_locked(self, exclude_id: str) -> list[_Chapter]:
-        """Only old unused finished takes may be freed, and only after a commit."""
-        candidates = []
-        for chapter_id, chapter in self._chapters.items():
-            if chapter_id == exclude_id or chapter.deleted:
-                continue
-            if self._pins.get(chapter_id, 0) > 0:
-                continue
-            if chapter.state != "ready":
-                continue
-            if chapter.pending is not None:
-                continue
-            candidates.append(chapter)
-        candidates.sort(key=lambda item: (item.last_access, item.chapter_id))
-        return candidates
-
-    def _check_chunk_capacity_locked(self, chapter: _Chapter, extra_bytes: int) -> None:
-        """Hard limits before each incoming chunk; never evicts on abort."""
-        extra = max(0, int(extra_bytes))
-        if self.max_total_bytes is not None:
-            running = (
-                chapter.byte_count
-                + self._temp_by_chapter.get(chapter.chapter_id, 0)
-                + extra
-            )
-            if running > self.max_total_bytes:
-                raise ValueError("Speicherkontingent für die laufende Vorbereitung ist erschöpft.")
-        if self.min_free_bytes > 0:
-            free_now = self._free_bytes()
-            if free_now is None:
-                raise ValueError("Freier Speicherplatz konnte nicht ermittelt werden.")
-            if free_now - self._unwritten_temp - extra < self.min_free_bytes:
-                raise ValueError("Nicht genügend freier Speicherplatz für Kapitel.")
-
-    def _evict_locked(self, victims: list[_Chapter]) -> None:
+    def _prune_terminal_locked(self, keep_id: str) -> None:
+        terminal = [
+            chapter for chapter in self._chapters.values()
+            if chapter.state in _TERMINAL_STATES and not chapter.deleted
+        ]
+        overflow = len(terminal) - MAX_TERMINAL_CHAPTERS
+        if overflow <= 0:
+            return
+        terminal.sort(key=lambda item: (item.last_access, item.chapter_id))
+        victims = [item for item in terminal if item.chapter_id != keep_id][:overflow]
+        removed = []
         for victim in victims:
-            chapter_id = victim.chapter_id
-            if self._pins.get(chapter_id, 0) > 0:
-                continue
             victim.deleted = True
-            self._chapters.pop(chapter_id, None)
-            _rmtree(victim.dir)
+            self._chapters.pop(victim.chapter_id, None)
+            removed.append(victim.chapter_id)
+        if removed:
+            self._notify_removed_locked(removed)
+
+    def _notify_removed_locked(self, chapter_ids: list[str]) -> None:
+        callback = self._on_remove
+        if callback is None:
+            return
+        for chapter_id in chapter_ids:
+            try:
+                callback(chapter_id)
+            except Exception:  # noqa: BLE001 - listener must never break store operations
+                pass
 
     # -- public API ------------------------------------------------------------------
     def create(self, owner, origin) -> str:
@@ -894,16 +735,8 @@ class ChapterStore:
             chapter_id = "ch-" + secrets.token_hex(8)
             while chapter_id in self._chapters:
                 chapter_id = "ch-" + secrets.token_hex(8)
-            directory = self._root / chapter_id
-            directory.mkdir(parents=True, exist_ok=False)
-            chapter = _Chapter(chapter_id, owner, origin_value, directory, self._next_access())
+            chapter = _Chapter(chapter_id, owner, origin_value, self._next_access())
             self._chapters[chapter_id] = chapter
-            try:
-                self._write_manifest(chapter)
-            except Exception:
-                self._chapters.pop(chapter_id, None)
-                _rmtree(directory)
-                raise
             return chapter_id
 
     def list(self, owner) -> list[dict]:
@@ -949,22 +782,12 @@ class ChapterStore:
                 spans_copy = copy.deepcopy(spans)
             except Exception as exc:  # noqa: BLE001 - invalid caller input
                 raise ValueError("spans konnten nicht kopiert werden.") from exc
-            old_state = chapter.state
             chapter.identity = identity_value
             chapter.spans = spans_copy
             chapter.boundaries = list(boundaries)
             chapter.starts = starts
             chapter.state = "rendering"
             self._touch_locked(chapter)
-            try:
-                self._write_manifest(chapter)
-            except Exception:
-                chapter.state = old_state
-                chapter.identity = {}
-                chapter.spans = []
-                chapter.boundaries = []
-                chapter.starts = []
-                raise
 
     def append(self, chapter_id, index, chunks) -> None:
         self._check_open()
@@ -981,178 +804,70 @@ class ChapterStore:
                 raise ValueError("Segmente müssen lückenlos und in Reihenfolge geschrieben werden.")
             if index >= len(chapter.spans):
                 raise ValueError("Segmentindex liegt außerhalb der geplanten spans.")
-            if not chapter.dir.is_dir():
-                raise ValueError("Kapitelverzeichnis fehlt.")
-            directory = chapter.dir
             chapter.pending = index
             self._touch_locked(chapter)
-        file_name = f"seg-{index:06d}.pcm"
-        final_path = directory / file_name
-        tmp_path = directory / f".{file_name}.{secrets.token_hex(4)}.tmp"
-        reserved = 0
-        handle = None
-        registered = False
+        total_bytes = 0
+        seconds = 0.0
         try:
             try:
                 iterator = iter(chunks)
             except TypeError as exc:
                 raise ValueError("chunks muss ein Iterable von (bytes, rate) sein.") from exc
-            chunk_meta: list[dict] = []
-            whole = hashlib.sha256()
-            total_bytes = 0
-            seconds = 0.0
-            handle = open(tmp_path, "wb")
-            try:
+            for item in iterator:
+                pcm, rate = _parse_chunk(item)
                 with self._lock:
                     self._check_open()
-                    self._temp_handles[str(tmp_path)] = handle
-                    registered = True
-                for item in iterator:
-                    pcm, rate = _parse_chunk(item)
-                    with self._lock:
-                        self._check_open()
-                        current = self._chapters.get(chapter_id)
-                        if (current is not chapter or chapter.deleted
-                                or chapter.state != "rendering" or chapter.pending != index):
-                            raise ValueError("Kapitel wurde abgebrochen oder gelöscht.")
-                        self._check_chunk_capacity_locked(chapter, len(pcm))
-                        self._temp_bytes += len(pcm)
-                        self._temp_by_chapter[chapter_id] = (
-                            self._temp_by_chapter.get(chapter_id, 0) + len(pcm)
-                        )
-                        self._unwritten_temp += len(pcm)
-                        reserved += len(pcm)
-                        try:
-                            handle.write(pcm)
-                        finally:
-                            self._unwritten_temp = max(0, self._unwritten_temp - len(pcm))
-                    whole.update(pcm)
+                    current = self._chapters.get(chapter_id)
+                    if (current is not chapter or chapter.deleted
+                            or chapter.state != "rendering" or chapter.pending != index):
+                        raise ValueError("Kapitel wurde abgebrochen oder gelöscht.")
                     total_bytes += len(pcm)
                     seconds += len(pcm) / 2.0 / float(rate)
-                    chunk_meta.append({
-                        "bytes": len(pcm),
-                        "rate": rate,
-                        "sha256": hashlib.sha256(pcm).hexdigest(),
-                    })
-                if not chunk_meta or total_bytes == 0:
-                    raise ValueError("Segment enthält keine Audiodaten.")
-                with self._lock:
-                    handle.flush()
-                    os.fsync(handle.fileno())
-            finally:
-                with self._lock:
-                    try:
-                        handle.close()
-                    except OSError:
-                        pass
-                    self._temp_handles.pop(str(tmp_path), None)
-                    registered = False
+            if total_bytes == 0:
+                raise ValueError("Segment enthält keine Audiodaten.")
             with self._lock:
                 self._check_open()
                 current = self._chapters.get(chapter_id)
                 if (current is not chapter or chapter.deleted or chapter.state != "rendering"
                         or chapter.pending != index):
                     raise ValueError("Kapitel wurde abgebrochen oder gelöscht.")
-                os.replace(tmp_path, final_path)
-                self._release_temp_locked(chapter_id, reserved)
-                reserved = 0
-                segment = {
+                chapter.segments.append({
                     "index": index,
-                    "file": file_name,
                     "bytes": total_bytes,
                     "seconds": seconds,
-                    "sha256": whole.hexdigest(),
-                    "chunks": chunk_meta,
-                }
-                chapter.segments.append(segment)
+                })
                 chapter.pending = None
                 self._touch_locked(chapter)
         except BaseException:
             with self._lock:
-                if registered and handle is not None:
-                    try:
-                        handle.close()
-                    except OSError:
-                        pass
-                    self._temp_handles.pop(str(tmp_path), None)
-                    registered = False
-                if reserved:
-                    self._release_temp_locked(chapter_id, reserved)
                 if chapter.pending == index:
                     chapter.pending = None
-                remove_dir = chapter.deleted and self._pins.get(chapter_id, 0) <= 0
-                closed = self._closed
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-            if remove_dir:
-                _rmtree(directory)
-            if closed:
-                with self._lock:
-                    self._purge_session_root_locked()
             raise
 
-    def _release_temp_locked(self, chapter_id: str, amount: int) -> None:
-        if amount <= 0:
-            return
-        self._temp_bytes = max(0, self._temp_bytes - amount)
-        remaining = self._temp_by_chapter.get(chapter_id, 0) - amount
-        if remaining > 0:
-            self._temp_by_chapter[chapter_id] = remaining
-        else:
-            self._temp_by_chapter.pop(chapter_id, None)
+    def _check_finish_preconditions_locked(self, chapter: _Chapter) -> None:
+        if chapter.state != "rendering":
+            raise ValueError("Kapitel ist nicht im Rendering-Zustand.")
+        if chapter.pending is not None:
+            raise ValueError("Ein Segment dieses Kapitels wird noch geschrieben.")
+        if not chapter.segments:
+            raise ValueError("Kapitel enthält keine fertigen Segmente.")
+        if len(chapter.segments) != len(chapter.spans):
+            raise ValueError("Kapitel ist unvollständig: Anzahl Segmente passt nicht zu spans.")
+        if [seg["index"] for seg in chapter.segments] != list(range(len(chapter.segments))):
+            raise ValueError("Segmentindizes sind nicht lückenlos.")
 
     def finish(self, chapter_id, *, backend=None) -> None:
         self._check_open()
         chapter_id = _require_chapter_id(chapter_id)
         backend_value = _validate_backend(backend)
         with self._lock:
+            self._check_open()
             chapter = self._get(chapter_id)
-            if chapter.state != "rendering":
-                raise ValueError("Kapitel ist nicht im Rendering-Zustand.")
-            if chapter.pending is not None:
-                raise ValueError("Ein Segment dieses Kapitels wird noch geschrieben.")
-            if not chapter.segments:
-                raise ValueError("Kapitel enthält keine fertigen Segmente.")
-            if len(chapter.segments) != len(chapter.spans):
-                raise ValueError("Kapitel ist unvollständig: Anzahl Segmente passt nicht zu spans.")
-            if [seg["index"] for seg in chapter.segments] != list(range(len(chapter.segments))):
-                raise ValueError("Segmentindizes sind nicht lückenlos.")
-            self._verify_chapter(chapter)
-            if self.min_free_bytes > 0:
-                free_now = self._free_bytes()
-                if free_now is None:
-                    raise ValueError("Freier Speicherplatz konnte nicht ermittelt werden.")
-                if free_now < self.min_free_bytes:
-                    raise ValueError("Nicht genügend freier Speicherplatz für Kapitel.")
-            ready_total = self._total_ready_bytes_locked() + chapter.byte_count
-            need = 0
-            if self.max_total_bytes is not None and ready_total > self.max_total_bytes:
-                need = ready_total - self.max_total_bytes
-            victims: list[_Chapter] = []
-            if need > 0:
-                freed = 0
-                for candidate in self._evictable_locked(chapter.chapter_id):
-                    victims.append(candidate)
-                    freed += candidate.byte_count
-                    if freed >= need:
-                        break
-                if freed < need:
-                    raise ValueError("Speicherkontingent für fertige Kapitel ist erschöpft.")
-            old_backend = chapter.backend
+            self._check_finish_preconditions_locked(chapter)
             chapter.state = "ready"
             chapter.error = ""
             chapter.backend = backend_value
             self._touch_locked(chapter)
-            try:
-                self._write_manifest(chapter)
-            except Exception:
-                chapter.state = "rendering"
-                chapter.backend = old_backend
-                raise
-            # Free old unused takes only after the new take is atomically complete.
-            self._evict_locked(victims)
 
     def fail(self, chapter_id, error) -> None:
         self._check_open()
@@ -1165,10 +880,7 @@ class ChapterStore:
             chapter.state = "failed"
             chapter.pending = None
             chapter.segments = []
-            # A failed take must not keep raw PCM on disk; keep only metadata/error in RAM.
-            _rmtree(chapter.dir)
-            chapter.dir.mkdir(parents=True, exist_ok=True)
-            self._write_manifest(chapter)
+            self._prune_terminal_locked(chapter_id)
 
     def cancel(self, owner, chapter_id) -> None:
         self._check_open()
@@ -1182,9 +894,7 @@ class ChapterStore:
             chapter.error = ""
             chapter.pending = None
             chapter.segments = []
-            _rmtree(chapter.dir)
-            chapter.dir.mkdir(parents=True, exist_ok=True)
-            self._write_manifest(chapter)
+            self._prune_terminal_locked(chapter_id)
 
     def delete(self, owner, chapter_id) -> None:
         self._check_open()
@@ -1195,72 +905,7 @@ class ChapterStore:
             chapter.deleted = True
             chapter.pending = None
             del self._chapters[chapter_id]
-            if self._pins.get(chapter_id, 0) <= 0:
-                _rmtree(chapter.dir)
-
-    def compatible(self, owner, chapter_id, model, voice_id, *, backend=None) -> bool:
-        """Compare current model/reference/runtime with the finished take's identity (no model load)."""
-        self._check_open()
-        owner = _require_owner(owner)
-        chapter_id = _require_chapter_id(chapter_id)
-        if not isinstance(model, (str, Mapping)):
-            raise ValueError("model muss ein Modellobjekt oder eine Modell-ID sein.")
-        if voice_id is not None and not isinstance(voice_id, str):
-            raise ValueError("voice_id muss eine Zeichenkette sein.")
-        backend_value = _validate_backend(backend)
-        with self._lock:
-            self._check_open()
-            chapter = self._get_owned(owner, chapter_id)
-            if chapter.state != "ready":
-                raise ValueError("Kapitel ist nicht fertig und kann nicht wiedergegeben werden.")
-            stored = {key: chapter.identity.get(key) for key in _COMPATIBLE_IDENTITY_KEYS}
-            stored_backend = chapter.backend
-        if stored_backend != backend_value or stored_backend == "unknown":
-            return False
-        if isinstance(model, str):
-            candidates = [model]
-            resolved = _load_catalog_entry(model)
-            if resolved is not None:
-                candidates.append(resolved)
-        else:
-            candidates = [model]
-        for candidate in candidates:
-            current = take_identity(candidate, voice_id, "", None, None, None, None)
-            if all(stored[key] is not None and stored[key] == current[key]
-                   for key in _COMPATIBLE_IDENTITY_KEYS):
-                return True
-        return False
-
-    def open_replay(self, owner, chapter_id, segment_index, *, cancel=None) -> _ChapterReplay:
-        self._check_open()
-        owner = _require_owner(owner)
-        chapter_id = _require_chapter_id(chapter_id)
-        _check_cancel_event(cancel)
-        with self._lock:
-            self._check_open()
-            chapter = self._get_owned(owner, chapter_id)
-            if chapter.state != "ready":
-                raise ValueError("Kapitel ist nicht fertig und kann nicht wiedergegeben werden.")
-            if isinstance(segment_index, bool) or not isinstance(segment_index, int):
-                raise ValueError("Segmentindex muss eine Ganzzahl sein.")
-            if segment_index < 0 or segment_index >= len(chapter.segments):
-                raise ValueError("Segmentindex liegt außerhalb des Kapitels.")
-            _raise_if_cancelled(cancel)
-            # Pin before verification so concurrent delete/eviction cannot remove the files.
-            self._pins[chapter_id] = self._pins.get(chapter_id, 0) + 1
-            self._touch_locked(chapter)
-        try:
-            # Full verification runs without the global store lock, against pinned files only.
-            self._verify_manifest_locked(chapter, cancel=cancel)
-            self._verify_chapter(chapter, cancel=cancel)
-            _raise_if_cancelled(cancel)
-            with self._lock:
-                self._check_open()
-                return _ChapterReplay(self, chapter, segment_index)
-        except BaseException:
-            with self._lock:
-                self._release_pin(chapter)
-            raise
+            self._notify_removed_locked([chapter_id])
 
     # -- internals -------------------------------------------------------------------
     def _get(self, chapter_id: str) -> _Chapter:
@@ -1274,168 +919,3 @@ class ChapterStore:
         if chapter is None or chapter.deleted or chapter.owner != owner:
             raise ValueError("Kapitel nicht gefunden.")
         return chapter
-
-    def _release_pin(self, chapter: _Chapter) -> None:
-        chapter_id = chapter.chapter_id
-        count = self._pins.get(chapter_id, 0)
-        if count <= 0:
-            return
-        count -= 1
-        if count > 0:
-            self._pins[chapter_id] = count
-            return
-        self._pins.pop(chapter_id, None)
-        if chapter.deleted and not self._closed:
-            _rmtree(chapter.dir)
-
-    def _manifest_data(self, chapter: _Chapter) -> dict:
-        return {
-            "version": MANIFEST_VERSION,
-            "chapter_id": chapter.chapter_id,
-            "owner_hash": hashlib.sha256(chapter.owner.encode("utf-8")).hexdigest(),
-            "state": chapter.state,
-            "identity": copy.deepcopy(chapter.identity),
-            "origin": copy.deepcopy(chapter.origin),
-            "boundaries": list(chapter.boundaries),
-            "starts": list(chapter.starts),
-            "segments": copy.deepcopy(chapter.segments),
-            "backend": chapter.backend,
-        }
-
-    def _write_manifest(self, chapter: _Chapter) -> None:
-        chapter.dir.mkdir(parents=True, exist_ok=True)
-        manifest = chapter.dir / "manifest.json"
-        tmp = chapter.dir / f".manifest.{secrets.token_hex(4)}.tmp"
-        payload = json.dumps(self._manifest_data(chapter), ensure_ascii=False, allow_nan=False)
-        try:
-            with open(tmp, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, manifest)
-        except Exception:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
-
-    def _manifest_expected(self, chapter: _Chapter) -> dict:
-        """Plain comparable manifest view without deep copies (chapter data is immutable once ready)."""
-        return {
-            "version": MANIFEST_VERSION,
-            "chapter_id": chapter.chapter_id,
-            "owner_hash": hashlib.sha256(chapter.owner.encode("utf-8")).hexdigest(),
-            "state": chapter.state,
-            "identity": chapter.identity,
-            "origin": chapter.origin,
-            "boundaries": chapter.boundaries,
-            "starts": chapter.starts,
-            "segments": chapter.segments,
-            "backend": chapter.backend,
-        }
-
-    def _verify_manifest_locked(self, chapter: _Chapter, cancel=None) -> None:
-        _raise_if_cancelled(cancel)
-        if len(chapter.spans) != len(chapter.segments):
-            raise ValueError("Kapitel ist unvollständig: Anzahl spans und Segmente unterscheidet sich.")
-        manifest_path = chapter.dir / "manifest.json"
-        try:
-            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError("Kapitelmanifest fehlt oder ist beschädigt.") from exc
-        _raise_if_cancelled(cancel)
-        expected = self._manifest_expected(chapter)
-        if len(expected.get("segments", [])) != len(chapter.spans):
-            raise ValueError("Kapitelmanifest ist unvollständig.")
-        if not isinstance(raw, dict) or raw != expected:
-            raise ValueError("Kapitelmanifest stimmt nicht mit dem Kapitel überein.")
-
-    def _verify_chapter(self, chapter: _Chapter, cancel=None) -> None:
-        _raise_if_cancelled(cancel)
-        if len(chapter.spans) != len(chapter.segments):
-            raise ValueError("Kapitel ist unvollständig: Anzahl spans und Segmente unterscheidet sich.")
-        for expected_index, segment in enumerate(chapter.segments):
-            if segment.get("index") != expected_index:
-                raise ValueError("Segmentindizes im Manifest sind nicht lückenlos.")
-            _raise_if_cancelled(cancel)
-            self._verify_segment(chapter, segment, cancel=cancel)
-
-    def _verify_segment(self, chapter: _Chapter, segment: dict, cancel=None) -> None:
-        path = chapter.dir / segment["file"]
-        try:
-            size = path.stat().st_size
-        except OSError as exc:
-            raise ValueError("Segmentdatei fehlt oder ist nicht lesbar.") from exc
-        if size != int(segment["bytes"]):
-            raise ValueError("Segmentdatei hat eine unerwartete Größe.")
-        whole = hashlib.sha256()
-        offset = 0
-        try:
-            with open(path, "rb") as handle:
-                for meta in segment["chunks"]:
-                    _raise_if_cancelled(cancel)
-                    chunk_bytes = int(meta["bytes"])
-                    chunk_hash = hashlib.sha256()
-                    remaining = chunk_bytes
-                    while remaining > 0:
-                        _raise_if_cancelled(cancel)
-                        block = handle.read(min(_VERIFY_BLOCK_BYTES, remaining))
-                        if not block:
-                            raise ValueError("Segmentdatei ist unvollständig.")
-                        chunk_hash.update(block)
-                        whole.update(block)
-                        remaining -= len(block)
-                    if chunk_hash.hexdigest() != meta["sha256"]:
-                        raise ValueError("Chunk-Checksumme stimmt nicht.")
-                    offset += chunk_bytes
-        except OSError as exc:
-            raise ValueError("Segmentdatei ist nicht lesbar.") from exc
-        if offset != size:
-            raise ValueError("Segmentdatei hat eine unerwartete Größe.")
-        if whole.hexdigest() != segment["sha256"]:
-            raise ValueError("Segment-Checksumme stimmt nicht.")
-
-    @staticmethod
-    def _read_file_slice(path: Path, offset: int, size: int) -> bytes:
-        try:
-            with open(path, "rb") as handle:
-                handle.seek(offset)
-                data = handle.read(size)
-        except OSError as exc:
-            raise ValueError("Segmentdatei ist nicht lesbar.") from exc
-        if len(data) != size:
-            raise ValueError("Segmentdatei ist unvollständig.")
-        return data
-
-    def _iter_segment_chunks(self, chapter: _Chapter, segment: dict):
-        path = chapter.dir / segment["file"]
-        try:
-            handle = open(path, "rb")
-        except OSError as exc:
-            raise ValueError("Segmentdatei fehlt oder ist nicht lesbar.") from exc
-        try:
-            for meta in segment["chunks"]:
-                with self._lock:
-                    if self._closed:
-                        raise ValueError("ChapterStore wurde beendet.")
-                size = int(meta["bytes"])
-                parts: list[bytes] = []
-                remaining = size
-                while remaining > 0:
-                    block = handle.read(remaining)
-                    if not block:
-                        break
-                    parts.append(block)
-                    remaining -= len(block)
-                if remaining:
-                    raise ValueError("Segmentdatei ist unvollständig.")
-                data = parts[0] if len(parts) == 1 else b"".join(parts)
-                if hashlib.sha256(data).hexdigest() != meta["sha256"]:
-                    raise ValueError("Chunk-Checksumme stimmt nicht.")
-                yield data, int(meta["rate"])
-        finally:
-            try:
-                handle.close()
-            except OSError:
-                pass

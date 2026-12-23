@@ -13,6 +13,7 @@ const {
   nextVoiceForLanguage,
   translateMessage,
   translateVerifyMessage,
+  errorBannerView,
   nextStateVersion,
   retryFinish,
   pollDelay,
@@ -24,6 +25,8 @@ const {
   shouldSendFinish,
   modelDetailSignature,
   editedVoiceSpeedTarget,
+  modelListSignature,
+  voicesSignature,
   cpToUtf16,
   utf16ToCp,
   normalizeNewlines,
@@ -31,31 +34,17 @@ const {
   selectionSuffix,
   makeChapterSession,
   makeRequestId,
-  isChapterCompatibleResponse,
   modelCleanupState,
   preparedFileName,
   parsePauseMillis,
   parsePauses,
-  pausesAreZero,
   serializePauseSettings,
   parseStoredPauseSettings,
   generationCapabilitiesFor,
   visibleAdvancedControls,
   validateGeneration,
-  canonicalGeneration,
   startupPlan,
   scheduleGap,
-  shouldOfferPreparation,
-  estimateRemainingSeconds,
-  chapterMatchesRequest,
-  chapterSnapshot,
-  chapterUsable,
-  findChapterSegment,
-  cursorChapterOffset,
-  findChapterForCursor,
-  chapterMetaRange,
-  normalizePronunciation,
-  staleChapterSnapshotIds,
 } = require("../app/web/static/helpers.js");
 
 function pcmBase64(int16Values) {
@@ -262,6 +251,10 @@ test("translateMessage translates German validation errors and leaves German mod
   assert.equal(translateMessage("Für OmniVoice ist das Transkript der Referenzaufnahme erforderlich (der genaue gesprochene Text der Audiodatei).", "en"),
     "For OmniVoice the transcript of the reference recording is required (the exact spoken text of the audio file).");
   assert.equal(translateMessage("Ungültiges Sprechtempo.", "en"), "Invalid speaking speed.");
+assert.equal(translateMessage("Der Text ist zu lang (höchstens 200.000 Zeichen).", "en"),
+  "The text is too long (max. 200,000 characters).");
+assert.equal(translateMessage("Die Audiodatei ist zu lang (höchstens 2 Stunden).", "en"),
+  "The audio file is too long (max. 2 hours).");
   // German UI keeps the original text.
   assert.equal(translateMessage("Die Referenzaufnahme ist zu kurz (mindestens 1 Sekunde nötig).", "de"),
     "Die Referenzaufnahme ist zu kurz (mindestens 1 Sekunde nötig).");
@@ -791,18 +784,6 @@ test("makeRequestId returns distinct 32-hex ids from crypto.getRandomValues", ()
   for (const id of ids) assert.match(id, /^[0-9a-f]{32}$/);
 });
 
-test("isChapterCompatibleResponse accepts only an explicit compatible true", () => {
-  assert.equal(isChapterCompatibleResponse({ ok: true, compatible: true }), true);
-  assert.equal(isChapterCompatibleResponse({ compatible: true }), true);
-  assert.equal(isChapterCompatibleResponse({ compatible: false }), false);
-  assert.equal(isChapterCompatibleResponse({ compatible: "true" }), false);
-  assert.equal(isChapterCompatibleResponse({ compatible: 1 }), false);
-  assert.equal(isChapterCompatibleResponse({ ok: true }), false);
-  assert.equal(isChapterCompatibleResponse(null), false);
-  assert.equal(isChapterCompatibleResponse(undefined), false);
-  assert.equal(isChapterCompatibleResponse(true), false);
-});
-
 test("modelCleanupState shows cleanup for installed models and leftover partial downloads only", () => {
   assert.deepEqual(modelCleanupState({ installed: true, have: 100, part_files: 0 }),
     { visible: true, partial: false, installed: true, have: 100, partFiles: 0 });
@@ -846,10 +827,6 @@ test("pause parsing validates integers, missing fields, unknown keys and range",
   assert.equal(parsePauses({ sentence: 10001 }), null);
   assert.equal(parsePauses({ sentence: NaN }), null);
   assert.equal(parsePauses({ sentence: Infinity }), null);
-  assert.equal(pausesAreZero({ sentence: 0, line: 0, paragraph: 0 }), true);
-  assert.equal(pausesAreZero({}), true);
-  assert.equal(pausesAreZero({ line: 1 }), false);
-  assert.equal(pausesAreZero({ bad: 1 }), false);
 });
 
 test("pause preferences round-trip with version 1 and reject stale or corrupt storage", () => {
@@ -893,11 +870,7 @@ test("generation capabilities expose only verified controls and validate seeds",
   assert.equal(validateGeneration(null, caps).ok, true);
 });
 
-test("canonicalGeneration produces stable identities and generationCapabilitiesFor reads the model map", () => {
-  assert.equal(canonicalGeneration({ seed: 7 }), '{"seed":7}');
-  assert.equal(canonicalGeneration({ seed: 7 }), canonicalGeneration({ seed: 7, extra: undefined }));
-  assert.equal(canonicalGeneration(null), "{}");
-  assert.equal(canonicalGeneration({ a: 1, b: 2 }), canonicalGeneration({ b: 2, a: 1 }));
+test("generationCapabilitiesFor reads the model map", () => {
   const snap = { generation_capabilities: { modelA: { seed: { min: 0, max: 9 } }, modelB: {} } };
   assert.deepEqual(generationCapabilitiesFor(snap, "modelA"), { seed: { min: 0, max: 9 } });
   assert.deepEqual(generationCapabilitiesFor(snap, "modelB"), {});
@@ -945,153 +918,6 @@ test("scheduleGap reports real shortfalls including the scheduling margin but no
   assert.equal(scheduleGap(10, NaN), 0);
   assert.equal(scheduleGap(NaN, 10), 0);
   assert.equal(scheduleGap(10, 10.0005), 0);
-  assert.equal(shouldOfferPreparation(0), false);
-  assert.equal(shouldOfferPreparation(1), false);
-  assert.equal(shouldOfferPreparation(2), true);
-  assert.equal(shouldOfferPreparation(3), true);
-  assert.equal(shouldOfferPreparation(NaN), false);
-});
-
-test("estimateRemainingSeconds extrapolates from processed code points", () => {
-  assert.equal(estimateRemainingSeconds({ totalChars: 100, processedChars: 40, elapsedSeconds: 20 }), 30);
-  assert.equal(estimateRemainingSeconds({ totalChars: 100, processedChars: 100, elapsedSeconds: 20 }), 0);
-  assert.equal(estimateRemainingSeconds({ totalChars: 100, processedChars: 0, elapsedSeconds: 20 }), null);
-  assert.equal(estimateRemainingSeconds({ totalChars: 0, processedChars: 10, elapsedSeconds: 20 }), null);
-  assert.equal(estimateRemainingSeconds({ totalChars: 100, processedChars: 10, elapsedSeconds: -1 }), null);
-  assert.equal(estimateRemainingSeconds(null), null);
-});
-
-test("chapter identity matches text, model, voice, language, instruction and canonical generation", () => {
-  const request = {
-    full: "  Echo. Echo.  ",
-    trimmed: "Echo. Echo.",
-    origin: 2,
-    model_id: "model-a",
-    voice_id: "voice-a",
-    instruct: " warm ",
-    language: "de",
-    generation: { seed: 7 },
-  };
-  const snapshot = chapterSnapshot("c1", request, 4);
-  assert.equal(snapshot.chapter_id, "c1");
-  assert.equal(snapshot.order, 4);
-  assert.equal(snapshot.instruct, "warm");
-  assert.equal(snapshot.origin, 2);
-  assert.notEqual(snapshot.generation, request.generation);
-  assert.equal(chapterMatchesRequest(snapshot, request), true);
-  assert.equal(chapterMatchesRequest(snapshot, { ...request, instruct: "warm" }), true);
-  assert.equal(chapterMatchesRequest(snapshot, { ...request, voice_id: "voice-b" }), false);
-  assert.equal(chapterMatchesRequest(snapshot, { ...request, model_id: "model-b" }), false);
-  assert.equal(chapterMatchesRequest(snapshot, { ...request, full: "Other" }), false);
-  assert.equal(chapterMatchesRequest(snapshot, { ...request, trimmed: "Echo." }), false);
-  assert.equal(chapterMatchesRequest(snapshot, { ...request, origin: 0 }), false);
-  assert.equal(chapterMatchesRequest(snapshot, { ...request, language: "en" }), false);
-  assert.equal(chapterMatchesRequest(snapshot, { ...request, instruct: "other" }), false);
-  assert.equal(chapterMatchesRequest(snapshot, { ...request, generation: { seed: 8 } }), false);
-  assert.equal(chapterMatchesRequest(snapshot, { ...request, generation: {} }), false);
-  assert.equal(chapterMatchesRequest(snapshot, null), false);
-  assert.equal(chapterMatchesRequest(null, request), false);
-});
-
-test("chapterUsable and findChapterSegment require committed audio and exact boundaries", () => {
-  assert.equal(chapterUsable({ chapter_id: "c1", state: "ready", segments: 2 }), true);
-  assert.equal(chapterUsable({ chapter_id: "c1", state: "ready", segments: 0 }), false);
-  assert.equal(chapterUsable({ chapter_id: "c1", state: "rendering", segments: 1 }), false);
-  assert.equal(chapterUsable({ chapter_id: "c1", state: "rendering", segments: 0 }), false);
-  assert.equal(chapterUsable({ chapter_id: "c1", state: "queued", segments: 5 }), false);
-  assert.equal(chapterUsable({ chapter_id: "c1", state: "failed", segments: 5 }), false);
-  assert.equal(chapterUsable({ chapter_id: "c1", state: "cancelled", segments: 5 }), false);
-  assert.equal(chapterUsable({ state: "ready" }), false);
-  assert.equal(chapterUsable(null), false);
-
-  assert.equal(findChapterSegment([0, 5, 10], 0), 0);
-  assert.equal(findChapterSegment([0, 5, 10], 5), 1);
-  assert.equal(findChapterSegment([0, 5, 10], 10), 2);
-  assert.equal(findChapterSegment([0, 5, 10], 6), -1);
-  assert.equal(findChapterSegment([0, 5, 10], -1), -1);
-  assert.equal(findChapterSegment([0, 5, 10], 1.5), -1);
-  assert.equal(findChapterSegment(null, 0), -1);
-});
-
-test("cursorChapterOffset maps a UTF-16 cursor to code points relative to the trimmed text", () => {
-  const full = "  😀 Intro. Echo.  ";
-  const suffix = selectionSuffix(full, 0);
-  const snapshot = chapterSnapshot("c1", {
-    full, trimmed: suffix.text, origin: suffix.base,
-    model_id: "m", voice_id: "v", instruct: "", language: "en", generation: {},
-  }, 1);
-  assert.equal(snapshot.trimmed, "😀 Intro. Echo.");
-  assert.equal(snapshot.origin, 2);
-  const echoUtf16 = full.indexOf("Echo.");
-  assert.equal(cursorChapterOffset(snapshot, full, echoUtf16), 9);
-  assert.equal(cursorChapterOffset(snapshot, full, suffix.base), 0);
-  assert.equal(cursorChapterOffset(snapshot, full, 0), null);
-  assert.equal(cursorChapterOffset(snapshot, full, full.length), null);
-  assert.equal(cursorChapterOffset(snapshot, "changed", echoUtf16), null);
-  assert.equal(cursorChapterOffset(null, full, echoUtf16), null);
-});
-
-test("findChapterForCursor binds exact text, voice, model, generation and verified starts", () => {
-  const full = "Echo. Echo.";
-  const suffix = selectionSuffix(full, 0);
-  const request = {
-    full, trimmed: suffix.text, origin: suffix.base,
-    model_id: "m1", voice_id: "v1", instruct: "", language: "en", generation: { seed: 7 },
-  };
-  const snapshot = chapterSnapshot("c1", request, 1);
-  const chapters = [{ chapter_id: "c1", state: "ready", segments: 2, starts: [0, 6] }];
-  const second = full.indexOf("Echo.", 1);
-  const cpSecond = utf16ToCp(full, second);
-  const hit = findChapterForCursor({ chapters, snapshots: [snapshot], request, cursorCp: cpSecond });
-  assert.ok(hit);
-  assert.equal(hit.chapter_id, "c1");
-  assert.equal(hit.segment_index, 1);
-  assert.equal(hit.snapshot, snapshot);
-  // Mid-segment positions never guess a sample offset.
-  assert.equal(findChapterForCursor({ chapters, snapshots: [snapshot], request, cursorCp: cpSecond + 2 }), null);
-  assert.equal(findChapterForCursor({ chapters, snapshots: [snapshot], request, cursorCp: 3 }), null);
-  // Stale takes (text/model/voice/generation) are not reused automatically.
-  assert.equal(findChapterForCursor({ chapters, snapshots: [snapshot], request: { ...request, model_id: "m2" }, cursorCp: cpSecond }), null);
-  assert.equal(findChapterForCursor({ chapters, snapshots: [snapshot], request: { ...request, voice_id: "v2" }, cursorCp: cpSecond }), null);
-  assert.equal(findChapterForCursor({ chapters, snapshots: [snapshot], request: { ...request, generation: { seed: 8 } }, cursorCp: cpSecond }), null);
-  assert.equal(findChapterForCursor({ chapters, snapshots: [snapshot], request: { ...request, full: "Echo! Echo.", trimmed: "Echo! Echo." }, cursorCp: cpSecond }), null);
-  // Queued/rendering/failed chapters are not usable for automatic replay; only a ready take is.
-  assert.equal(findChapterForCursor({
-    chapters: [{ ...chapters[0], state: "queued" }], snapshots: [snapshot], request, cursorCp: cpSecond,
-  }), null);
-  assert.equal(findChapterForCursor({
-    chapters: [{ ...chapters[0], state: "rendering", segments: 2 }], snapshots: [snapshot], request, cursorCp: cpSecond,
-  }), null);
-  assert.equal(findChapterForCursor({
-    chapters: [{ ...chapters[0], state: "failed", segments: 2 }], snapshots: [snapshot], request, cursorCp: cpSecond,
-  }), null);
-  assert.equal(findChapterForCursor({
-    chapters: [{ ...chapters[0], state: "ready", segments: 1, starts: [0] }], snapshots: [snapshot], request, cursorCp: cpSecond,
-  }), null);
-  // Latest matching take wins when several exist.
-  const older = chapterSnapshot("c-old", request, 1);
-  const newer = chapterSnapshot("c-new", request, 2);
-  const both = findChapterForCursor({
-    chapters: [{ chapter_id: "c-old", state: "ready", segments: 2, starts: [0, 6] },
-      { chapter_id: "c-new", state: "ready", segments: 2, starts: [0, 6] }],
-    snapshots: [older, newer], request, cursorCp: cpSecond,
-  });
-  assert.equal(both.chapter_id, "c-new");
-});
-
-test("chapterMetaRange maps whole-prepared-text code-point spans from the snapshot origin", () => {
-  const full = "  😀 Intro. Echo.  ";
-  const suffix = selectionSuffix(full, 0);
-  const snapshot = chapterSnapshot("c1", {
-    full, trimmed: suffix.text, origin: suffix.base,
-    model_id: "m", voice_id: "v", instruct: "", language: "en", generation: {},
-  }, 1);
-  // "Echo." is code points 9..14 relative to the prepared trimmed text, also for segment_index > 0.
-  const range = chapterMetaRange(snapshot, { index: 1, start: 9, end: 14, text: "Echo." });
-  assert.deepEqual(range, { start: 12, end: 17 });
-  assert.equal(full.slice(range.start, range.end), "Echo.");
-  assert.equal(chapterMetaRange(snapshot, { index: 2, start: 0, end: 5, silence: true }), null);
-  assert.equal(chapterMetaRange(null, { start: 0, end: 5 }), null);
 });
 
 test("translateMessage covers new chapter, pause and generation validation messages", () => {
@@ -1120,110 +946,6 @@ test("translateMessage covers new chapter, pause and generation validation messa
   assert.equal(translateMessage("Ungültiger last_seq.", "en"), "Invalid last_seq.");
   // German mode stays untouched.
   assert.equal(translateMessage("Unbekanntes Kapitel.", "de"), "Unbekanntes Kapitel.");
-});
-
-test("normalizePronunciation keeps effective dictionary rules in compile order", () => {
-  const entries = [
-    { id: "pron-b", word: "KI", replacement: "K I", case_sensitive: false },
-    { id: "pron-a", word: "SQL", replacement: "Sequel", case_sensitive: true },
-    { id: "pron-c", word: "  ", replacement: "ignored" },
-    { id: "pron-d", word: "KI", replacement: "Künstliche Intelligenz", case_sensitive: false },
-  ];
-  const normalized = normalizePronunciation(entries);
-  assert.deepEqual(normalized, [
-    { word: "SQL", replacement: "Sequel", case_sensitive: true },
-    { word: "KI", replacement: "K I", case_sensitive: false },
-    { word: "KI", replacement: "Künstliche Intelligenz", case_sensitive: false },
-  ]);
-  // Entry IDs do not matter; equal-length rule order is stable and matters.
-  assert.deepEqual(normalizePronunciation([
-    { id: "other-id", word: "SQL", replacement: "Sequel", case_sensitive: true },
-    { id: "x", word: "KI", replacement: "K I", case_sensitive: false },
-    { id: "y", word: "KI", replacement: "Künstliche Intelligenz", case_sensitive: false },
-  ]), normalized);
-  assert.notDeepEqual(normalizePronunciation([
-    { word: "KI", replacement: "Künstliche Intelligenz", case_sensitive: false },
-    { word: "KI", replacement: "K I", case_sensitive: false },
-    { word: "SQL", replacement: "Sequel", case_sensitive: true },
-  ]), normalized);
-  assert.deepEqual(normalizePronunciation(null), []);
-});
-
-test("chapter identity includes the pronunciation dictionary snapshot", () => {
-  const dictionaryA = [
-    { id: "pron-1", word: "SQL", replacement: "Sequel", case_sensitive: false },
-    { id: "pron-2", word: "Dr.", replacement: "Doktor", case_sensitive: true },
-  ];
-  const request = {
-    full: "SQL von Dr. Meyer.",
-    trimmed: "SQL von Dr. Meyer.",
-    origin: 0,
-    model_id: "m1",
-    voice_id: "v1",
-    instruct: "",
-    language: "de",
-    generation: {},
-    pronunciation: dictionaryA,
-  };
-  const snapshot = chapterSnapshot("c1", request, 1);
-  assert.equal(chapterMatchesRequest(snapshot, request), true);
-  // Same rules and effective order with fresh entry IDs still match.
-  assert.equal(chapterMatchesRequest(snapshot, {
-    ...request,
-    pronunciation: [{ id: "new-a", word: "SQL", replacement: "Sequel", case_sensitive: false },
-      { id: "new-b", word: "Dr.", replacement: "Doktor", case_sensitive: true }],
-  }), true);
-  // Changing a replacement, case sensitivity, adding or removing a rule invalidates the take.
-  assert.equal(chapterMatchesRequest(snapshot, {
-    ...request,
-    pronunciation: [{ ...dictionaryA[0], replacement: "Ess Cue Ell" }, dictionaryA[1]],
-  }), false);
-  assert.equal(chapterMatchesRequest(snapshot, {
-    ...request,
-    pronunciation: [{ ...dictionaryA[0], case_sensitive: true }, dictionaryA[1]],
-  }), false);
-  assert.equal(chapterMatchesRequest(snapshot, { ...request, pronunciation: [dictionaryA[0]] }), false);
-  assert.equal(chapterMatchesRequest(snapshot, {
-    ...request,
-    pronunciation: [...dictionaryA, { id: "pron-3", word: "Meyer", replacement: "Maier", case_sensitive: true }],
-  }), false);
-  assert.equal(chapterMatchesRequest(snapshot, { ...request, pronunciation: [] }), false);
-  // The snapshot stores its own copy of the dictionary rules.
-  dictionaryA[0].replacement = "Mutated later";
-  assert.equal(snapshot.pronunciation[0].replacement, "Sequel");
-  assert.equal(snapshot.pronunciation[1].replacement, "Doktor");
-});
-
-test("staleChapterSnapshotIds releases evicted, cancelled and failed texts but keeps prepare races", () => {
-  const snapshots = [
-    { chapter_id: "evicted-old", full: "a", order: 1 },
-    { chapter_id: "evicted-new", full: "b", order: 5 },
-    { chapter_id: "cancelled", full: "c", order: 2 },
-    { chapter_id: "failed", full: "d", order: 3 },
-    { chapter_id: "ready", full: "e", order: 4 },
-    { chapter_id: "rendering", full: "f", order: 6 },
-    { chapter_id: "queued", full: "g", order: 7 },
-  ];
-  const chapters = [
-    { chapter_id: "cancelled", state: "cancelled", segments: 0 },
-    { chapter_id: "failed", state: "failed", segments: 0 },
-    { chapter_id: "ready", state: "ready", segments: 2 },
-    { chapter_id: "rendering", state: "rendering", segments: 0 },
-    { chapter_id: "queued", state: "queued", segments: 0 },
-  ];
-  // A refresh that started at order 4: old missing snapshot is evicted, order 5 prepare raced it.
-  assert.deepEqual(
-    staleChapterSnapshotIds(snapshots, chapters, 4).sort(),
-    ["cancelled", "evicted-old", "failed"],
-  );
-  // When the refresh started after order 5, the evicted chapter is also released.
-  assert.deepEqual(
-    staleChapterSnapshotIds(snapshots, chapters, 5).sort(),
-    ["cancelled", "evicted-new", "evicted-old", "failed"],
-  );
-  assert.deepEqual(staleChapterSnapshotIds([], chapters, 0), []);
-  assert.deepEqual(staleChapterSnapshotIds(snapshots, [], Infinity).sort(),
-    ["cancelled", "evicted-new", "evicted-old", "failed", "queued", "ready", "rendering"]);
 });
 
 test("static UI exposes icon transport and files tab without audiobook or playback-mode remnants", () => {
@@ -1463,9 +1185,19 @@ test("static UI exposes icon transport and files tab without audiobook or playba
   // Prepared WAVs already contain speed and pauses; the Files player must not re-scale them.
   assert.equal(app.includes("playbackRate"), false, "app.js must not set playbackRate");
   const playFileBody = app.slice(app.indexOf("async function playFile("), app.indexOf("async function downloadFile("));
-  assert.ok(playFileBody.includes("/api/files/audio") || playFileBody.includes("fetchFileBlob"));
+  assert.ok(playFileBody.includes("/api/files/audio") || playFileBody.includes("fileAudioUrl"));
+  assert.equal(playFileBody.includes("response.blob"), false, "playFile must stream via server URL, not blob");
+  assert.equal(playFileBody.includes("createObjectURL"), false, "playFile must not create a blob URL");
+  assert.ok(playFileBody.includes("audio.src = url"), "playFile must point the audio element at the server URL");
   assert.equal(/playbackRate|preservesPitch|pauses_ms|settings\.speed/.test(playFileBody), false,
     "playFile must play the stored WAV without speed/pause re-application");
+  const downloadFileBody = app.slice(app.indexOf("async function downloadFile("), app.indexOf("async function deleteFile("));
+  assert.ok(downloadFileBody.includes("fileAudioUrl") || downloadFileBody.includes("/api/files/audio"));
+  assert.equal(downloadFileBody.includes("createObjectURL"), false, "download must not create a blob URL");
+  assert.ok(downloadFileBody.includes("download=1") || downloadFileBody.includes("fileAudioUrl(file.id, true)"),
+    "download must request download=1");
+  assert.ok(app.includes("fileAudioUrl") && app.includes("token=${encodeURIComponent(TOKEN)}"),
+    "file audio URLs must carry the app token as query parameter");
   assert.ok(playFileBody.includes("audio.volume") || playFileBody.includes("filePlayer.volume"),
     "playFile must apply the file player volume");
   assert.ok(playFileBody.includes("renderFilePlayer"), "playFile must update the player bar");
@@ -1474,6 +1206,27 @@ test("static UI exposes icon transport and files tab without audiobook or playba
     "renderFilePlayer must sync fileSeek from playback time");
   assert.equal(renderFilePlayerBody.includes("document.activeElement !== seek"), false,
     "renderFilePlayer must sync fileSeek even while it is focused");
+  // File playback stops Read TTS first, Quit/pagehide stop file audio, dragging is guarded,
+  // and blocked browser storage must not break server-mode login.
+  assert.ok(playFileBody.includes("stopLocalPlayback") && /stopOwnedStarts|\/api\/stop/.test(playFileBody),
+    "playFile must stop local TTS and ask the server to stop");
+  const shutdownBody = app.slice(
+    app.indexOf('$("shutdownBtn").addEventListener'),
+    app.indexOf('document.addEventListener("keydown"', app.indexOf('$("shutdownBtn").addEventListener')),
+  );
+  assert.ok(shutdownBody.includes("stopFilePlayback()"), "Quit must stop file playback");
+  assert.ok(renderFilePlayerBody.includes("filePlayer.dragging")
+    && app.includes('fileSeek.addEventListener("pointerdown"')
+    && app.includes('window.addEventListener("pointerup"'),
+    "fileSeek must skip time updates only while dragging");
+  assert.ok(/handleAuthExpired\(\)\s*\{\s*TOKEN = "";\s*try \{ localStorage\.removeItem/.test(app),
+    "handleAuthExpired must tolerate blocked storage");
+  const authSubmit = app.slice(
+    app.indexOf('$("authForm").addEventListener'),
+    app.indexOf("// ---------- polling ----------"),
+  );
+  assert.ok(/try \{ localStorage\.setItem\(TOKEN_KEY, TOKEN\); \} catch/.test(authSubmit),
+    "login must tolerate blocked storage");
 });
 
 test("preparedFileName prefers server filename and falls back to safe title or id", () => {
@@ -1486,4 +1239,244 @@ test("preparedFileName prefers server filename and falls back to safe title or i
   assert.equal(preparedFileName({ filename: 'bad"name\r\n.wav' }), "bad_name_.wav");
   assert.equal(preparedFileName({ filename: "../evil.wav" }), ".._evil.wav");
   assert.equal(preparedFileName(null), "audio.wav");
+});
+
+test("errorBannerView keeps local errors visible over server errors until dismissed", () => {
+  assert.deepEqual(errorBannerView("local boom", "", ""),
+    { visible: true, message: "local boom", source: "local" });
+  assert.deepEqual(errorBannerView("local boom", "server boom", ""),
+    { visible: true, message: "local boom", source: "local" });
+  assert.deepEqual(errorBannerView("", "server boom", ""),
+    { visible: true, message: "server boom", source: "server" });
+  assert.deepEqual(errorBannerView("", "server boom", "server boom"),
+    { visible: false, message: "", source: "" });
+  assert.deepEqual(errorBannerView("", "server changed", "server boom"),
+    { visible: true, message: "server changed", source: "server" });
+  assert.deepEqual(errorBannerView("", "", ""), { visible: false, message: "", source: "" });
+  assert.deepEqual(errorBannerView(null, undefined, null), { visible: false, message: "", source: "" });
+});
+
+test("static UI separates local errors from snapshot errors and clears them on success", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const app = fs.readFileSync(path.join(__dirname, "..", "app", "web", "static", "app.js"), "utf8");
+
+  assert.ok(app.includes("localError: \"\""));
+  assert.ok(app.includes("errorBannerView(ui.localError, serverError, ui.dismissedError)"));
+  const showStart = app.indexOf("function showError(message)");
+  const showBody = app.slice(showStart, app.indexOf("function hideError()", showStart));
+  assert.ok(showBody.includes("ui.localError = String(message)"));
+  assert.ok(showBody.includes("renderErrorBanner()"));
+  const applyStart = app.indexOf("function applySnapshot(snap)");
+  const applyBody = app.slice(applyStart, app.indexOf("function translateStatus(", applyStart));
+  assert.ok(applyBody.includes("renderErrorBanner()"));
+  const actionStart = app.indexOf("async function action(path, body = {})");
+  const actionBody = app.slice(actionStart, app.indexOf("// ---------- owned starts", actionStart));
+  assert.ok(actionBody.includes('ui.localError = ""'));
+  assert.ok(actionBody.indexOf('ui.localError = ""') < actionBody.indexOf("await refreshState()"));
+  // showError followed by refreshState keeps the local error visible.
+  assert.ok(actionBody.indexOf("showError(err.message)") < actionBody.indexOf("await refreshState()", actionBody.indexOf("showError(err.message)")));
+});
+
+test("static UI lazy-loads the pronunciation dictionary from /api/pronunciation", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const app = fs.readFileSync(path.join(__dirname, "..", "app", "web", "static", "app.js"), "utf8");
+
+  assert.ok(app.includes('"pron.loading": "Loading entries …"'));
+  assert.ok(app.includes('"pron.loading": "Einträge werden geladen …"'));
+  const loadStart = app.indexOf("async function loadPronunciation()");
+  const applyResStart = app.indexOf("function applyPronunciationResult(result)");
+  const renderStart = app.indexOf("function renderPronunciation(snap)");
+  const cloneRenderStart = app.indexOf("function renderCloneList(", renderStart);
+  assert.ok(loadStart > 0 && applyResStart > loadStart && renderStart > applyResStart && cloneRenderStart > renderStart);
+  const loadBody = app.slice(loadStart, applyResStart);
+  assert.ok(loadBody.includes('api("/api/pronunciation")'));
+  assert.ok(loadBody.includes("ui.pronEntries = Array.isArray(result && result.pronunciation)"));
+  assert.ok(loadBody.includes("ui.pronLoaded = true"));
+  const loadCatchStart = loadBody.indexOf("} catch (err) {");
+  assert.ok(loadCatchStart > 0, "loadPronunciation must keep its error path");
+  const loadCatch = loadBody.slice(loadCatchStart);
+  assert.ok(loadCatch.includes("ui.pronLoaded = false"));
+  assert.ok(loadCatch.includes("ui.pronLoadFailed = true"));
+  assert.equal(loadCatch.includes("ui.pronLoaded = true"), false);
+  assert.ok(loadBody.includes("handleAuthExpired()") && loadBody.includes("showError("));
+  const applyResBody = app.slice(applyResStart, renderStart);
+  assert.ok(applyResBody.includes("ui.pronEntries = result.pronunciation"));
+  assert.ok(applyResBody.includes("ui.pronLoaded = true"));
+  assert.ok(applyResBody.includes("loadPronunciation()"));
+  const renderBody = app.slice(renderStart, cloneRenderStart);
+  assert.ok(renderBody.includes("ui.pronEntries"));
+  assert.equal(renderBody.includes("snap.pronunciation"), false);
+  assert.ok(renderBody.includes("ui.pronLoaded"));
+  assert.ok(renderBody.includes("importBtn.disabled = !ui.pronLoaded || ui.pronLoading"),
+    "import button must stay disabled until the dictionary loaded successfully");
+  assert.ok(renderBody.includes("ui.pronLoading") && renderBody.includes("ui.pronLoadFailed"),
+    "renderPronunciation signature must track loading and failure state");
+  // No snapshot-carried pronunciation list remains in the UI.
+  assert.equal(/snap\.pronunciation|ui\.snapshot\.pronunciation/.test(app), false);
+  // Actions apply the returned list (or reload) for delete, add and import.
+  assert.equal((app.match(/applyPronunciationResult\(result\);/g) || []).length, 3);
+  const switchStart = app.indexOf("function switchTab(tab)");
+  const switchBody = app.slice(switchStart, app.indexOf("function setUiLanguage(", switchStart));
+  assert.ok(switchBody.includes('tab === "pronunciation"') && switchBody.includes("loadPronunciation()"));
+  const applyStart = app.indexOf("function applySnapshot(snap)");
+  const applyBody = app.slice(applyStart, app.indexOf("function translateStatus(", applyStart));
+  assert.ok(applyBody.includes('ui.tab === "pronunciation"') && applyBody.includes("loadPronunciation()"));
+  assert.ok(applyBody.includes("!ui.pronLoaded && !ui.pronLoading && !ui.pronLoadFailed"));
+  const pronImportStart = app.indexOf('$("pronImportFile").addEventListener("change"');
+  const pronImportBody = app.slice(pronImportStart, app.indexOf("// ---------- language / voice / instruct inputs ----------", pronImportStart));
+  assert.ok(pronImportBody.includes("(ui.pronEntries || []).length"));
+  // The import starts disabled and is guarded even if a change event arrives early.
+  assert.ok(app.includes("pronImportBtn.disabled = true"));
+  assert.ok(pronImportBody.includes("!ui.pronLoaded || ui.pronLoading"));
+  assert.ok(pronImportBody.indexOf("!ui.pronLoaded || ui.pronLoading") < pronImportBody.indexOf("/api/pronunciation/import"));
+  assert.ok(app.includes('"pron.notLoaded"') && app.includes('"pron.loadFailed"'));
+});
+
+test("static UI enforces text limits and JSON import size caps before requests", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const dir = path.join(__dirname, "..", "app", "web", "static");
+  const app = fs.readFileSync(path.join(dir, "app.js"), "utf8");
+  const helpers = fs.readFileSync(path.join(dir, "helpers.js"), "utf8");
+
+  // Read and Render reject text over the documented 200,000-character limit before the API call.
+  assert.ok(app.includes("const MAX_TEXT_CHARS = 200000;"));
+  assert.ok(app.includes('const TEXT_TOO_LONG_MESSAGE = "Der Text ist zu lang (höchstens 200.000 Zeichen).";'));
+  const speakTextStart = app.indexOf("async function speakText(");
+  const onSpeakStart = app.indexOf("async function onSpeak()");
+  const speakTextBody = app.slice(speakTextStart, onSpeakStart);
+  assert.ok(speakTextBody.includes('String(text ?? "").length > MAX_TEXT_CHARS'));
+  assert.ok(speakTextBody.indexOf("MAX_TEXT_CHARS") < speakTextBody.indexOf("/api/speak"));
+  const onSpeakBody = app.slice(onSpeakStart, app.indexOf("async function playPronunciation", onSpeakStart));
+  assert.ok(onSpeakBody.includes("suffix.text.length > MAX_TEXT_CHARS"));
+  assert.ok(onSpeakBody.indexOf("MAX_TEXT_CHARS") < onSpeakBody.indexOf("speakText("));
+  const prepareStart = app.indexOf("async function prepareChapter(");
+  const onPrepareStart = app.indexOf("async function onPrepareChapter()");
+  const prepareBody = app.slice(prepareStart, onPrepareStart);
+  assert.ok(prepareBody.includes("suffix.text.length > MAX_TEXT_CHARS"));
+  assert.ok(prepareBody.indexOf("MAX_TEXT_CHARS") < prepareBody.indexOf("/api/prepare"));
+  const onPrepareBody = app.slice(onPrepareStart, app.indexOf("// ---------- persistent prepared files ----------", onPrepareStart));
+  assert.ok(onPrepareBody.includes("full.length > MAX_TEXT_CHARS || suffix.text.length > MAX_TEXT_CHARS"));
+  assert.ok(onPrepareBody.indexOf("MAX_TEXT_CHARS") < onPrepareBody.indexOf("prepareChapter(suffix)"));
+  // Preview uses the same speakText guard; pronunciation preview texts stay far below the limit.
+  assert.ok(onSpeakBody.includes('selectionSuffix(full, startIndex) || selectionSuffix(full, 0)'));
+
+  // Import dialogs reject oversized files before file.text() reads them into memory.
+  assert.ok(app.includes("const MAX_IMPORT_BYTES = 25 * 1024 * 1024;"));
+  assert.ok(app.includes("const MAX_CLONE_IMPORT_BYTES = 35 * 1024 * 1024;"));
+  assert.ok(app.includes('"import.tooLarge": "The file is too large (max. 25 MB)."'));
+  assert.ok(app.includes('"import.tooLarge": "Die Datei ist zu groß (höchstens 25 MB)."'));
+  assert.ok(app.includes('"clone.importTooLarge": "The clone export file is too large (max. 35 MB)."'));
+  assert.ok(app.includes('"clone.importTooLarge": "Die Exportdatei der Stimmklone ist zu groß (höchstens 35 MB)."'));
+  const cloneImportStart = app.indexOf("async function importCloneFile(");
+  const cloneImportBody = app.slice(cloneImportStart, app.indexOf("async function updateDesignSpeed(", cloneImportStart));
+  assert.ok(cloneImportBody.includes("file.size > MAX_CLONE_IMPORT_BYTES"));
+  assert.ok(cloneImportBody.indexOf("file.size > MAX_CLONE_IMPORT_BYTES") < cloneImportBody.indexOf("await file.text()"));
+  const pronImportStart = app.indexOf('$("pronImportFile").addEventListener("change"');
+  const pronImportBody = app.slice(pronImportStart, app.indexOf("// ---------- language / voice / instruct inputs ----------", pronImportStart));
+  assert.ok(pronImportBody.includes("file.size > MAX_IMPORT_BYTES"));
+  assert.ok(pronImportBody.indexOf("file.size > MAX_IMPORT_BYTES") < pronImportBody.indexOf("await file.text()"));
+  assert.ok(pronImportBody.indexOf('input.value = ""') < pronImportBody.indexOf("file.size > MAX_IMPORT_BYTES"));
+
+  // Dead chapter replay helpers and exports stay removed.
+  for (const dead of ["isChapterCompatibleResponse", "normalizePronunciation", "staleChapterSnapshotIds",
+    "chapterRequestKey", "chapterMatchesRequest", "chapterSnapshot", "chapterUsable", "findChapterSegment",
+    "cursorChapterOffset", "findChapterForCursor", "chapterMetaRange", "canonicalGeneration",
+    "pausesAreZero", "shouldOfferPreparation", "estimateRemainingSeconds"]) {
+    assert.equal(helpers.includes(dead), false, `helpers.js still contains ${dead}`);
+    assert.equal(app.includes(dead), false, `app.js still references ${dead}`);
+  }
+  for (const dead of ["submittedCp", "processedCp", "submittedText"]) {
+    assert.equal(app.includes(dead), false, `app.js still contains dead player field ${dead}`);
+  }
+});
+
+test("modelListSignature ignores download progress fields", () => {
+  const model = { id: "m1", size: 1000, engine: "qwen", installed: false, have: 100, part_files: 1 };
+  const base = modelListSignature([model]);
+  assert.equal(modelListSignature([{ ...model, have: 900, part_files: 3 }]), base);
+  assert.equal(modelListSignature([{ ...model, installed: true, active: true, loaded: true }]), base);
+  assert.notEqual(modelListSignature([{ ...model, id: "m2" }]), base);
+  assert.notEqual(modelListSignature([{ ...model, size: 2000 }]), base);
+  assert.notEqual(modelListSignature([{ ...model, engine: "piper" }]), base);
+  assert.equal(modelListSignature([]), "[]");
+  assert.equal(modelListSignature(null), "[]");
+});
+
+test("voicesSignature tracks the selected language and clone/design identities", () => {
+  const info = {
+    id: "omnivoice",
+    voices: [
+      { id: "clone:c1:de", label: "Clone DE", language: "de", speed: null },
+      { id: "clone:c1:en", label: "Clone EN", language: "en", speed: 1.1 },
+      { id: "preset:de:1", label: "Preset DE", language: "de", speed: null },
+    ],
+    clones: [{ id: "c1", name: "Clone" }],
+    designs: [{ id: "d1", name: "Design" }],
+  };
+  const base = voicesSignature(info, "de");
+  assert.ok(base);
+  // Other-language voices are not part of the active-language signature.
+  assert.equal(voicesSignature({ ...info, voices: info.voices.map((v) => (
+    v.language === "en" ? { ...v, label: "Changed EN", speed: 2 } : v
+  )) }, "de"), base);
+  // Active-language voice changes and language switches rebuild the controls.
+  assert.notEqual(voicesSignature({ ...info, voices: info.voices.map((v) => (
+    v.id === "clone:c1:de" ? { ...v, label: "Renamed" } : v
+  )) }, "de"), base);
+  assert.notEqual(voicesSignature({ ...info, voices: info.voices.filter((v) => v.language !== "de") }, "de"), base);
+  assert.notEqual(voicesSignature(info, "en"), base);
+  assert.notEqual(voicesSignature({ ...info, clones: [{ id: "c1", name: "Renamed" }] }, "de"), base);
+  assert.notEqual(voicesSignature({ ...info, designs: [{ id: "d2", name: "Design" }] }, "de"), base);
+  assert.notEqual(voicesSignature({ ...info, id: "other" }, "de"), base);
+  assert.equal(voicesSignature(null, "de"), "");
+  assert.equal(voicesSignature({ voices: [] }, "de"), "");
+});
+
+test("static UI syncs instruct, filters voices per language and updates model badges in place", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const app = fs.readFileSync(path.join(__dirname, "..", "app", "web", "static", "app.js"), "utf8");
+
+  const controlsStart = app.indexOf("function renderControls(snap)");
+  const controlsBody = app.slice(controlsStart, app.indexOf("function rebuildVoiceOptions()", controlsStart));
+  assert.ok(controlsBody.includes("voicesSignature(info, selectedLanguage)"));
+  assert.equal(/\(info\.voices \|\| \[\]\)\.map\(\(v\) => v\.id\)\.join/.test(controlsBody), false);
+  assert.ok(controlsBody.includes("else if (!busy(snap))"));
+  assert.ok(controlsBody.includes('(sel.instruct || "") !== ui.instruct'));
+  assert.ok(controlsBody.includes('document.activeElement !== $("instructInput")'));
+  assert.ok(controlsBody.includes('ui.instruct = sel.instruct || ""'));
+  assert.ok(controlsBody.includes("if (document.activeElement !== input && input.value !== ui.instruct) input.value = ui.instruct;"));
+  assert.ok(controlsBody.includes("updateInstructExampleState(idle)"));
+
+  const langStart = app.indexOf('$("languageSelect").addEventListener("change"');
+  const langBody = app.slice(langStart, app.indexOf('$("voiceSelect").addEventListener("change"', langStart));
+  assert.ok(langBody.includes("const result = await pushSelection({ language: lang, voice_id: ui.voiceId || null });"));
+  const afterPush = langBody.slice(langBody.indexOf("const result = await pushSelection"));
+  assert.ok(afterPush.includes("activeInfo()"));
+  assert.ok(afterPush.includes("ui.snapshot && ui.snapshot.selection"));
+  assert.ok(afterPush.includes("rebuildVoiceOptions()"));
+  assert.ok(afterPush.includes("applyVoiceSpeed("));
+  assert.ok(afterPush.indexOf("rebuildVoiceOptions()") < afterPush.indexOf("applyVoiceSpeed("));
+
+  const renderStart = app.indexOf("function renderModels()");
+  const stateStart = app.indexOf("function modelStateSignature(");
+  const renderBody = app.slice(renderStart, stateStart);
+  assert.ok(renderBody.includes("modelListSignature(visible)"));
+  assert.equal(renderBody.includes("m.have"), false, "model list signature must not use have");
+  assert.equal(renderBody.includes("part_files"), false, "model list signature must not use part_files");
+  assert.equal(renderBody.includes("snap.task_active"), false, "model list signature must not use task_active");
+  assert.equal(renderBody.includes("activeTask.kind"), false, "model list rebuild must not depend on task kind");
+  assert.ok(renderBody.includes("syncModelStateBadges(list, visible, activeTask)"));
+  const badgesBody = app.slice(stateStart, app.indexOf("function syncModelStateBadges(", stateStart));
+  assert.ok(badgesBody.includes("badge.partial") && badgesBody.includes("badge.loading") && badgesBody.includes("badge.verifying"));
+  const syncStart = app.indexOf("function syncModelStateBadges(");
+  const syncBody = app.slice(syncStart, app.indexOf("function markSelectedModel(", syncStart));
+  assert.ok(syncBody.includes('item.querySelector(".model-state")'));
+  assert.ok(syncBody.includes("replaceChildren(...modelStateBadges(model, activeTask))"));
+  assert.equal(syncBody.includes("list.replaceChildren"), false, "badge sync must not rebuild the list");
+  const rebuildPart = renderBody.slice(renderBody.indexOf("if (sig !== ui.modelListSig)"), renderBody.indexOf("syncModelStateBadges(list, visible, activeTask)"));
+  assert.ok(rebuildPart.includes("list.replaceChildren()"));
 });

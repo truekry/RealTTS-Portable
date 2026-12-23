@@ -245,7 +245,7 @@ def read_local_commit(root: Path | None = None) -> str | None:
         value = marker.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
         return None
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise UpdateError(f"Lokaler Update-Marker konnte nicht gelesen werden: {exc}") from exc
     return value or None
 

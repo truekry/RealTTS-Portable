@@ -307,13 +307,53 @@ class SegmentationTests(unittest.TestCase):
             ["sentence", "line", "paragraph", ""],
         )
 
-    def test_boundaries_only_period_gets_sentence(self) -> None:
+    def test_boundaries_sentence_ending_punctuation(self) -> None:
         text = 'Er fragte: "Wirklich?" Sie sagte: "Ja." Dann lachte sie! Wirklich… Ende.'
         spans = segmentation.split_text_spans(text)
         self.assertEqual(
-            segmentation.boundaries(text, spans),
-            ["", "sentence", "", "", ""],
+            [span[0] for span in spans],
+            ['Er fragte: "Wirklich?"', 'Sie sagte: "Ja."', "Dann lachte sie!", "Wirklich…", "Ende."],
         )
+        self.assertEqual(
+            segmentation.boundaries(text, spans),
+            ["sentence", "sentence", "sentence", "sentence", ""],
+        )
+
+    def test_boundaries_punctuation_runs_and_exclusions(self) -> None:
+        cases = [
+            ("Hallo! Wie geht es? Gut.", ["sentence", "sentence", ""]),
+            ("Ende. Danach.", ["sentence", ""]),
+            ("Ende.. Danach.", ["sentence", ""]),
+            ("Ende... Danach.", ["sentence", ""]),
+            ("Ende! Danach.", ["sentence", ""]),
+            ("Ende?! Danach.", ["sentence", ""]),
+            ("Ende!! Danach.", ["sentence", ""]),
+            ("Ende… Danach.", ["sentence", ""]),
+            ("Ende…! Danach.", ["sentence", ""]),
+            ("Er sagte: „Nein.“ Danach.", ["sentence", ""]),
+            ("Er sagte: „Nein.“) Danach.", ["sentence", ""]),
+            ("Er sagte: ‚Nein.‘ Dann ging er.", [""]),
+            ("Dr. Meyer kommt. Danach.", ["sentence", ""]),
+            ("Das ist z.B. ein Test. Danach.", ["sentence", ""]),
+            ("Am 3. Mai beginnt der Kurs. Danach.", ["sentence", ""]),
+            ("Am 22.12.2026 beginnt der Kurs. Danach.", ["sentence", ""]),
+            ("Der Wert ist 3.14 und bleibt so. Danach.", ["sentence", ""]),
+        ]
+        for text, expected in cases:
+            spans = segmentation.split_text_spans(text)
+            self.assertEqual(segmentation.boundaries(text, spans), expected, msg=repr(text))
+
+    def test_boundaries_direct_abbreviation_and_date_positions_do_not_pause(self) -> None:
+        cases = [
+            ("Das ist z.B. ein Test", 12, 13, 0, ""),
+            ("Am 3. Mai beginnt der Kurs", 5, 6, 0, ""),
+            ("Am 22.12.2026 beginnt der Kurs", 14, 15, 0, ""),
+        ]
+        for text, end, next_start, index, expected in cases:
+            spans = [(text[:end], 0, end), (text[next_start:], next_start, len(text))]
+            self.assertEqual(
+                segmentation.boundary_after(text, spans, index), expected, msg=repr(text),
+            )
 
     def test_boundaries_abbreviations_dates_and_decimals(self) -> None:
         text = (
@@ -431,10 +471,10 @@ class SegmentationTests(unittest.TestCase):
     def test_boundaries_period_and_punctuation_variants_unchanged(self) -> None:
         cases = [
             ("Ende. Danach.", ["sentence", ""]),
-            ("Ende.. Danach.", ["", ""]),
-            ("Ende! Danach.", ["", ""]),
-            ("Ende?! Danach.", ["", ""]),
-            ("Ende… Danach.", ["", ""]),
+            ("Ende.. Danach.", ["sentence", ""]),
+            ("Ende! Danach.", ["sentence", ""]),
+            ("Ende?! Danach.", ["sentence", ""]),
+            ("Ende… Danach.", ["sentence", ""]),
             ("Er sagte: „Nein.“ Danach.", ["sentence", ""]),
             ("Er sagte: „Nein.“) Danach.", ["sentence", ""]),
             ("Er sagte: ‚Nein.‘ Dann ging er.", [""]),
@@ -610,6 +650,25 @@ class SettingsTests(unittest.TestCase):
             path.write_text("{ kaputt", encoding="utf-8")
             settings = Settings(path)
             self.assertEqual(settings.get("volume"), 0.8)
+
+    def test_remember_selection_reports_changes_and_honors_save_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            settings = Settings(path)
+            self.assertTrue(settings.remember_selection("m1", "v1", "warm", save=False))
+            self.assertFalse(path.exists())
+            self.assertFalse(settings.remember_selection("m1", "v1", "warm", save=False))
+            with mock.patch.object(settings, "save", wraps=settings.save) as save:
+                self.assertTrue(settings.remember_selection("m1", "v2", "warm", save=False))
+                self.assertTrue(settings.remember_selection("m1", "v2", "kalt", save=False))
+                save.assert_not_called()
+                self.assertFalse(settings.remember_selection("m1", "v2", "kalt"))
+                save.assert_not_called()
+                self.assertTrue(settings.remember_selection("m1", "v3", "kalt"))
+                save.assert_called_once_with()
+            again = Settings(path)
+            self.assertEqual(again.selected_voice("m1"), "v3")
+            self.assertEqual(again.get("instruct_by_model"), {"m1": "kalt"})
 
     def test_invalid_scalar_values_fall_back_per_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -850,14 +909,60 @@ class DownloadTests(_TempModelsTestCase):
         self.assertEqual(self.dest.read_bytes(), payload)
         self.assertTrue(manager.verify("selftest")[0])
 
+    def test_hashing_existing_files_reports_progress_and_final_total(self) -> None:
+        payload = os.urandom(300_000)
+        self.dest.parent.mkdir(parents=True, exist_ok=True)
+        self.dest.write_bytes(payload)
+        progress: list[tuple[int, int, str]] = []
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload)
+            manager.download(
+                "selftest", progress=lambda done, total, label: progress.append((done, total, label)),
+            )
+            self.assertEqual(server.handler.state["requests"], 0)
+        total = len(payload)
+        self.assertEqual(progress[0], (0, total, "Prüfsumme vorhandener Dateien prüfen …"))
+        self.assertTrue(any(
+            label.startswith("Prüfsumme vorhandener Dateien prüfen:") and 0 < done <= total
+            for done, _total, label in progress
+        ), progress)
+        self.assertEqual(progress[-1], (total, total, "blob.bin ist bereits vorhanden und geprüft"))
+
+    def test_cancel_during_hashing_reports_incremental_progress(self) -> None:
+        payload = os.urandom(manager_module._HASH_CHUNK * 2 + 123)
+        self.dest.parent.mkdir(parents=True, exist_ok=True)
+        self.dest.write_bytes(payload)
+        cancel = threading.Event()
+        progress: list[tuple[int, int, str]] = []
+
+        def on_progress(done, total, label):
+            progress.append((done, total, label))
+            if label.startswith("Prüfsumme vorhandener Dateien prüfen:") and done >= manager_module._HASH_CHUNK:
+                cancel.set()
+
+        manager = self._manager("http://127.0.0.1:9/blob.bin", payload)
+        with self.assertRaises(DownloadCancelled):
+            manager.download("selftest", progress=on_progress, cancel=cancel)
+        self.assertTrue(any(
+            label.startswith("Prüfsumme vorhandener Dateien prüfen:") and done == manager_module._HASH_CHUNK
+            for done, _total, label in progress
+        ), progress)
+        self.assertEqual(self.dest.read_bytes(), payload)
+
     def test_low_disk_repair_succeeds_with_reclaimable_corrupt_file(self) -> None:
         payload = b"x" * 1000
         self.dest.parent.mkdir(parents=True, exist_ok=True)
         self.dest.write_bytes(b"y" * 1000)
+        real_usage = shutil.disk_usage(paths.ROOT)
+
+        def fake_disk_usage(_path):
+            # Reclaimed space is only free once the corrupt destination is gone.
+            free = manager_module._MIN_FREE_MARGIN + 500 + (len(payload) if not self.dest.exists() else 0)
+            return real_usage._replace(free=free)
+
         with _Server(payload, "ok") as server:
             manager = self._manager(server.url, payload)
-            fake = shutil.disk_usage(paths.ROOT)._replace(free=manager_module._MIN_FREE_MARGIN + 500)
-            with mock.patch("model_manager.manager.shutil.disk_usage", return_value=fake):
+            with mock.patch("model_manager.manager.shutil.disk_usage", side_effect=fake_disk_usage):
                 manager.download("selftest")
             self.assertEqual(server.handler.state["requests"], 1)
         self.assertEqual(self.dest.read_bytes(), payload)
@@ -869,12 +974,70 @@ class DownloadTests(_TempModelsTestCase):
         self.dest.parent.mkdir(parents=True, exist_ok=True)
         self.dest.write_bytes(b"y" * 1000)
         manager = self._manager("http://127.0.0.1:9/blob.bin", payload)
-        fake = shutil.disk_usage(paths.ROOT)._replace(free=manager_module._MIN_FREE_MARGIN - 1)
-        with mock.patch("model_manager.manager.shutil.disk_usage", return_value=fake):
+        real_usage = shutil.disk_usage(paths.ROOT)
+
+        def fake_disk_usage(_path):
+            free = manager_module._MIN_FREE_MARGIN - 1 + (len(payload) if not self.dest.exists() else 0)
+            return real_usage._replace(free=free)
+
+        with mock.patch("model_manager.manager.shutil.disk_usage", side_effect=fake_disk_usage):
             with self.assertRaises(DownloadError) as ctx:
                 manager.download("selftest")
         self.assertIn("Speicherplatz", str(ctx.exception))
-        self.assertEqual(self.dest.read_bytes(), b"y" * 1000)
+        self.assertFalse(self.dest.exists())
+
+    def test_low_disk_repair_deletes_corrupt_file_before_space_check(self) -> None:
+        payload = b"x" * 1000
+        first_rel = "models/_selftest/first.bin"
+        second_rel = "models/_selftest/second.bin"
+        first = paths.resolve_relative(first_rel)
+        second = paths.resolve_relative(second_rel)
+        second.parent.mkdir(parents=True, exist_ok=True)
+        second.write_bytes(b"y" * 1000)  # same size, wrong checksum
+        files = [
+            {"path": first_rel, "url": "http://127.0.0.1:9/first.bin", "size": len(payload),
+             "sha256": hashlib.sha256(payload).hexdigest()},
+            {"path": second_rel, "url": "http://127.0.0.1:9/second.bin", "size": len(payload),
+             "sha256": hashlib.sha256(payload).hexdigest()},
+        ]
+        model = {"id": "selftest", "engine": "piper", "name": "Selftest", "languages": ["de"], "files": files}
+        manager = ModelManager.__new__(ModelManager)
+        manager._models = [model]
+        manager._by_id = {"selftest": model}
+        seen_second_present: list[bool] = []
+        real_usage = shutil.disk_usage(paths.ROOT)
+
+        def fake_disk_usage(_path):
+            present = second.exists()
+            seen_second_present.append(present)
+            free = manager_module._MIN_FREE_MARGIN + len(payload) + (0 if present else len(payload))
+            return real_usage._replace(free=free)
+
+        with _Server(payload, "ok") as server:
+            files[0]["url"] = server.url
+            files[1]["url"] = server.url
+            with mock.patch("model_manager.manager.shutil.disk_usage", side_effect=fake_disk_usage):
+                manager.download("selftest")
+            self.assertEqual(server.handler.state["requests"], 2)
+        self.assertEqual(seen_second_present, [False])
+        self.assertEqual(first.read_bytes(), payload)
+        self.assertEqual(second.read_bytes(), payload)
+
+    def test_oversized_part_is_not_counted_as_progress(self) -> None:
+        payload = b"x" * 1000
+        self.dest.parent.mkdir(parents=True, exist_ok=True)
+        self.part.write_bytes(b"p" * (len(payload) + 500))
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload)
+            self.assertEqual(manager.status("selftest")["have"], 0)
+            fake = shutil.disk_usage(paths.ROOT)._replace(free=manager_module._MIN_FREE_MARGIN)
+            with mock.patch("model_manager.manager.shutil.disk_usage", return_value=fake):
+                with self.assertRaises(DownloadError) as ctx:
+                    manager.download("selftest")
+            self.assertIn("Speicherplatz", str(ctx.exception))
+            self.assertEqual(server.handler.state["requests"], 0)
+        self.assertFalse(self.dest.exists())
+        self.assertFalse(self.part.exists())
 
     def test_valid_destination_removes_stale_part(self) -> None:
         payload = os.urandom(300_000)
@@ -950,7 +1113,12 @@ class DownloadTests(_TempModelsTestCase):
         with mock.patch("model_manager.manager.shutil.disk_usage", return_value=fake):
             with self.assertRaises(DownloadError) as ctx:
                 manager.download("selftest")
-        self.assertIn("Speicherplatz", str(ctx.exception))
+        message = str(ctx.exception)
+        self.assertIn("Speicherplatz", message)
+        self.assertIn("auf dem Laufwerk von RealTTS Portable.", message)
+        self.assertNotIn(str(paths.ROOT), message)
+        self.assertNotRegex(message, r"[A-Za-z]:[\\/]")
+        self.assertNotIn("Users", message)
         self.assertFalse(self.dest.exists())
 
     def test_corrupt_oversized_response(self) -> None:
@@ -961,6 +1129,97 @@ class DownloadTests(_TempModelsTestCase):
                 manager.download("selftest")
         self.assertIn("größer", str(ctx.exception))
         self.assertFalse(self.dest.exists())
+
+    def test_transient_open_error_keeps_part_for_resume(self) -> None:
+        payload = os.urandom(300_000)
+        existing = payload[:123_456]
+        self.dest.parent.mkdir(parents=True, exist_ok=True)
+        self.part.write_bytes(existing)
+        real_open = open
+
+        def locked_open(file, mode="r", *args, **kwargs):
+            if Path(file).resolve() == self.part.resolve() and any(flag in mode for flag in "wa"):
+                raise PermissionError("Antivirus lock")
+            return real_open(file, mode, *args, **kwargs)
+
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload)
+            with mock.patch("builtins.open", side_effect=locked_open), \
+                 mock.patch.object(Path, "unlink", side_effect=AssertionError("unlink must not be called")):
+                with self.assertRaises(DownloadError) as ctx:
+                    manager.download("selftest")
+            self.assertIn("Schreibfehler", str(ctx.exception))
+            self.assertTrue(self.part.exists())
+            self.assertEqual(self.part.read_bytes(), existing)
+            manager.download("selftest")
+            self.assertEqual(server.handler.seen_ranges, ["bytes=123456-", "bytes=123456-"])
+        self.assertEqual(self.dest.read_bytes(), payload)
+        self.assertFalse(self.part.exists())
+
+    def test_transient_write_error_keeps_bytes_and_resumes(self) -> None:
+        payload = os.urandom(300_000)
+        self.dest.parent.mkdir(parents=True, exist_ok=True)
+        real_open = open
+        writes = {"count": 0}
+
+        class FlakyWriter:
+            def __init__(self, handle):
+                self._handle = handle
+
+            def __enter__(self):
+                self._handle.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self._handle.__exit__(*exc)
+
+            def write(self, data):
+                writes["count"] += 1
+                if writes["count"] > 1:
+                    raise OSError("Datenträger voll")
+                return self._handle.write(data)
+
+            def __getattr__(self, name):
+                return getattr(self._handle, name)
+
+        def flaky_open(file, mode="r", *args, **kwargs):
+            handle = real_open(file, mode, *args, **kwargs)
+            if Path(file).resolve() == self.part.resolve() and any(flag in mode for flag in "wa"):
+                return FlakyWriter(handle)
+            return handle
+
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload)
+            with mock.patch.object(manager_module, "_NET_CHUNK", 16), \
+                 mock.patch("builtins.open", side_effect=flaky_open), \
+                 mock.patch.object(Path, "unlink", side_effect=AssertionError("unlink must not be called")):
+                with self.assertRaises(DownloadError) as ctx:
+                    manager.download("selftest")
+            self.assertIn("Schreibfehler", str(ctx.exception))
+            self.assertEqual(self.part.read_bytes(), payload[:16])
+            manager.download("selftest")
+            self.assertEqual(server.handler.seen_ranges, ["", "bytes=16-"])
+        self.assertEqual(self.dest.read_bytes(), payload)
+        self.assertFalse(self.part.exists())
+
+    def test_corrupt_cleanup_unlink_failure_preserves_original_error(self) -> None:
+        payload = os.urandom(5000)
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload, sha=hashlib.sha256(payload).hexdigest(), size=4000)
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError("locked")):
+                with self.assertRaises(DownloadError) as ctx:
+                    manager.download("selftest")
+        self.assertIn("größer", str(ctx.exception))
+
+    def test_checksum_cleanup_unlink_failure_preserves_original_error(self) -> None:
+        payload = os.urandom(1000)
+        with _Server(payload, "wrong") as server:
+            manager = self._manager(server.url, payload)
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError("locked")):
+                with self.assertRaises(DownloadError) as ctx:
+                    manager.download("selftest")
+        self.assertIn("SHA-256", str(ctx.exception))
+        self.assertTrue(self.part.exists())
 
 
 def _wav_bytes(seconds: float, rate: int = 24000, freq: float = 330.0) -> bytes:
@@ -1143,6 +1402,23 @@ class CloneRegistryTests(unittest.TestCase):
                     clones.delete_clone("clone-12345678")
                 self.assertEqual(clones.CLONES_FILE.read_text(encoding="utf-8"), broken)
 
+    def test_non_utf8_registry_file_is_reported_as_corrupt(self) -> None:
+        clones.CLONES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        payload = '{"clones": [{"id": "clone-1", "name": "Grüße", "file": "a.wav"}]}'
+        for data in (payload.encode("utf-16"), payload.encode("cp1252")):
+            with self.subTest(encoding=len(data)):
+                clones.CLONES_FILE.write_bytes(data)
+                with self.assertRaises(CloneError) as ctx:
+                    clones.list_clones()
+                self.assertIn("konnte nicht gelesen werden", str(ctx.exception))
+                with self.assertRaises(CloneError):
+                    clones.add_clone("Teststimme", "", "referenz.wav", _wav_bytes(1.0))
+                with self.assertRaises(CloneError):
+                    clones.update_clone("clone-12345678", speed=1.2)
+                with self.assertRaises(CloneError):
+                    clones.delete_clone("clone-12345678")
+                self.assertEqual(clones.CLONES_FILE.read_bytes(), data)
+
     def test_entry_without_name_is_ignored_and_public_clone_is_safe(self) -> None:
         valid = clones.add_clone("Gueltig", "", "a.wav", _wav_bytes(1.2))
         self.created.append(valid["id"])
@@ -1156,6 +1432,36 @@ class CloneRegistryTests(unittest.TestCase):
         self.assertEqual(public[0]["name"], "Gueltig")
         fallback = clones.public_clone({"id": "clone-ohne-name", "file": valid["file"]})
         self.assertEqual(fallback["name"], "clone-ohne-name")
+
+    def test_invalid_saved_speeds_are_clamped_or_fallback(self) -> None:
+        valid = clones.add_clone("Gueltig", "", "a.wav", _wav_bytes(1.2))
+        self.created.append(valid["id"])
+        data = json.loads(clones.CLONES_FILE.read_text(encoding="utf-8"))
+        cases = [
+            ("clone-bad-null", "Null", None, 1.0),
+            ("clone-bad-text", "Text", "fast", 1.0),
+            ("clone-bad-true", "BoolWahr", True, 1.0),
+            ("clone-bad-false", "BoolFalsch", False, 1.0),
+            ("clone-bad-high", "Hoch", 9.0, 2.0),
+            ("clone-bad-low", "Niedrig", 0.1, 0.5),
+            ("clone-good", "Gut", 1.25, 1.25),
+        ]
+        for clone_id, name, speed, _expected in cases:
+            data["clones"].append({
+                "id": clone_id, "name": name, "ref_text": "", "file": valid["file"], "speed": speed,
+            })
+        clones.CLONES_FILE.write_text(json.dumps(data), encoding="utf-8")
+        listed = {entry["id"]: entry for entry in clones.list_clones()}
+        for clone_id, _name, speed, expected in cases:
+            with self.subTest(clone_id=clone_id):
+                self.assertIn(clone_id, listed)
+                self.assertAlmostEqual(listed[clone_id]["speed"], expected)
+                self.assertAlmostEqual(clones.public_clone(listed[clone_id])["speed"], expected)
+                self.assertAlmostEqual(
+                    clones.public_clone({"id": clone_id, "speed": speed})["speed"], expected,
+                )
+        self.assertAlmostEqual(clones.export_clone("clone-bad-null")["speed"], 1.0)
+        self.assertAlmostEqual(clones.export_clone("clone-bad-high")["speed"], 2.0)
 
     def test_failed_registry_save_removes_orphan_audio(self) -> None:
         existing = clones.add_clone("Bestehend", "", "a.wav", _wav_bytes(1.2))
@@ -1239,6 +1545,33 @@ class DesignRegistryTests(unittest.TestCase):
         with self.assertRaises(DesignError):
             designs.delete_design(entry["id"])
 
+    def test_invalid_saved_speeds_are_clamped_or_fallback(self) -> None:
+        cases = [
+            ("design-bad-null", None, 1.0),
+            ("design-bad-text", "fast", 1.0),
+            ("design-bad-true", True, 1.0),
+            ("design-bad-false", False, 1.0),
+            ("design-bad-high", 9.0, 2.0),
+            ("design-bad-low", 0.1, 0.5),
+            ("design-good", 1.25, 1.25),
+        ]
+        payload = {"designs": [
+            {"id": design_id, "name": design_id, "instruction": "Warm.", "speed": speed,
+             "engine": "qwen", "created": ""}
+            for design_id, speed, _expected in cases
+        ]}
+        designs.DESIGNS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        designs.DESIGNS_FILE.write_text(json.dumps(payload), encoding="utf-8")
+        listed = {entry["id"]: entry for entry in designs.list_designs()}
+        for design_id, speed, expected in cases:
+            with self.subTest(design_id=design_id):
+                self.assertIn(design_id, listed)
+                self.assertAlmostEqual(listed[design_id]["speed"], expected)
+                self.assertAlmostEqual(designs.public_design(listed[design_id])["speed"], expected)
+                self.assertAlmostEqual(
+                    designs.public_design({"id": design_id, "speed": speed})["speed"], expected,
+                )
+
     def test_unreadable_registry_is_not_overwritten(self) -> None:
         designs.DESIGNS_FILE.parent.mkdir(parents=True, exist_ok=True)
         for broken in ('{kaputt', '{"designs": "keine Liste"}', '[]'):
@@ -1253,6 +1586,23 @@ class DesignRegistryTests(unittest.TestCase):
                 with self.assertRaises(DesignError):
                     designs.delete_design("design-12345678")
                 self.assertEqual(designs.DESIGNS_FILE.read_text(encoding="utf-8"), broken)
+
+    def test_non_utf8_registry_file_is_reported_as_corrupt(self) -> None:
+        designs.DESIGNS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        payload = '{"designs": [{"id": "design-1", "name": "Grüße", "instruction": "Warm."}]}'
+        for data in (payload.encode("utf-16"), payload.encode("cp1252")):
+            with self.subTest(encoding=len(data)):
+                designs.DESIGNS_FILE.write_bytes(data)
+                with self.assertRaises(DesignError) as ctx:
+                    designs.list_designs()
+                self.assertIn("konnte nicht gelesen werden", str(ctx.exception))
+                with self.assertRaises(DesignError):
+                    designs.add_design("Teststimme", "Eine warme Stimme.")
+                with self.assertRaises(DesignError):
+                    designs.update_design("design-12345678", speed=1.2)
+                with self.assertRaises(DesignError):
+                    designs.delete_design("design-12345678")
+                self.assertEqual(designs.DESIGNS_FILE.read_bytes(), data)
 
     def test_validation_rules(self) -> None:
         for name, instruction, fragment in [
@@ -1350,6 +1700,170 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(app_main._local_host("192.168.1.20"), "192.168.1.20")
         self.assertEqual(app_main._local_host("127.0.0.1"), "127.0.0.1")
 
+    def test_non_utf8_config_falls_back_to_defaults(self) -> None:
+        payload = (
+            'server-mode: true\n# Grüße\nbind: "127.0.0.1"\nport: 9001\n'
+            'access-token: "yaml-token-123456"\nopen-browser: false\n'
+        )
+        for data in (payload.encode("utf-16"), payload.encode("cp1252")):
+            with self.subTest(encoding=len(data)), tempfile.TemporaryDirectory() as tmp:
+                cfg_path, token_path = self._paths(tmp)
+                cfg_path.parent.mkdir(parents=True)
+                cfg_path.write_bytes(data)
+                with self.assertLogs(level="WARNING") as logs:
+                    cfg = load_config(cfg_path, token_path)
+                self.assertFalse(cfg.server_mode)
+                self.assertEqual(cfg.bind, "0.0.0.0")
+                self.assertEqual(cfg.port, 8765)
+                self.assertTrue(cfg.open_browser)
+                self.assertRegex(cfg.access_token, r"^[A-Za-z0-9_-]+$")
+                self.assertGreaterEqual(len(cfg.access_token), 12)
+                self.assertEqual(token_path.read_text(encoding="utf-8").strip(), cfg.access_token)
+                self.assertIn("config.yaml", "\n".join(logs.output))
+                self.assertEqual(cfg_path.read_bytes(), data)
+
+    def test_non_utf8_token_file_is_replaced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path, token_path = self._paths(tmp)
+            cfg_path.parent.mkdir(parents=True)
+            cfg_path.write_text('access-token: ""\n', encoding="utf-8")
+            token_path.write_bytes("token-mit-umlaut-123456\n".encode("utf-16"))
+            cfg = load_config(cfg_path, token_path)
+            self.assertRegex(cfg.access_token, r"^[A-Za-z0-9_-]+$")
+            self.assertGreaterEqual(len(cfg.access_token), 12)
+            self.assertEqual(token_path.read_text(encoding="utf-8").strip(), cfg.access_token)
+
+    def test_invalid_configured_tokens_fall_back_to_valid_token_file(self) -> None:
+        invalid_tokens = [
+            'bad"quote', "emoji😀", "space token", "tab\ttoken", "ctrl\x01token", "ümlaut",
+            "a", "12345678901",
+        ]
+        for raw in invalid_tokens:
+            with self.subTest(token=raw), tempfile.TemporaryDirectory() as tmp:
+                cfg_path, token_path = self._paths(tmp)
+                cfg_path.parent.mkdir(parents=True)
+                cfg_path.write_text(
+                    f"access-token: {json.dumps(raw, ensure_ascii=False)}\n", encoding="utf-8",
+                )
+                token_path.write_text("file-token-1234567890\n", encoding="utf-8")
+                with self.assertLogs(level="WARNING") as logs:
+                    cfg = load_config(cfg_path, token_path)
+                self.assertEqual(cfg.access_token, "file-token-1234567890")
+                self.assertRegex(cfg.access_token, r"^[A-Za-z0-9_-]+$")
+                self.assertEqual(token_path.read_text(encoding="utf-8").strip(), cfg.access_token)
+                self.assertIn("Ungültiges Zugriffstoken", "\n".join(logs.output))
+
+    def test_valid_configured_token_is_preserved_without_touching_token_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path, token_path = self._paths(tmp)
+            cfg_path.parent.mkdir(parents=True)
+            cfg_path.write_text('access-token: "yaml-token-123456"\n', encoding="utf-8")
+            token_path.write_text("file-token-1234567890\n", encoding="utf-8")
+            cfg = load_config(cfg_path, token_path)
+            self.assertEqual(cfg.access_token, "yaml-token-123456")
+            self.assertEqual(token_path.read_text(encoding="utf-8").strip(), "file-token-1234567890")
+
+    def test_configured_token_requires_minimum_length_and_string_type(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path, token_path = self._paths(tmp)
+            cfg_path.parent.mkdir(parents=True)
+            cfg_path.write_text('access-token: "123456789012"\n', encoding="utf-8")
+            cfg = load_config(cfg_path, token_path)
+            self.assertEqual(cfg.access_token, "123456789012")
+            self.assertFalse(token_path.exists())
+        invalid_yaml = [
+            ('"a"', "a"),
+            ('"12345678901"', "12345678901"),
+            ("1234", "1234"),
+            ("1234567890123", "1234567890123"),
+            ('["token-123456"]', "token-123456"),
+            ("true", "True"),
+            ("null", "None"),
+        ]
+        for yaml_value, rejected in invalid_yaml:
+            with self.subTest(yaml_value=yaml_value), tempfile.TemporaryDirectory() as tmp:
+                cfg_path, token_path = self._paths(tmp)
+                cfg_path.parent.mkdir(parents=True)
+                cfg_path.write_text(f"access-token: {yaml_value}\n", encoding="utf-8")
+                token_path.write_text("file-token-1234567890\n", encoding="utf-8")
+                with self.assertLogs(level="WARNING"):
+                    cfg = load_config(cfg_path, token_path)
+                self.assertEqual(cfg.access_token, "file-token-1234567890")
+                self.assertNotEqual(cfg.access_token, rejected)
+                self.assertEqual(
+                    token_path.read_text(encoding="utf-8").strip(), "file-token-1234567890",
+                )
+        for yaml_value, rejected in [
+            ('"a"', "a"),
+            ("1234", "1234"),
+            ("1234567890123", "1234567890123"),
+            ('["token-123456"]', "token-123456"),
+            ("true", "True"),
+            ("null", "None"),
+        ]:
+            with self.subTest(generate=yaml_value), tempfile.TemporaryDirectory() as tmp:
+                cfg_path, token_path = self._paths(tmp)
+                cfg_path.parent.mkdir(parents=True)
+                cfg_path.write_text(f"access-token: {yaml_value}\n", encoding="utf-8")
+                with self.assertLogs(level="WARNING"):
+                    cfg = load_config(cfg_path, token_path)
+                self.assertRegex(cfg.access_token, r"^[A-Za-z0-9_-]+$")
+                self.assertGreaterEqual(len(cfg.access_token), 12)
+                self.assertNotEqual(cfg.access_token, rejected)
+                self.assertEqual(token_path.read_text(encoding="utf-8").strip(), cfg.access_token)
+
+    def test_token_file_short_or_invalid_is_replaced(self) -> None:
+        for existing in ("a", "short", "12345678901", 'bad"token', "ümlaut-token-123456"):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
+                cfg_path, token_path = self._paths(tmp)
+                cfg_path.parent.mkdir(parents=True)
+                cfg_path.write_text('access-token: ""\n', encoding="utf-8")
+                token_path.write_text(existing, encoding="utf-8")
+                with self.assertLogs(level="WARNING") as logs:
+                    cfg = load_config(cfg_path, token_path)
+                self.assertRegex(cfg.access_token, r"^[A-Za-z0-9_-]+$")
+                self.assertGreaterEqual(len(cfg.access_token), 12)
+                self.assertNotEqual(cfg.access_token, existing)
+                self.assertIn("Ungültiges Zugriffstoken", "\n".join(logs.output))
+                self.assertEqual(token_path.read_text(encoding="utf-8").strip(), cfg.access_token)
+
+    def test_valid_token_file_at_minimum_length_is_reused(self) -> None:
+        token = "b" * 12
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path, token_path = self._paths(tmp)
+            cfg_path.parent.mkdir(parents=True)
+            cfg_path.write_text('access-token: ""\n', encoding="utf-8")
+            token_path.write_text(token, encoding="utf-8")
+            cfg = load_config(cfg_path, token_path)
+            self.assertEqual(cfg.access_token, token)
+            self.assertEqual(token_path.read_text(encoding="utf-8").strip(), token)
+
+    def test_invalid_configured_token_regenerates_when_no_valid_token_file_exists(self) -> None:
+        cases = [
+            ('bad"quote', None),
+            ("emoji😀", 'bad"token'),
+            ("space token", "emoji😀"),
+            ("ctrl\x01token", "short"),
+            ("ümlaut", ""),
+        ]
+        for raw, file_content in cases:
+            with self.subTest(token=raw, token_file=file_content), tempfile.TemporaryDirectory() as tmp:
+                cfg_path, token_path = self._paths(tmp)
+                cfg_path.parent.mkdir(parents=True)
+                cfg_path.write_text(
+                    f"access-token: {json.dumps(raw, ensure_ascii=False)}\n", encoding="utf-8",
+                )
+                if file_content is not None:
+                    token_path.write_text(file_content, encoding="utf-8")
+                with self.assertLogs(level="WARNING"):
+                    cfg = load_config(cfg_path, token_path)
+                self.assertRegex(cfg.access_token, r"^[A-Za-z0-9_-]+$")
+                self.assertGreaterEqual(len(cfg.access_token), 12)
+                self.assertNotEqual(cfg.access_token, raw.strip())
+                if file_content is not None:
+                    self.assertNotEqual(cfg.access_token, file_content.strip())
+                self.assertEqual(token_path.read_text(encoding="utf-8").strip(), cfg.access_token)
+
     def test_corrupt_yaml_falls_back_to_defaults(self) -> None:
         for broken in ("server-mode: [kaputt\nport: {", "- nur\n- eine Liste\n", "access-token: [kaputt"):
             with self.subTest(broken=broken), tempfile.TemporaryDirectory() as tmp:
@@ -1363,6 +1877,39 @@ class ConfigTests(unittest.TestCase):
                 self.assertTrue(cfg.open_browser)
                 self.assertGreaterEqual(len(cfg.access_token), 12)
                 self.assertEqual(cfg_path.read_text(encoding="utf-8"), broken)
+
+
+class VoiceLibraryErrorTests(unittest.TestCase):
+    def test_non_utf8_voice_registries_surface_errors_without_raising(self) -> None:
+        from web.service import AppService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_file = root / "clones.json"
+            design_file = root / "designs.json"
+            pron_file = root / "pronunciation.json"
+            for path, payload in (
+                (clone_file, {"clones": []}),
+                (design_file, {"designs": []}),
+                (pron_file, {"entries": []}),
+            ):
+                path.write_bytes(json.dumps(payload, ensure_ascii=False).encode("utf-16"))
+            service = AppService.__new__(AppService)
+            service._lock = threading.RLock()
+            service._clones_cache = None
+            service._clones_error = None
+            service._designs_cache = None
+            service._designs_error = None
+            service._pronunciation_cache = None
+            service._pronunciation_error = None
+            service._voices_errors = {}
+            service._warn_times = {}
+            with mock.patch.object(clones, "CLONES_FILE", clone_file), \
+                    mock.patch.object(designs, "DESIGNS_FILE", design_file), \
+                    mock.patch.object(pronunciation, "PRONUNCIATION_FILE", pron_file):
+                error = service._voice_library_error_locked()
+            self.assertIsNotNone(error)
+            self.assertIn("konnte nicht gelesen werden", error)
 
 
 # --------------------------------------------------------------------------- chunk processor
@@ -1755,6 +2302,155 @@ class PronunciationDictionaryTests(unittest.TestCase):
         with self.assertRaises(pronunciation.PronunciationError):
             pronunciation.import_data({"entries": [{"word": "a", "replacement": "b"}, {"word": "A", "replacement": "c"}]})
 
+    def test_non_utf8_dictionary_file_is_reported_as_corrupt(self) -> None:
+        path = pronunciation.PRONUNCIATION_FILE
+        payload = '{"entries": [{"id": "pron-1", "word": "Grüße", "replacement": "Grüsse"}]}'
+        for data in (payload.encode("utf-16"), payload.encode("cp1252")):
+            with self.subTest(encoding=len(data)):
+                path.write_bytes(data)
+                with self.assertRaises(pronunciation.PronunciationError) as ctx:
+                    pronunciation.list_entries()
+                self.assertIn("konnte nicht gelesen werden", str(ctx.exception))
+                with self.assertRaises(pronunciation.PronunciationError):
+                    pronunciation.add_entry("Test", "Test")
+                self.assertEqual(path.read_bytes(), data)
+
+    def test_case_sensitive_rules_with_different_case_coexist(self) -> None:
+        upper = pronunciation.add_entry("US", "U S", case_sensitive=True)
+        lower = pronunciation.add_entry("us", "uns", case_sensitive=True)
+        self.assertEqual([e["word"] for e in pronunciation.list_entries()], ["US", "us"])
+        self.assertEqual((upper["word"], lower["word"]), ("US", "us"))
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.add_entry("US", "anders", case_sensitive=True)
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.add_entry("Us", "anders", case_sensitive=False)
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.add_entry("US", "anders", case_sensitive=False)
+        exported = pronunciation.export_data()
+        self.assertEqual([e["word"] for e in exported["entries"]], ["US", "us"])
+        self.assertEqual(
+            exported["entries"],
+            [
+                {"word": "US", "replacement": "U S", "case_sensitive": True},
+                {"word": "us", "replacement": "uns", "case_sensitive": True},
+            ],
+        )
+
+    def test_case_insensitive_rule_conflicts_with_case_sensitive_entry(self) -> None:
+        pronunciation.add_entry("Abc", "x", case_sensitive=False)
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.add_entry("abc", "y", case_sensitive=True)
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.add_entry("ABC", "z", case_sensitive=False)
+
+    def test_import_allows_case_sensitive_variants_and_rejects_conflicts(self) -> None:
+        imported = pronunciation.import_data({
+            "format": "realtts-pronunciation",
+            "version": 1,
+            "entries": [
+                {"word": "US", "replacement": "U S", "case_sensitive": True},
+                {"word": "us", "replacement": "uns", "case_sensitive": True},
+            ],
+        })
+        self.assertEqual(
+            [(e["word"], e["replacement"], e["case_sensitive"]) for e in imported],
+            [("US", "U S", True), ("us", "uns", True)],
+        )
+        conflicting = [
+            [
+                {"word": "US", "replacement": "U S", "case_sensitive": True},
+                {"word": "us", "replacement": "uns", "case_sensitive": False},
+            ],
+            [
+                {"word": "US", "replacement": "U S", "case_sensitive": False},
+                {"word": "us", "replacement": "uns", "case_sensitive": True},
+            ],
+            [
+                {"word": "US", "replacement": "U S"},
+                {"word": "us", "replacement": "uns"},
+            ],
+            [
+                {"word": "US", "replacement": "U S", "case_sensitive": True},
+                {"word": "US", "replacement": "anders", "case_sensitive": True},
+            ],
+        ]
+        for entries in conflicting:
+            with self.subTest(entries=entries):
+                with self.assertRaises(pronunciation.PronunciationError):
+                    pronunciation.import_data({"entries": entries})
+
+    def test_duplicate_check_uses_matching_case_fold(self) -> None:
+        for pair in (
+            ({"word": "i", "replacement": "eins"}, {"word": "ı", "replacement": "zwei"}),
+            ({"word": "i", "replacement": "eins"}, {"word": "İ", "replacement": "zwei"}),
+            ({"word": "ı", "replacement": "eins"}, {"word": "İ", "replacement": "zwei"}),
+        ):
+            with self.subTest(pair=pair):
+                with self.assertRaises(pronunciation.PronunciationError):
+                    pronunciation.import_data({"entries": list(pair)})
+
+        pronunciation.add_entry("i", "eins")
+        listed = pronunciation.list_entries()
+        self.assertEqual(pronunciation.apply_dictionary("i I ı İ", listed), "eins eins eins eins")
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.add_entry("ı", "zwei")
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.add_entry("İ", "drei")
+        for entry in listed:
+            pronunciation.delete_entry(entry["id"])
+
+        pronunciation.add_entry("i", "eins", case_sensitive=True)
+        pronunciation.add_entry("ı", "zwei", case_sensitive=True)
+        listed = pronunciation.list_entries()
+        self.assertEqual(sorted(e["word"] for e in listed), sorted(["i", "ı"]))
+        self.assertEqual(pronunciation.apply_dictionary("i ı İ", listed), "eins zwei İ")
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.add_entry("i", "anders", case_sensitive=False)
+        for entry in listed:
+            pronunciation.delete_entry(entry["id"])
+
+        imported = pronunciation.import_data({"entries": [
+            {"word": "ß", "replacement": "scharfes S", "case_sensitive": False},
+            {"word": "SS", "replacement": "Doppel S", "case_sensitive": False},
+        ]})
+        self.assertEqual([e["word"] for e in imported], ["ß", "SS"])
+        self.assertEqual(pronunciation.apply_dictionary("ß SS", imported), "scharfes S Doppel S")
+
+    def test_only_boolean_true_is_case_sensitive(self) -> None:
+        for value in ("false", "true", 1, 0, None, [], {}, "yes"):
+            with self.subTest(value=value):
+                imported = pronunciation.import_data({"entries": [
+                    {"word": "Abc", "replacement": "x", "case_sensitive": value},
+                ]})
+                self.assertIs(imported[0]["case_sensitive"], False)
+                listed = pronunciation.list_entries()
+                self.assertIs(listed[0]["case_sensitive"], False)
+                self.assertEqual(pronunciation.apply_dictionary("abc ABC", listed), "x x")
+                self.assertIs(pronunciation.export_data()["entries"][0]["case_sensitive"], False)
+
+        imported = pronunciation.import_data({"entries": [
+            {"word": "Abc", "replacement": "x", "case_sensitive": True},
+        ]})
+        self.assertIs(imported[0]["case_sensitive"], True)
+        listed = pronunciation.list_entries()
+        self.assertIs(listed[0]["case_sensitive"], True)
+        self.assertEqual(pronunciation.apply_dictionary("Abc abc", listed), "x abc")
+        self.assertIs(pronunciation.export_data()["entries"][0]["case_sensitive"], True)
+
+        for word, value in (("Wort1", "false"), ("Wort2", "true"), ("Wort3", 1), ("Wort4", None)):
+            with self.subTest(add_word=word, value=value):
+                added = pronunciation.add_entry(word, "W", case_sensitive=value)
+                self.assertIs(added["case_sensitive"], False)
+        self.assertIs(pronunciation.add_entry("Wort5", "W", case_sensitive=True)["case_sensitive"], True)
+
+        pronunciation.PRONUNCIATION_FILE.write_text(json.dumps({"entries": [
+            {"id": "pron-legacy", "word": "Alt", "replacement": "Neu", "case_sensitive": "false"},
+        ]}), encoding="utf-8")
+        listed = pronunciation.list_entries()
+        self.assertIs(listed[0]["case_sensitive"], False)
+        self.assertEqual(pronunciation.apply_dictionary("alt ALT", listed), "Neu Neu")
+        self.assertIs(pronunciation.export_data()["entries"][0]["case_sensitive"], False)
+
     def test_apply_case_boundaries_longest_and_no_cascade(self) -> None:
         entries = [
             {"word": "SQL", "replacement": "Sequel", "case_sensitive": False},
@@ -1777,6 +2473,119 @@ class PronunciationDictionaryTests(unittest.TestCase):
             "X",
         )
 
+    def test_apply_matches_legacy_regex_semantics(self) -> None:
+        def legacy_apply(text: str, entries: list[dict]) -> str:
+            usable = [
+                e for e in entries
+                if isinstance(e, dict) and str(e.get("word", "")).strip()
+                and str(e.get("replacement", "")).strip()
+            ]
+            usable.sort(key=lambda e: len(str(e.get("word", ""))), reverse=True)
+            parts: list[str] = []
+            replacements: list[str] = []
+            for index, entry in enumerate(usable):
+                word = str(entry.get("word", "")).strip()
+                body = re.escape(word)
+                if not entry.get("case_sensitive", False):
+                    body = f"(?i:{body})"
+                parts.append(rf"(?P<e{index}>(?<!\w){body}(?!\w))")
+                replacements.append(str(entry.get("replacement", "")))
+            if not parts:
+                return text
+            pattern = re.compile("|".join(parts))
+
+            def replace(match: re.Match[str]) -> str:
+                return replacements[int(match.lastgroup[1:])]
+
+            return pattern.sub(replace, text)
+
+        entries = [
+            {"word": "New York", "replacement": "NYC", "case_sensitive": True},
+            {"word": "New", "replacement": "N", "case_sensitive": True},
+            {"word": "York", "replacement": "Y", "case_sensitive": True},
+            {"word": "Dr.", "replacement": "Doktor", "case_sensitive": True},
+            {"word": "SQL", "replacement": "Sequel", "case_sensitive": False},
+            {"word": "sql", "replacement": "X", "case_sensitive": True},
+            {"word": "A", "replacement": "B", "case_sensitive": True},
+            {"word": "B", "replacement": "C", "case_sensitive": True},
+            {"word": "foo_bar", "replacement": "F", "case_sensitive": False},
+            {"word": "Straße", "replacement": "Strasse", "case_sensitive": False},
+            {"word": "SS", "replacement": "DoppelS", "case_sensitive": False},
+            {"word": "C++", "replacement": "Cplus", "case_sensitive": True},
+            {"word": "C", "replacement": "See", "case_sensitive": False},
+        ]
+        texts = [
+            "New York, New, York, Dr. Dr.ino, SQL and sql, A B A, foo_bar baz, "
+            "Straße STRASSE SS, C++ C.",
+            "New-York New\nYork new york",
+            "SQLSequel sql; Straße; STRASSE; SS; ß",
+            "C++ C c++ C+ C.",
+            "foo_bar foo bar _foo_bar",
+            "",
+            "no match here",
+        ]
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(pronunciation.apply_dictionary(text, entries), legacy_apply(text, entries))
+
+    def test_apply_large_dictionary_is_fast(self) -> None:
+        entries = [
+            {"word": f"Wort{i}", "replacement": f"Ersatz{i}", "case_sensitive": bool(i % 2)}
+            for i in range(500)
+        ]
+        entries.extend([
+            {"word": "New York", "replacement": "NYC", "case_sensitive": False},
+            {"word": "Dr.", "replacement": "Doktor", "case_sensitive": True},
+            {"word": "Beispieltext", "replacement": "Textbeispiel", "case_sensitive": False},
+        ])
+        text = "Dies ist ein langer deutscher Beispieltext mit vielen Wörtern und Sätzen. " * 1400
+        self.assertGreater(len(text), 90_000)
+        started = time.perf_counter()
+        result = pronunciation.apply_dictionary(text, entries)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(result, text.replace("Beispieltext", "Textbeispiel"))
+        self.assertLess(elapsed, 2.0)
+
+    def test_import_and_entry_limits_are_enforced_early(self) -> None:
+        entries = [
+            {"word": f"Wort{i}", "replacement": f"Ersatz{i}", "case_sensitive": False}
+            for i in range(1500)
+        ]
+        started = time.perf_counter()
+        imported = pronunciation.import_data({"format": "realtts-pronunciation", "version": 1, "entries": entries})
+        self.assertLess(time.perf_counter() - started, 2.0)
+        self.assertEqual(len(imported), 1500)
+
+        too_many = [
+            {"word": f"ZuViel{i}", "replacement": "x"}
+            for i in range(pronunciation.MAX_DICTIONARY_ENTRIES + 1)
+        ]
+        started = time.perf_counter()
+        with self.assertRaises(pronunciation.PronunciationError) as ctx:
+            pronunciation.import_data({"entries": too_many})
+        self.assertLess(time.perf_counter() - started, 0.2)
+        self.assertIn(str(pronunciation.MAX_DICTIONARY_ENTRIES), str(ctx.exception))
+
+        full = [
+            {"word": f"Eintrag{i}", "replacement": "x"}
+            for i in range(pronunciation.MAX_DICTIONARY_ENTRIES)
+        ]
+        pronunciation.import_data({"entries": full})
+        with self.assertRaises(pronunciation.PronunciationError) as ctx:
+            pronunciation.add_entry("Zusätzlich", "y")
+        self.assertIn(str(pronunciation.MAX_DICTIONARY_ENTRIES), str(ctx.exception))
+
+        phrases = [
+            {"word": f"Satz {i}", "replacement": "x"}
+            for i in range(pronunciation.MAX_PHRASE_ENTRIES)
+        ]
+        pronunciation.import_data({"entries": phrases})
+        with self.assertRaises(pronunciation.PronunciationError) as ctx:
+            pronunciation.add_entry("Noch ein Satz", "y")
+        self.assertIn("Phrasen", str(ctx.exception))
+        with self.assertRaises(pronunciation.PronunciationError):
+            pronunciation.import_data({"entries": phrases + [{"word": "Zu viel", "replacement": "y"}]})
+
 
 class TaskControllerTests(unittest.TestCase):
     def test_completion_callback_runs_before_running_state_is_cleared(self) -> None:
@@ -1797,6 +2606,183 @@ class TaskControllerTests(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(seen.get("kind"), "download")
         self.assertIsNone(controller.running_kind())
+
+    def test_fast_failure_emits_true_then_false_and_clears_state(self) -> None:
+        from core.tasks import TaskCallbacks, TaskController
+
+        states: list[bool] = []
+        finished = threading.Event()
+        manager = mock.Mock()
+        manager.download.side_effect = DownloadError("Kaum Speicherplatz")
+        callbacks = TaskCallbacks(
+            on_state_changed=lambda running: (
+                states.append(running),
+                finished.set() if not running else None,
+            ),
+            on_download_failed=lambda model_id, message: None,
+        )
+        controller = TaskController(manager, callbacks)
+        self.assertTrue(controller.start_download("m1"))
+        self.assertTrue(finished.wait(2.0))
+        self.assertEqual(states, [True, False])
+        self.assertIsNone(controller.running_kind())
+
+    def test_immediate_cancellation_emits_true_then_false(self) -> None:
+        from core.tasks import TaskCallbacks, TaskController
+
+        states: list[bool] = []
+        cancelled: list[str] = []
+        finished = threading.Event()
+        worker_cancel = threading.Event()
+
+        def download(model_id, progress=None, cancel=None):
+            worker_cancel.set()
+            cancel.set()
+            raise DownloadCancelled()
+
+        manager = mock.Mock()
+        manager.download.side_effect = download
+        callbacks = TaskCallbacks(
+            on_state_changed=lambda running: (
+                states.append(running),
+                finished.set() if not running else None,
+            ),
+            on_download_cancelled=lambda model_id: cancelled.append(model_id),
+        )
+        controller = TaskController(manager, callbacks)
+        self.assertTrue(controller.start_download("m1"))
+        self.assertTrue(finished.wait(2.0))
+        self.assertTrue(worker_cancel.is_set())
+        self.assertEqual(cancelled, ["m1"])
+        self.assertEqual(states, [True, False])
+        self.assertIsNone(controller.running_kind())
+
+    def test_immediate_verify_failure_emits_true_then_false(self) -> None:
+        from core.tasks import TaskCallbacks, TaskController
+
+        states: list[bool] = []
+        verified: list[tuple] = []
+        finished = threading.Event()
+        manager = mock.Mock()
+        manager.verify.side_effect = RuntimeError("Datei fehlt")
+        callbacks = TaskCallbacks(
+            on_state_changed=lambda running: (
+                states.append(running),
+                finished.set() if not running else None,
+            ),
+            on_verify_finished=lambda model_id, ok, messages: verified.append((model_id, ok, messages)),
+        )
+        controller = TaskController(manager, callbacks)
+        self.assertTrue(controller.start_verify("m1"))
+        self.assertTrue(finished.wait(2.0))
+        self.assertEqual(verified[0][0], "m1")
+        self.assertFalse(verified[0][1])
+        self.assertEqual(states, [True, False])
+        self.assertIsNone(controller.running_kind())
+
+    def test_thread_start_failure_resets_state_and_emits_true_then_false(self) -> None:
+        from core import tasks as tasks_module
+        from core.tasks import TaskCallbacks, TaskController
+
+        states: list[bool] = []
+        finished = threading.Event()
+        manager = mock.Mock()
+        manager.download.return_value = None
+        callbacks = TaskCallbacks(
+            on_state_changed=lambda running: (
+                states.append(running),
+                finished.set() if not running else None,
+            ),
+        )
+        controller = TaskController(manager, callbacks)
+
+        class FailingThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("Threadstart fehlgeschlagen")
+
+        with mock.patch.object(tasks_module.threading, "Thread", FailingThread):
+            self.assertFalse(controller.start_download("m1"))
+        self.assertEqual(states, [True, False])
+        self.assertIsNone(controller.running_kind())
+
+        finished.clear()
+        self.assertTrue(controller.start_download("m2"))
+        self.assertTrue(finished.wait(2.0))
+        self.assertEqual(states, [True, False, True, False])
+        self.assertIsNone(controller.running_kind())
+
+    def test_delayed_old_false_does_not_clobber_newer_task_state(self) -> None:
+        from core.tasks import TaskCallbacks, TaskController
+
+        states: list[bool] = []
+        first_false = threading.Event()
+        release_first = threading.Event()
+        final_false = threading.Event()
+        new_gate = threading.Event()
+        self.addCleanup(release_first.set)
+        self.addCleanup(new_gate.set)
+
+        def on_state(running: bool) -> None:
+            states.append(running)
+            if not running:
+                if states.count(False) == 1:
+                    first_false.set()
+                    release_first.wait(2.0)
+                else:
+                    final_false.set()
+
+        def download(model_id, progress=None, cancel=None):
+            if model_id == "new":
+                new_gate.wait(2.0)
+
+        manager = mock.Mock()
+        manager.download.side_effect = download
+        controller = TaskController(manager, TaskCallbacks(on_state_changed=on_state))
+        self.assertTrue(controller.start_download("old"))
+        self.assertTrue(first_false.wait(2.0))
+
+        results: list[bool] = []
+        starter = threading.Thread(target=lambda: results.append(controller.start_download("new")))
+        starter.start()
+        starter.join(0.05)
+        self.assertTrue(starter.is_alive())
+        release_first.set()
+        starter.join(2.0)
+        self.assertEqual(results, [True])
+        self.assertEqual(controller.running_kind(), "download")
+        self.assertEqual(states, [True, False, True])
+        new_gate.set()
+        self.assertTrue(final_false.wait(2.0))
+        self.assertEqual(states, [True, False, True, False])
+        self.assertIsNone(controller.running_kind())
+
+    def test_state_callback_does_not_deadlock_with_service_lock_held(self) -> None:
+        from core.tasks import TaskCallbacks, TaskController
+        from web.service import AppService
+
+        service = AppService.__new__(AppService)
+        service._lock = threading.RLock()
+        service._status_cache = {"cached": True}
+        states: list[bool] = []
+        false_done = threading.Event()
+
+        def on_state(running: bool) -> None:
+            states.append(running)
+            service._on_task_state_changed(running)
+            if not running:
+                false_done.set()
+
+        manager = mock.Mock()
+        manager.download.side_effect = DownloadError("sofort fehlgeschlagen")
+        controller = TaskController(manager, TaskCallbacks(on_state_changed=on_state))
+        with service._lock:
+            self.assertTrue(controller.start_download("m1"))
+            self.assertTrue(false_done.wait(2.0))
+        self.assertEqual(states, [True, False])
+        self.assertIsNone(service._status_cache)
 
 
 class PlaybackControllerTests(unittest.TestCase):
@@ -2054,6 +3040,40 @@ class PlaybackControllerTests(unittest.TestCase):
             self._wait_finished(controller, events)
             self.assertEqual(controller.state(), "idle")
             self.assertTrue(events["metrics"][-1]["cancelled"])
+        finally:
+            controller.shutdown()
+
+    def test_client_finish_waits_remaining_audio_not_total_duration(self) -> None:
+        events: dict = {}
+        controller = self._controller(events)
+        controller.CLIENT_FINISH_GRACE_SECONDS = 0.15
+        chunk = struct.pack("<h", 1000) * 12000  # 0.5 s at 24 kHz
+        try:
+            consumed = AudioFeed("u-long-consumed", max_buffer_seconds=30.0, consumer_timeout=30.0)
+            consumed.push(chunk, 24000)
+            self.assertEqual(consumed.next_chunk(0, 0.1)["seq"], 1)
+            consumed.close()
+            deadline = time.monotonic() + 1.0
+            started = time.monotonic()
+            cancelled = controller._wait_for_client_finish(
+                consumed, 3600.0, lambda: time.monotonic() >= deadline,
+            )
+            elapsed = time.monotonic() - started
+            self.assertTrue(cancelled)
+            self.assertLess(elapsed, 0.8)
+
+            queued = AudioFeed("u-long-queued", max_buffer_seconds=30.0, consumer_timeout=30.0)
+            queued.push(chunk, 24000)
+            queued.close()
+            deadline = time.monotonic() + 1.5
+            started = time.monotonic()
+            cancelled = controller._wait_for_client_finish(
+                queued, 3600.0, lambda: time.monotonic() >= deadline,
+            )
+            elapsed = time.monotonic() - started
+            self.assertTrue(cancelled)
+            self.assertLess(elapsed, 1.3)
+            self.assertGreaterEqual(elapsed, 0.45)  # remaining 0.5 s + 0.15 s grace
         finally:
             controller.shutdown()
 

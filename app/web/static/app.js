@@ -5,10 +5,12 @@
   const {
     decodePcmBase64, isTextFile, formatBytes, formatSeconds, formatMediaTime, highlightRange, nextVoiceForLanguage,
     translateMessage: translateMessageForLang, translateVerifyMessage: translateVerifyForLang,
+    errorBannerView,
     nextStateVersion, retryFinish, pollDelay, audioPumpAction, audioResponseAction,
     audioBufferDecision, playbackPauseDecision, snapshotPlayerAction, shouldSendFinish,
     modelDetailSignature, editedVoiceSpeedTarget,
-    utf16ToCp, normalizeNewlines, selectionLeftEdge, selectionSuffix, makeChapterSession,
+    modelListSignature, voicesSignature,
+    normalizeNewlines, selectionLeftEdge, selectionSuffix, makeChapterSession,
     makeRequestId, modelCleanupState, preparedFileName,
     parsePauseMillis, parsePauses, serializePauseSettings, parseStoredPauseSettings,
     generationCapabilitiesFor, visibleAdvancedControls, validateGeneration,
@@ -112,6 +114,7 @@
       "drop.tooLarge": "The text file is too large (max. 2 MB).",
       "drop.empty": "The text file is empty.",
       "drop.readError": "The text file could not be read.",
+      "import.tooLarge": "The file is too large (max. 25 MB).",
       "editor.shortcutRead": "= Read",
       "editor.shortcutStop": "= Stop",
       "transport.read": "Read aloud",
@@ -156,6 +159,7 @@
       "clone.needName": "Please enter a name for the reference voice.",
       "clone.needFile": "Please choose an audio file (WAV, FLAC or OGG).",
       "clone.tooLarge": "The audio file is too large (max. 25 MB).",
+      "clone.importTooLarge": "The clone export file is too large (max. 35 MB).",
       "clone.readError": "The file could not be read.",
       "design.title": "Voice design",
       "design.noteOmni": "OmniVoice is active: build a voice from attributes and save it as a profile.",
@@ -253,6 +257,7 @@
       "pron.add": "Add entry",
       "pron.saved": "Saved entries",
       "pron.empty": "No pronunciation entries yet.",
+      "pron.loading": "Loading entries …",
       "pron.savedCount": "{count} entries",
       "pron.caseOn": "Case-sensitive",
       "pron.caseOff": "Case-insensitive",
@@ -264,6 +269,8 @@
       "pron.needWord": "Please enter a word or phrase.",
       "pron.needReplacement": "Please enter how the entry should be read.",
       "pron.importConfirm": "Replace the current pronunciation dictionary with the imported entries?",
+      "pron.notLoaded": "The pronunciation dictionary is not loaded yet. Please wait and try again.",
+      "pron.loadFailed": "The pronunciation dictionary could not be loaded. Switch to another tab and back to retry.",
       "pron.importInvalid": "Invalid pronunciation dictionary file (JSON expected).",
       "pron.importedToast": "{count} pronunciation entries imported.",
       "settings.prebuffer": "Playback buffer (OmniVoice / Qwen3-TTS)",
@@ -415,6 +422,7 @@
       "drop.tooLarge": "Die Textdatei ist zu groß (höchstens 2 MB).",
       "drop.empty": "Die Textdatei ist leer.",
       "drop.readError": "Die Textdatei konnte nicht gelesen werden.",
+      "import.tooLarge": "Die Datei ist zu groß (höchstens 25 MB).",
       "editor.shortcutRead": "= Vorlesen",
       "editor.shortcutStop": "= Stopp",
       "transport.read": "Vorlesen",
@@ -459,6 +467,7 @@
       "clone.needName": "Bitte einen Namen für die Referenzstimme angeben.",
       "clone.needFile": "Bitte eine Audiodatei (WAV, FLAC oder OGG) auswählen.",
       "clone.tooLarge": "Die Audiodatei ist zu groß (erlaubt sind höchstens 25 MB).",
+      "clone.importTooLarge": "Die Exportdatei der Stimmklone ist zu groß (höchstens 35 MB).",
       "clone.readError": "Datei konnte nicht gelesen werden.",
       "design.title": "Stimme designen",
       "design.noteOmni": "OmniVoice ist aktiv: Stimme aus Attributen zusammenstellen und als Profil speichern.",
@@ -556,6 +565,7 @@
       "pron.add": "Eintrag hinzufügen",
       "pron.saved": "Gespeicherte Einträge",
       "pron.empty": "Noch keine Aussprache-Einträge vorhanden.",
+      "pron.loading": "Einträge werden geladen …",
       "pron.savedCount": "{count} Einträge",
       "pron.caseOn": "Groß-/Kleinschreibung beachten",
       "pron.caseOff": "Ohne Beachtung der Groß-/Kleinschreibung",
@@ -567,6 +577,8 @@
       "pron.needWord": "Bitte ein Wort oder eine Phrase eingeben.",
       "pron.needReplacement": "Bitte angeben, wie der Eintrag ausgesprochen oder gelesen werden soll.",
       "pron.importConfirm": "Das aktuelle Aussprache-Wörterbuch durch die importierten Einträge ersetzen?",
+      "pron.notLoaded": "Das Aussprache-Wörterbuch ist noch nicht geladen. Bitte warten und erneut versuchen.",
+      "pron.loadFailed": "Das Aussprache-Wörterbuch konnte nicht geladen werden. Zum Wiederholen zu einem anderen Tab und zurück wechseln.",
       "pron.importInvalid": "Ungültige Wörterbuch-Datei (JSON erwartet).",
       "pron.importedToast": "{count} Aussprache-Einträge importiert.",
       "settings.prebuffer": "Vorlese-Puffer (OmniVoice / Qwen3-TTS)",
@@ -768,6 +780,7 @@
     cloneSig: "",
     designSig: "",
     dismissedError: "",
+    localError: "",
     bootId: null,
     stateVersion: 0,
     polling: false,
@@ -779,6 +792,10 @@
     prebuffer: true,
     bufferSeconds: 4,
     pronSig: "",
+    pronEntries: [],
+    pronLoaded: false,
+    pronLoading: false,
+    pronLoadFailed: false,
     tab: "read",
     designInit: false,
     design: { gender: "", age: "", pitch: "", style: "", accent: "", dialect: "" },
@@ -800,7 +817,7 @@
     filesLoading: false,
     filesReloadPending: false,
   };
-  const filePlayer = { audio: null, url: "", id: "", token: 0, title: "", paused: false, volume: 1, duration: 0 };
+  const filePlayer = { audio: null, url: "", id: "", token: 0, title: "", paused: false, volume: 1, duration: 0, dragging: false };
   try { ui.prebuffer = localStorage.getItem("realtts-prebuffer") !== "0"; } catch (err) { ui.prebuffer = true; }
   try {
     const storedBuffer = Number(localStorage.getItem("realtts-buffer-seconds"));
@@ -844,19 +861,35 @@
   }
 
   // ---------- error banner / toast ----------
+  function serverBannerError() {
+    const snap = ui.snapshot;
+    return (snap && (snap.error || snap.voice_library_error)) || "";
+  }
+  function renderErrorBanner() {
+    const serverError = serverBannerError();
+    if (!serverError) ui.dismissedError = "";
+    const view = errorBannerView(ui.localError, serverError, ui.dismissedError);
+    if (!view.visible) { hideError(); return; }
+    $("errorText").textContent = translateMessage(view.message);
+    $("errorBanner").hidden = false;
+  }
   function showError(message) {
     if (!message) return;
-    ui.dismissedError = "";
-    $("errorText").textContent = translateMessage(String(message));
-    $("errorBanner").hidden = false;
+    ui.localError = String(message);
+    renderErrorBanner();
   }
   function hideError() {
     $("errorBanner").hidden = true;
   }
   $("dismissError").addEventListener("click", () => {
-    ui.dismissedError = (ui.snapshot && (ui.snapshot.error || ui.snapshot.voice_library_error))
-      || $("errorText").textContent;
-    hideError();
+    const serverError = serverBannerError();
+    if (ui.localError) {
+      ui.localError = "";
+      if (serverError) ui.dismissedError = serverError;
+    } else if (serverError) {
+      ui.dismissedError = serverError;
+    }
+    renderErrorBanner();
   });
   let toastTimer = null;
   function showToast(message) {
@@ -897,6 +930,8 @@
   async function action(path, body = {}) {
     try {
       const result = await api(path, body);
+      ui.localError = "";
+      renderErrorBanner();
       await refreshState();
       return result;
     } catch (err) {
@@ -1007,6 +1042,12 @@
   function showAuthGate(message) {
     ui.polling = false;
     clearTimeout(ui.pollTimer);
+    ui.localError = "";
+    ui.pronEntries = [];
+    ui.pronLoaded = false;
+    ui.pronLoading = false;
+    ui.pronLoadFailed = false;
+    ui.pronSig = "";
     $("errorText").textContent = "";
     $("errorBanner").hidden = true;
     $("authError").textContent = message || "";
@@ -1017,7 +1058,7 @@
   }
   function handleAuthExpired() {
     TOKEN = "";
-    localStorage.removeItem(TOKEN_KEY);
+    try { localStorage.removeItem(TOKEN_KEY); } catch (err) { /* storage may be blocked */ }
     nextStartEpoch();
     ownedStarts.clear();
     stopPrepareHeartbeat();
@@ -1032,7 +1073,7 @@
     TOKEN = value;
     try {
       const snap = await api("/api/state");
-      localStorage.setItem(TOKEN_KEY, TOKEN);
+      try { localStorage.setItem(TOKEN_KEY, TOKEN); } catch (err) { /* storage may be blocked; keep in-memory token */ }
       $("authGate").hidden = true;
       applySnapshot(snap);
       schedulePoll();
@@ -1100,17 +1141,8 @@
     } else if (playerAction === "sync-pause") {
       syncPlayerPaused(!!snap.paused);
     }
-    // error banner (server error or voice library read failure)
-    const bannerError = snap.error || snap.voice_library_error || "";
-    if (bannerError) {
-      if (bannerError !== ui.dismissedError) {
-        $("errorText").textContent = translateMessage(bannerError);
-        $("errorBanner").hidden = false;
-      }
-    } else {
-      ui.dismissedError = "";
-      hideError();
-    }
+    // error banner (local UI error or server error / voice library read failure)
+    renderErrorBanner();
     if (!ui.selectedModelId || !snap.models.some((m) => m.id === ui.selectedModelId)) {
       ui.selectedModelId = snap.active_model || (snap.models.find((m) => m.installed) || snap.models[0] || {}).id || null;
     }
@@ -1125,6 +1157,7 @@
     setStatus(snap.status_message || "");
     maybeRefreshChapters();
     if (ui.tab === "files" && !ui.filesLoaded && !ui.filesLoading) loadFiles();
+    if (ui.tab === "pronunciation" && !ui.pronLoaded && !ui.pronLoading && !ui.pronLoadFailed) loadPronunciation();
   }
 
   // German strings from the server (status + errors) are translated in helpers.js.
@@ -1205,10 +1238,7 @@
 
     const list = $("modelList");
     const activeTask = snap.task || null;
-    const sig = JSON.stringify([
-      visible.map((m) => [m.id, m.installed, m.active, m.loaded, m.have, m.part_files, m.size,
-        activeTask && activeTask.model_id === m.id ? activeTask.kind : "", snap.task_active, snap.state]),
-    ]);
+    const sig = modelListSignature(visible);
     if (sig !== ui.modelListSig) {
       ui.modelListSig = sig;
       list.replaceChildren();
@@ -1218,13 +1248,6 @@
       for (const model of visible) {
         const caps = model.capabilities || {};
         const gpu = !!caps.gpu;
-        const stateBadges = [];
-        if (model.active) stateBadges.push(el("span", { class: "badge active", text: t("badge.active") }));
-        if (model.installed) stateBadges.push(el("span", { class: "badge installed", text: "✓", title: t("badge.installed"), "aria-label": t("badge.installed") }));
-        else if (modelCleanupState(model).partial) stateBadges.push(el("span", { class: "badge warn", text: "…", title: t("badge.partial"), "aria-label": t("badge.partial") }));
-        if (activeTask && activeTask.model_id === model.id) {
-          stateBadges.push(el("span", { class: "badge warn", text: activeTask.kind === "download" ? t("badge.loading") : t("badge.verifying") }));
-        }
         const langLabels = modelLanguageLabels(model);
         const shownLangs = langLabels.length ? langLabels : (model.language_labels || []);
         const langs = shownLangs.length <= 2
@@ -1240,7 +1263,7 @@
           type: "button",
           role: "option",
           "aria-selected": selected ? "true" : "false",
-          dataset: { id: model.id, engine: model.engine },
+          dataset: { id: model.id, engine: model.engine, stateSig: modelStateSignature(model, activeTask) },
           title: `${modelName(model)} – ${modelDescription(model)}`,
           onclick: () => selectModel(model.id),
         }, [
@@ -1248,7 +1271,7 @@
           el("span", { class: "model-item-main" }, [
             el("span", { class: "model-name-row" }, [
               el("span", { class: "model-name", text: modelName(model) }),
-              el("span", { class: "model-state" }, stateBadges),
+              el("span", { class: "model-state" }, modelStateBadges(model, activeTask)),
             ]),
             el("span", { class: "model-sub", text: meta.join(" · ") }),
           ]),
@@ -1258,8 +1281,39 @@
     } else {
       markSelectedModel(list, selectionChanged);
     }
+    syncModelStateBadges(list, visible, activeTask);
     for (const chip of document.querySelectorAll(".chip")) {
       chip.classList.toggle("active", chip.dataset.filter === ui.filter);
+    }
+  }
+
+  function modelStateSignature(model, activeTask) {
+    const partial = !model.installed && modelCleanupState(model).partial;
+    const taskKind = activeTask && activeTask.model_id === model.id ? (activeTask.kind || "") : "";
+    return JSON.stringify([!!model.active, !!model.installed, partial, taskKind]);
+  }
+
+  function modelStateBadges(model, activeTask) {
+    const badges = [];
+    if (model.active) badges.push(el("span", { class: "badge active", text: t("badge.active") }));
+    if (model.installed) badges.push(el("span", { class: "badge installed", text: "✓", title: t("badge.installed"), "aria-label": t("badge.installed") }));
+    else if (modelCleanupState(model).partial) badges.push(el("span", { class: "badge warn", text: "…", title: t("badge.partial"), "aria-label": t("badge.partial") }));
+    if (activeTask && activeTask.model_id === model.id) {
+      badges.push(el("span", { class: "badge warn", text: activeTask.kind === "download" ? t("badge.loading") : t("badge.verifying") }));
+    }
+    return badges;
+  }
+
+  function syncModelStateBadges(list, visible, activeTask) {
+    const modelsById = new Map(visible.map((m) => [m.id, m]));
+    for (const item of list.querySelectorAll(".model-item")) {
+      const model = modelsById.get(item.dataset.id);
+      if (!model) continue;
+      const sig = modelStateSignature(model, activeTask);
+      if (item.dataset.stateSig === sig) continue;
+      item.dataset.stateSig = sig;
+      const state = item.querySelector(".model-state");
+      if (state) state.replaceChildren(...modelStateBadges(model, activeTask));
     }
   }
 
@@ -1498,9 +1552,8 @@
     const voiceSelect = $("voiceSelect");
     const voiceField = $("voiceField");
     const instructField = $("instructField");
-    const voicesSig = info
-      ? `${info.id}|${(info.voices || []).map((v) => v.id).join(",")}|${(info.clones || []).map((c) => c.id).join(",")}|${(info.designs || []).map((d) => d.id).join(",")}`
-      : "";
+    const selectedLanguage = (snap.selection && snap.selection.language) || ui.language || "";
+    const voicesSig = info ? voicesSignature(info, selectedLanguage) : "";
     const modelChanged = ui.activeModelRendered !== (info ? info.id : null) || ui.voicesSig !== voicesSig;
 
     if (!info || !model) {
@@ -1540,6 +1593,10 @@
         ui.voiceId = sel.voice_id || "";
         voiceSelect.value = ui.voiceId;
         voiceField.hidden = !showVoiceField(info, ui.language);
+      }
+      // Sync the shared voice description without overwriting local typing.
+      if ((sel.instruct || "") !== ui.instruct && document.activeElement !== $("instructInput")) {
+        ui.instruct = sel.instruct || "";
       }
     }
 
@@ -1734,17 +1791,59 @@
     renderDesignList(info, mode, idle);
   }
 
+  async function loadPronunciation() {
+    if (!TOKEN || ui.shutdown || ui.pronLoading) return;
+    ui.pronLoading = true;
+    ui.pronLoadFailed = false;
+    ui.pronSig = "";
+    if (ui.snapshot) renderPronunciation(ui.snapshot);
+    try {
+      const result = await api("/api/pronunciation");
+      ui.pronEntries = Array.isArray(result && result.pronunciation) ? result.pronunciation : [];
+      ui.pronLoaded = true;
+    } catch (err) {
+      if (err && err.status === 403) { handleAuthExpired(); return; }
+      ui.pronEntries = [];
+      ui.pronLoaded = false;
+      ui.pronLoadFailed = true;
+      showError(err && err.message ? err.message : String(err));
+    } finally {
+      ui.pronLoading = false;
+      ui.pronSig = "";
+      if (ui.snapshot) renderPronunciation(ui.snapshot);
+    }
+  }
+
+  function applyPronunciationResult(result) {
+    if (result && Array.isArray(result.pronunciation)) {
+      ui.pronEntries = result.pronunciation;
+      ui.pronLoaded = true;
+      ui.pronLoadFailed = false;
+      ui.pronSig = "";
+      if (ui.snapshot) renderPronunciation(ui.snapshot);
+      return;
+    }
+    loadPronunciation();
+  }
+
   function renderPronunciation(snap) {
     const list = $("pronList");
     if (!list) return;
-    const entries = snap.pronunciation || [];
+    const entries = ui.pronEntries || [];
+    const importBtn = $("pronImportBtn");
+    if (importBtn) importBtn.disabled = !ui.pronLoaded || ui.pronLoading;
     const canPlay = snap.state === "idle" && !!snap.active_model;
-    const sig = JSON.stringify([UI_LANG, canPlay, entries.map((e) => [e.id, e.word, e.replacement, !!e.case_sensitive])]);
+    const sig = JSON.stringify([UI_LANG, canPlay, ui.pronLoaded, ui.pronLoading, ui.pronLoadFailed,
+      entries.map((e) => [e.id, e.word, e.replacement, !!e.case_sensitive])]);
     if (sig === ui.pronSig) return;
     ui.pronSig = sig;
     const hint = $("pronHint");
-    if (hint) hint.textContent = entries.length ? t("pron.savedCount", { count: entries.length }) : "";
+    if (hint) hint.textContent = ui.pronLoaded && entries.length ? t("pron.savedCount", { count: entries.length }) : "";
     list.replaceChildren();
+    if (!ui.pronLoaded) {
+      list.append(el("p", { class: "small muted", text: t(ui.pronLoadFailed ? "pron.loadFailed" : "pron.loading") }));
+      return;
+    }
     if (!entries.length) {
       list.append(el("p", { class: "small muted", text: t("pron.empty") }));
       return;
@@ -1952,6 +2051,7 @@
 
   async function importCloneFile(file) {
     if (!file) return;
+    if (file.size > MAX_CLONE_IMPORT_BYTES) { showError(t("clone.importTooLarge")); return; }
     try {
       let parsed;
       try {
@@ -2016,6 +2116,7 @@
     try { localStorage.setItem("realtts-tab", tab); } catch (err) { /* ignore */ }
     if (tab === "settings") $("uiLangSelect").value = UI_LANG;
     if (tab === "files") loadFiles();
+    if (tab === "pronunciation") loadPronunciation();
   }
 
   function setUiLanguage(lang) {
@@ -2408,7 +2509,6 @@
     const highlightBase = options.highlightBase !== undefined
       ? Math.max(0, Math.trunc(Number(options.highlightBase) || 0))
       : Math.max(0, Math.trunc(Number(ui.spokenBase) || 0));
-    const submittedText = options.submittedText !== undefined ? String(options.submittedText || "") : "";
     const st = {
       id: utteranceId,
       lastSeq: 0,
@@ -2436,8 +2536,6 @@
       highlightTimer: null,
       gaps: 0,
       gapSeconds: 0,
-      submittedCp: submittedText ? utf16ToCp(submittedText, submittedText.length) : 0,
-      processedCp: 0,
       requestStartedAt: Number(options.requestStartedAt) || performance.now(),
       firstPcmLogged: false,
       firstOutputEstimated: false,
@@ -2497,9 +2595,6 @@
     if (silence) {
       st.highlightEvents.push({ time: startAt, meta: null, clear: true });
     } else {
-      if (meta && typeof meta.end === "number") {
-        st.processedCp = Math.max(Number(st.processedCp) || 0, Number(meta.end) || 0);
-      }
       if (meta && typeof meta.index === "number" && meta.index !== st.lastScheduledSegment) {
         st.lastScheduledSegment = meta.index;
         st.highlightEvents.push({ time: startAt, meta });
@@ -2867,6 +2962,7 @@
     const snap = ui.snapshot;
     if (!snap || snap.state !== "idle" || ui.preparingChapter) return null;
     if (!suffix) { showError("Bitte zuerst einen Text zum Vorlesen eingeben."); return null; }
+    if (suffix.text.length > MAX_TEXT_CHARS) { showError(TEXT_TOO_LONG_MESSAGE); return null; }
     const settings = collectSpeakSettings();
     if (!settings.ok) { if (settings.error) showError(settings.error); return null; }
     const start = registerOwnedStart("prepare");
@@ -2922,6 +3018,10 @@
     const full = $("textInput").value;
     const suffix = selectionSuffix(full, 0);
     if (!suffix) { showError("Bitte zuerst einen Text zum Vorlesen eingeben."); return; }
+    if (full.length > MAX_TEXT_CHARS || suffix.text.length > MAX_TEXT_CHARS) {
+      showError(TEXT_TOO_LONG_MESSAGE);
+      return;
+    }
     await prepareChapter(suffix);
   }
 
@@ -2957,7 +3057,8 @@
     if (seek) {
       seek.disabled = !active;
       seek.max = String(time.duration > 0 ? time.duration : 0);
-      seek.value = String(time.current);
+      // Do not move the thumb under the pointer while the user is dragging it.
+      if (!filePlayer.dragging) seek.value = String(time.current);
       const nowText = formatMediaTime(time.current);
       const totalText = formatMediaTime(time.duration);
       seek.setAttribute("aria-valuetext", `${nowText} / ${totalText}`);
@@ -2986,13 +3087,13 @@
       try { audio.removeAttribute("src"); audio.load(); } catch (err) { /* ignore */ }
     }
     if (filePlayer.url) {
-      try { URL.revokeObjectURL(filePlayer.url); } catch (err) { /* ignore */ }
       filePlayer.url = "";
     }
     filePlayer.id = "";
     filePlayer.title = "";
     filePlayer.paused = false;
     filePlayer.duration = 0;
+    filePlayer.dragging = false;
     renderFilePlayer();
   }
 
@@ -3058,25 +3159,10 @@
     return preparedFileName(file);
   }
 
-  async function fetchFileBlob(id, download = false) {
+  function fileAudioUrl(id, download = false) {
     const query = `id=${encodeURIComponent(String(id))}${download ? "&download=1" : ""}`;
-    let response;
-    try {
-      response = await fetch(`/api/files/audio?${query}`, { headers: { "X-App-Token": TOKEN } });
-    } catch (err) {
-      throw new Error(translateMessage("Der lokale Server ist nicht erreichbar. Läuft RealTTS Portable noch?"));
-    }
-    if (!response.ok) {
-      let message = `Anfrage fehlgeschlagen (HTTP ${response.status}).`;
-      try {
-        const data = await response.json();
-        if (data && data.error) message = data.error;
-      } catch (err) { /* not JSON */ }
-      const error = new Error(translateMessage(message));
-      error.status = response.status;
-      throw error;
-    }
-    return response.blob();
+    const token = TOKEN ? `&token=${encodeURIComponent(TOKEN)}` : "";
+    return `/api/files/audio?${query}${token}`;
   }
 
   function renderFiles() {
@@ -3145,15 +3231,19 @@
     stopFilePlayback();
     const token = filePlayer.token;
     const id = String(file.id);
+    // File playback is a separate audio stream: stop any Read utterance (and ask the server to
+    // stop it) so the two cannot overlap. Pressing Read already stops file audio.
+    const owned = Array.from(ownedStarts.values()).filter((start) => start.kind !== "prepare");
+    for (const start of owned) retireOwnedStart(start);
+    stopLocalPlayback(false);
+    let stopRequest = Promise.resolve();
+    if (owned.length) stopRequest = stopOwnedStarts(owned);
+    else if (canStop(ui.snapshot)) stopRequest = action("/api/stop", {});
     try {
-      const blob = await fetchFileBlob(id, false);
+      await stopRequest;
       if (token !== filePlayer.token) return;
-      const url = URL.createObjectURL(blob);
-      if (token !== filePlayer.token) {
-        try { URL.revokeObjectURL(url); } catch (err) { /* ignore */ }
-        return;
-      }
-      const audio = new Audio(url);
+      const url = fileAudioUrl(id, false);
+      const audio = new Audio();
       audio.preload = "auto";
       // The stored WAV already includes speaking speed and configured pauses; play it as-is
       // without re-scaling tempo or inserting pauses again.
@@ -3195,6 +3285,8 @@
         filePlayer.paused = true;
         renderFilePlayer();
       };
+      audio.src = url;
+      audio.load();
       renderFilePlayer();
       try {
         await audio.play();
@@ -3214,18 +3306,15 @@
   async function downloadFile(file) {
     if (!file || !file.id) return;
     try {
-      const blob = await fetchFileBlob(file.id, true);
-      const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
-      link.href = url;
+      link.href = fileAudioUrl(file.id, true);
       link.download = fileDownloadName(file);
+      link.rel = "noopener";
       document.body.append(link);
       link.click();
       link.remove();
-      setTimeout(() => { try { URL.revokeObjectURL(url); } catch (err) { /* ignore */ } }, 1000);
     } catch (err) {
-      if (err && err.status === 403) handleAuthExpired();
-      else showError(t("files.error", { error: err && err.message ? err.message : String(err) }));
+      showError(t("files.error", { error: err && err.message ? err.message : String(err) }));
     }
   }
 
@@ -3296,6 +3385,7 @@
     if (!snap || snap.state !== "idle") return;
     const info = activeInfo();
     if (!info) return;
+    if (String(text ?? "").length > MAX_TEXT_CHARS) { showError(TEXT_TOO_LONG_MESSAGE); return; }
     const preview = !!options.preview;
     const settings = collectSpeakSettings({ preview });
     if (!settings.ok) {
@@ -3342,7 +3432,6 @@
       startClientPlayback(result.utterance_id, highlight, {
         highlightFull: ui.spokenFullText,
         highlightBase: ui.spokenBase,
-        submittedText: text,
         requestStartedAt: requestStart,
       });
     } else {
@@ -3360,6 +3449,7 @@
     // Play reads from the caret; an empty suffix at the end falls back to the whole text.
     const suffix = selectionSuffix(full, startIndex) || selectionSuffix(full, 0);
     if (!suffix) { showError("Bitte zuerst einen Text zum Vorlesen eingeben."); return; }
+    if (suffix.text.length > MAX_TEXT_CHARS) { showError(TEXT_TOO_LONG_MESSAGE); return; }
     await speakText(suffix.text, full, suffix.base);
   }
 
@@ -3449,7 +3539,23 @@
   }
   $("filePauseBtn").addEventListener("click", toggleFilePause);
   $("fileStopBtn").addEventListener("click", stopFilePlayback);
-  $("fileSeek").addEventListener("input", () => { seekFilePlayback($("fileSeek").value); });
+  const fileSeek = $("fileSeek");
+  fileSeek.addEventListener("input", () => { seekFilePlayback(fileSeek.value); });
+  fileSeek.addEventListener("pointerdown", () => { filePlayer.dragging = true; });
+  fileSeek.addEventListener("change", () => {
+    filePlayer.dragging = false;
+    seekFilePlayback(fileSeek.value);
+  });
+  window.addEventListener("pointerup", () => {
+    if (!filePlayer.dragging) return;
+    filePlayer.dragging = false;
+    renderFilePlayer();
+  });
+  window.addEventListener("pointercancel", () => {
+    if (!filePlayer.dragging) return;
+    filePlayer.dragging = false;
+    renderFilePlayer();
+  });
   $("fileVolume").addEventListener("input", () => { setFileVolume($("fileVolume").value); });
 
   // ---------- reading pauses and advanced seed controls ----------
@@ -3561,6 +3667,7 @@
     if (!window.confirm(t("pron.deleteConfirm", { name: entry.word }))) return;
     const result = await action("/api/pronunciation/delete", { entry_id: entry.id });
     if (!result) return;
+    applyPronunciationResult(result);
     showToast(t("pron.deletedToast"));
   }
 
@@ -3576,6 +3683,7 @@
       case_sensitive: $("pronCase").checked,
     });
     if (!result) return;
+    applyPronunciationResult(result);
     $("pronForm").reset();
     showToast(t("pron.addedToast", { name: word }));
   });
@@ -3598,12 +3706,16 @@
     }
   });
 
-  $("pronImportBtn").addEventListener("click", () => { if (!$("pronImportBtn").disabled) $("pronImportFile").click(); });
+  const pronImportBtn = $("pronImportBtn");
+  pronImportBtn.disabled = true;
+  pronImportBtn.addEventListener("click", () => { if (!pronImportBtn.disabled) $("pronImportFile").click(); });
   $("pronImportFile").addEventListener("change", async () => {
     const input = $("pronImportFile");
     const file = input.files && input.files[0];
     input.value = "";
     if (!file) return;
+    if (!ui.pronLoaded || ui.pronLoading) { showError(t("pron.notLoaded")); return; }
+    if (file.size > MAX_IMPORT_BYTES) { showError(t("import.tooLarge")); return; }
     let payload;
     try {
       payload = JSON.parse(await file.text());
@@ -3611,10 +3723,11 @@
       showError(t("pron.importInvalid"));
       return;
     }
-    const current = ((ui.snapshot && ui.snapshot.pronunciation) || []).length;
+    const current = (ui.pronEntries || []).length;
     if (current > 0 && !window.confirm(t("pron.importConfirm"))) return;
     const result = await action("/api/pronunciation/import", { export: payload });
     if (!result) return;
+    applyPronunciationResult(result);
     showToast(t("pron.importedToast", { count: (result.pronunciation || []).length }));
   });
 
@@ -3628,8 +3741,21 @@
     ui.voiceId = nextVoice ? nextVoice.id : "";
     rebuildVoiceOptions();
     $("voiceField").hidden = !showVoiceField(info, lang);
-    await pushSelection({ language: lang, voice_id: ui.voiceId || null });
-    await applyVoiceSpeed(nextVoice);
+    const result = await pushSelection({ language: lang, voice_id: ui.voiceId || null });
+    // The server filters voices by language, so the refreshed snapshot carries the options
+    // and chosen voice for the new language.
+    const updated = activeInfo();
+    const selection = (ui.snapshot && ui.snapshot.selection) || {};
+    const currentLang = selection.language || ui.language;
+    ui.language = currentLang;
+    const voices = updated ? voicesForLanguage(updated, currentLang) : [];
+    const selectedVoice = selection.voice_id || "";
+    if (selectedVoice && voices.some((v) => v.id === selectedVoice)) ui.voiceId = selectedVoice;
+    else if (!voices.some((v) => v.id === ui.voiceId)) ui.voiceId = voices.length ? voices[0].id : "";
+    rebuildVoiceOptions();
+    $("voiceSelect").value = ui.voiceId;
+    $("voiceField").hidden = !showVoiceField(updated, currentLang);
+    if (result) await applyVoiceSpeed(voices.find((v) => v.id === ui.voiceId) || null);
   });
   $("voiceSelect").addEventListener("change", async () => {
     ui.voiceId = $("voiceSelect").value;
@@ -3680,6 +3806,13 @@
   });
   // ---------- text editor: typing, scroll sync, drag & drop of text files ----------
   const MAX_TEXT_DROP_BYTES = 2 * 1024 * 1024;
+  // Same max text length as backend AppService (MAX_PREPARED_TEXT_CHARS = 200,000).
+  const MAX_TEXT_CHARS = 200000;
+  const TEXT_TOO_LONG_MESSAGE = "Der Text ist zu lang (höchstens 200.000 Zeichen).";
+  // Reject oversized JSON imports before file.text() loads them; stays below the 36 MB request body limit.
+  const MAX_IMPORT_BYTES = 25 * 1024 * 1024;
+  // Clone exports embed base64 audio (~4/3 of the 25 MB audio cap), so allow up to 35 MB.
+  const MAX_CLONE_IMPORT_BYTES = 35 * 1024 * 1024;
 
   async function loadDroppedTextFiles(fileList) {
     const files = Array.from(fileList || []);
@@ -3786,6 +3919,7 @@
     if (!ok) return;
     takeOwnedStartsForStop();
     stopLocalPlayback(false);
+    stopFilePlayback();
     try { await api("/api/shutdown", {}); } catch (err) { /* server may close the connection */ }
     ui.shutdown = true;
     clearTimeout(ui.pollTimer);
@@ -3811,6 +3945,7 @@
   });
   // Best effort: stop only this tab's own started request(s) when leaving the page.
   window.addEventListener("pagehide", () => {
+    stopFilePlayback();
     if (!TOKEN || !ownedStarts.size) return;
     const owned = Array.from(ownedStarts.values());
     nextStartEpoch();

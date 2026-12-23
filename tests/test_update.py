@@ -152,6 +152,27 @@ class UpdaterTests(unittest.TestCase):
         self.assertIn("nichts geladen", out)
         self.assertEqual((self.root / "app/main.py").read_text(encoding="utf-8"), "alt main\n")
 
+    def test_non_utf8_marker_raises_update_error(self) -> None:
+        marker = self.root / ".realtts-commit"
+        payload = "Grüße\n" + "a" * 40 + "\n"
+        for data in (payload.encode("utf-16"), payload.encode("cp1252")):
+            with self.subTest(encoding=len(data)):
+                marker.write_bytes(data)
+                with self.assertRaises(update.UpdateError) as ctx:
+                    update.read_local_commit(self.root)
+                self.assertIn("Lokaler Update-Marker konnte nicht gelesen werden", str(ctx.exception))
+                self.assertEqual(marker.read_bytes(), data)
+
+    def test_main_non_utf8_marker_reports_error_without_traceback(self) -> None:
+        marker = self.root / ".realtts-commit"
+        data = "Grüße\n".encode("utf-16")
+        marker.write_bytes(data)
+        with mock.patch.object(update, "check_remote", return_value=REMOTE):
+            code, out = self._run_main(["--check"])
+        self.assertEqual(code, 1)
+        self.assertIn("Lokaler Update-Marker konnte nicht gelesen werden", out)
+        self.assertEqual(marker.read_bytes(), data)
+
     def test_main_already_current(self) -> None:
         _write(self.root / ".realtts-commit", SHA + "\n")
         with mock.patch.object(update, "check_remote", return_value=REMOTE), \

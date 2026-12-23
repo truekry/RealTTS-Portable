@@ -26,37 +26,72 @@ class TaskController:
         self._manager = manager
         self.callbacks = callbacks or TaskCallbacks()
         self._lock = threading.Lock()
+        self._notify_lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._cancel: threading.Event | None = None
         self._kind: str | None = None
+        self._active = False
+        self._generation = 0
 
     # -- state ---------------------------------------------------------------
     def running_kind(self) -> str | None:
         with self._lock:
-            thread = self._thread
-            if thread is not None and thread.is_alive():
+            if self._active:
                 return self._kind
             return None
 
     def _start(self, kind: str, model_id: str, target) -> bool:
-        with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+        # Hold the notification lock across the whole transition so True is delivered
+        # before the worker can run and no later task can overtake a pending False.
+        with self._notify_lock:
+            with self._lock:
+                if self._active:
+                    return False
+                cancel = threading.Event()
+                self._generation += 1
+                generation = self._generation
+                self._cancel = cancel
+                self._kind = kind
+                self._active = True
+                thread = threading.Thread(
+                    target=self._run_worker,
+                    args=(generation, target, model_id, cancel),
+                    name=f"model-{kind}", daemon=True,
+                )
+                self._thread = thread
+            self.callbacks.on_state_changed(True)
+            try:
+                thread.start()
+            except Exception:  # noqa: BLE001
+                logging.exception("Task-Thread konnte nicht gestartet werden")
+                self._clear_state(generation)
+                self.callbacks.on_state_changed(False)
                 return False
-            cancel = threading.Event()
-            self._cancel = cancel
-            self._kind = kind
-            self._thread = threading.Thread(target=target, args=(model_id, cancel),
-                                            name=f"model-{kind}", daemon=True)
-            self._thread.start()
-        self.callbacks.on_state_changed(True)
         return True
 
-    def _finish(self) -> None:
+    def _run_worker(self, generation: int, target, model_id: str, cancel: threading.Event) -> None:
+        try:
+            target(model_id, cancel)
+        finally:
+            self._finish(generation)
+
+    def _clear_state(self, generation: int) -> bool:
         with self._lock:
+            if self._generation != generation or not self._active:
+                return False
             self._thread = None
             self._cancel = None
             self._kind = None
-        self.callbacks.on_state_changed(False)
+            self._active = False
+            return True
+
+    def _finish(self, generation: int) -> None:
+        # A newer task cannot have started while _active is True; clearing and notifying
+        # under the notification lock keeps stale finishes from following a newer True.
+        with self._notify_lock:
+            if not self._clear_state(generation):
+                return
+            self.callbacks.on_state_changed(False)
 
     # -- download ------------------------------------------------------------
     def start_download(self, model_id: str) -> bool:
@@ -81,15 +116,12 @@ class TaskController:
         except Exception as exc:  # noqa: BLE001
             logging.exception("Unerwarteter Downloadfehler")
             outcome, message = "failed", f"Unerwarteter Fehler beim Download: {exc}"
-        try:
-            if outcome == "finished":
-                self.callbacks.on_download_finished(model_id)
-            elif outcome == "cancelled":
-                self.callbacks.on_download_cancelled(model_id)
-            else:
-                self.callbacks.on_download_failed(model_id, message)
-        finally:
-            self._finish()
+        if outcome == "finished":
+            self.callbacks.on_download_finished(model_id)
+        elif outcome == "cancelled":
+            self.callbacks.on_download_cancelled(model_id)
+        else:
+            self.callbacks.on_download_failed(model_id, message)
 
     # -- verification ----------------------------------------------------------
     def start_verify(self, model_id: str) -> bool:
@@ -101,7 +133,4 @@ class TaskController:
         except Exception as exc:  # noqa: BLE001
             logging.exception("Integritätsprüfung fehlgeschlagen")
             ok, messages = False, [f"Prüfung fehlgeschlagen: {exc}"]
-        try:
-            self.callbacks.on_verify_finished(model_id, ok, messages)
-        finally:
-            self._finish()
+        self.callbacks.on_verify_finished(model_id, ok, messages)

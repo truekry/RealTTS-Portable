@@ -1,81 +1,149 @@
-# RealTTS Portable
+<p align="center">
+  <img src="app/web/static/favicon.svg" width="72" alt="">
+</p>
 
-**Version 1.4.3** · Portable Windows x64 text-to-speech app with a browser UI, embedded Python runtime and client-side audio playback. Source: <https://github.com/truekry/RealTTS-Portable> · MIT License for the original source (see [`LICENSE`](LICENSE)).
+<h1 align="center">RealTTS Portable</h1>
 
-RealTTS Portable runs offline after models are downloaded, needs no account, and sends no telemetry. Audio is played in the browser of the client PC that has the UI open (Web Audio API), so the server needs no audio output device. The bundled runtime under `python_embeded/` means no system Python installation is required.
+<p align="center">
+  Read text aloud and save narration as WAV files on Windows.<br>
+  <strong>Offline after model download · No account · No telemetry</strong>
+</p>
 
-## Features
+<p align="center">
+  <a href="https://github.com/truekry/RealTTS-Portable/releases/latest"><strong>Download for Windows x64</strong></a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#choose-a-model">Models</a> ·
+  <a href="#updating-and-rollback">Updating</a> ·
+  <a href="https://github.com/truekry/RealTTS-Portable/issues">Report a bug</a>
+</p>
 
-- **Six-tab browser UI** (English/German, light/dark themes, GitHub link and version in the sidebar):
-  - **Read** – **Active model** dropdown of locally installed models (empty at start; no model is loaded or activated automatically), text editor with drag & drop for text files, Play/Pause/Stop, **Render**, speaking speed, volume, language, voice and voice style; the current sentence is highlighted during playback. Play (or Ctrl+Enter) reads from the red caret position to the end of the text, or from the start when the caret is at the end or nothing readable follows; **Render** always renders the whole text from the start.
-  - **Model Library** – search, filters **All / Installed / CPU / GPU**, **Download**, **Load as active**, **Info** (size, languages, features, license, note, requirements, source), **Verify**, **Delete** and **Repair (download again)**.
-  - **Clone & Design** – reference voices, voice cloning uploads, OmniVoice voice profiles from attributes, default speed per created voice, JSON export/import for cloned voices.
-  - **Pronunciation Dictionary** – server-side word/phrase replacements with optional case sensitivity, per-entry audio test, deletion and JSON export/import.
-  - **Files** – persistent prepared WAV files under `cache/prepared_files` with preview, duration, size and date; **Play** plays the stored WAV unchanged, **Download**, **Delete** with confirmation; a shared player bar adds a seek/progress slider with time display, **Pause/Resume**, **Stop** and a volume slider.
-  - **Settings** – interface language, playback pre-buffer switch and size, reading pauses for sentence/line/paragraph, and **Advanced voice settings** at the bottom of the tab (integer Seed or empty for a random seed per generation), shown only when the loaded model supports seeds (OmniVoice, Qwen).
-- **Render** – synthesizes the whole text from the start paragraph by paragraph and bakes speaking speed (WSOLA) and reading pauses into a persistent WAV named `YYYY_MM_DD_<first 4 seed digits>.wav` (e.g. `2026_12_22_1234.wav`); stored files are replayed unchanged.
-- **Engines and models** – OmniVoice (24 kHz; OmniVoice Fast runtime under `bin/omnivoice/runtime/` with shared runtime DLLs under `bin/omnivoice/shared/`; CUDA with Vulkan fallback, CPU only when explicitly selected, no automatic CPU fallback), Qwen3-TTS (CUDA 12 runtime under `bin/qwen/runtime/`), Piper (CPU backup). Model weights are not bundled; they are downloaded from pinned Hugging Face URLs and verified by SHA-256.
-- **Bundled native runtimes** – OmniVoice Fast (`bin/omnivoice/runtime/` with shared DLLs in `bin/omnivoice/shared/`) and the Qwen CUDA runtime (`bin/qwen/runtime/`) are the fixed defaults and need no environment switch; both are verified against pinned SHA-256 hashes and fail closed on missing, extra or tampered files. The OmniVoice CUDA plugin `bin/omnivoice/cuda/ggml-cuda.dll` is separately verified.
-- **Optional local diagnostics** – off by default; enable with `REALTTS_PERFORMANCE_LOG=1` (disable GPU sampling with `REALTTS_PERFORMANCE_GPU=0`). Logs stay local and can include the GPU UUID while GPU sampling is active; review before sharing.
-- **GitHub updater** – `Update.bat` (separate from `Start.bat`) updates to the latest commit on `main` with verified TLS, integrity checks and automatic rollback, and shows per-file download progress in the console; user data, models, voices, settings and `python_embeded/` are preserved.
-- **Access** – localhost only by default; optional LAN server mode in `config/config.yaml` with access-token login (plain HTTP; the token is sent unencrypted on the local network).
-- **Privacy and security** – no telemetry is sent; runtime data stays local, and release packages are built from Git-tracked files plus `python_embeded/` with no private data, secrets, models, voices, logs or caches (bundled upstream binaries may contain upstream CI paths). Keep the folder private before sharing; delete `config/access_token.txt` to rotate the token.
+![RealTTS Portable reading a short story with OmniVoice and highlighting the current sentence](docs/screenshots/read.png)
+
+**Version 1.4.3** focuses on reliable playback, long renders and protecting saved audio. The planned feature set is complete. Future updates will focus on significant bugs and features requested by users.
 
 ## Quick start
 
-1. Extract the release ZIP to a writable folder (about 1.5 GB, plus room for models, which range from ~60 MB to ~3.2 GB).
-2. Run `Start.bat`; the console shows and opens the local address (default `http://127.0.0.1:8765/`). Only one instance runs per folder, and a busy port fails with a message.
-3. In **Model Library**, download a model and click **Load as active** (or pick it in the Read tab's **Active model** dropdown). OmniVoice Q8_0 is the recommended default.
-4. Enter text, place the red caret where playback should start, and press Play (falls back to the start when the caret is at the end), or **Render** to save the whole text as a persistent WAV in **Files**.
+1. Download **`RealTTS-Portable-1.4.3-win64.zip`** from [Releases](https://github.com/truekry/RealTTS-Portable/releases/latest). Choose the Windows asset: GitHub's automatic source archives omit the embedded Python runtime.
+2. Extract the ZIP to a writable folder and double-click **`Start.bat`**. Keep the console open. Your browser opens at `http://127.0.0.1:8765/` by default.
+3. Open **Model Library**, choose a model, click **Download**, then **Load as active**. On later launches, pick an installed model from **Active model** in **Read**.
+4. Paste text or drop a text file into the editor. Press **Ctrl + Enter** to listen, or choose **Render** to save a WAV in **Files**.
 
-Requirements: Windows 10/11 x64 and a modern browser with Web Audio API. OmniVoice and Qwen need a CUDA-capable NVIDIA GPU and driver (OmniVoice falls back to Vulkan; the planned CUDA test target is compute capability 7.5, e.g. RTX 2070 SUPER). Piper runs on CPU.
+**Requirements:** Windows 10/11 x64, a modern browser with Web Audio, and about 1.5 GB of free space for the app, plus models and recordings. Python is included. The interface supports English and German, with light and dark themes.
+
+## Choose a model
+
+| Start with | Best for | Hardware | Download |
+| --- | --- | --- | ---: |
+| **Piper** | A quick first listen. Voices in English, German, French and Spanish. | CPU | 63–114 MB per voice |
+| **OmniVoice Q8_0** | Multilingual narration, voice profiles and cloning. Recommended for personal use. | CUDA or Vulkan; CPU by request | 945 MB |
+| **Qwen3-TTS** | Preset speakers, voice design or cloning, depending on the model variant. | NVIDIA GPU with a CUDA 12 compatible driver | 1.26–2.34 GB |
+
+Open **Info** in the library for languages, features, source and license. Other OmniVoice variants range from 660 MB to 3.19 GB. **OmniVoice weights are licensed for non-commercial use only.** Check individual voice licenses before publishing audio.
+
+| Model Library | Files |
+| :---: | :---: |
+| [![Browse available models and check installation status](docs/screenshots/models.png)](docs/screenshots/models.png) | [![Play a rendered WAV, seek and adjust volume](docs/screenshots/files.png)](docs/screenshots/files.png) |
+
+## Reading and recording
+
+| Action | What happens |
+| --- | --- |
+| **Play** or **Ctrl + Enter** | Starts at the red caret. If no readable text follows, playback starts at the beginning. The current sentence is highlighted. |
+| **Pause** or **Stop** | Pause and resume with the transport buttons. Press **Esc** to stop. |
+| **Render** | Saves the entire text from the beginning, including speaking speed and pauses, as a 24 kHz mono WAV. |
+| **Files** | Play, seek, download or delete saved recordings. Playback uses the original WAV even if you change the voice or speed later. |
+
+- **Clone & Design:** upload a reference recording or build a voice profile using supported models. Set a default speed per voice and import or export cloned voices as JSON. Only clone voices with the owner's explicit permission.
+- **Pronunciation Dictionary:** teach the reader a name, abbreviation or phrase. Preview a replacement, set case sensitivity and export your dictionary before replacing it with an import.
+- **Settings:** adjust sentence, line and paragraph pauses or pre-buffer audio for smoother playback. With OmniVoice or Qwen loaded, enter a seed under **Advanced voice settings** to repeat a take, or leave it blank for a random seed.
+
+> **Storage limits:** Up to 200,000 characters per text and two hours per render. Saved audio has a 4 GiB quota with 512 MiB of free disk space reserved. If a render would exceed the limits, download and remove older recordings in **Files**, or split the text into shorter sections.
 
 ## Updating and rollback
 
-- **1.3.1/1.4/1.4.1/1.4.2 → 1.4.3:** `Update.bat` can update a 1.3.1, 1.4, 1.4.1 or 1.4.2 folder in place; program files and the native runtime bundles under `bin/` are delivered as updated files. Use the fresh 1.4.3 release ZIP for an exact installation and keep the previous folder for rollback.
-- **Upgrading from 1.2 or 1.3:** do not use the old `Update.bat`, which could fall back to an unverified TLS connection. Close the app, extract the current release ZIP into a new empty folder, and copy `config/settings.json`, `config/access_token.txt`, customized `config/config.yaml`, `voices/` and `models/` (optionally `logs/`) into it; then start the new folder with `Start.bat`. Browser UI preferences stay in `localStorage`.
-- **Rollback:** close the app and reopen the previous folder or a fresh extraction of the previous release ZIP, keeping `config/`, `voices/`, `models/` and `logs/`. For an in-place rollback, restore the program files (`app/`, `bin/`, `tests/`, launchers, `README.md`, `package_release.py`, `config/models.json`, `LICENSE`) from the old ZIP and keep user data. Do not delete bundled DLLs manually; the updater does not re-download unchanged files.
-- Release packages must be built with `package_release.py` (Git-tracked files plus `python_embeded/`, clean runtime data), not by zipping the working folder.
+Close RealTTS and back up your data before updating. For an exact release and easy rollback, extract the new ZIP into a **new folder** and keep the previous one.
 
-## Data and storage
+| Installed version | How to update |
+| --- | --- |
+| **1.3.1, 1.4, 1.4.1 or 1.4.2** | Run **`Update.bat`** for the latest commit on `main`. It shows download progress, checks integrity and rolls back failed updates. It preserves user data and the embedded Python runtime. |
+| **1.2 or 1.3** | **Use a fresh ZIP.** The old updater could fall back to an unverified TLS connection. |
 
-- `config/config.yaml` – server mode, bind address, port, access token, open-browser behavior; `config/models.json` – pinned model catalog.
-- `config/settings.json` – runtime settings (volume, speed, selections); unreadable files are backed up as `config/settings.json.corrupt-<timestamp>` before replacement.
-- `voices/` – uploaded reference voices, saved voice profiles and `pronunciation.json`; `models/` – downloaded weights and `.part` files for resumable downloads.
-- `logs/` and `cache/` – runtime logs and caches, single-instance lock `cache/realtts.lock`, persistent prepared files under `cache/prepared_files`; temporary session chapters under `cache/chapter_store/session-*` are removed on shutdown or at the next start.
-- `.realtts-commit` – commit marker of the last installed update; browser `localStorage` – UI preferences (language, theme, pauses, buffer, access token in server mode).
+For a fresh installation, copy the following from the closed app. To roll back, reopen the previous folder. Keep the new `config/models.json` with its corresponding program version.
 
-## Repository layout
+| Keep | Contains |
+| --- | --- |
+| `config/settings.json`, `config/config.yaml`, `config/access_token.txt` | Settings, server configuration and private access token |
+| `voices/` | Reference audio, voice profiles and pronunciation dictionary |
+| `models/` | Downloaded model weights and resumable partial downloads |
+| **`cache/prepared_files/`** | **Saved recordings. Copy this whole folder, including `index.json` and the WAVs.** |
 
-```text
-RealTTS-Portable/
-├─ Start.bat                  # Launches the server and opens the local UI
-├─ Update.bat                 # Separate GitHub updater (latest main commit)
-├─ package_release.py         # Builds a clean release folder or ZIP
-├─ app/                       # Server, updater, core logic, engines and web UI
-├─ bin/                       # Per-engine runtimes: omnivoice/{runtime,shared,cuda}, qwen/runtime, licenses
-├─ config/                    # config.yaml, models.json (pinned catalog)
-├─ voices/                    # User voices, profiles and pronunciation.json (runtime data)
-├─ models/                    # Downloaded model weights (runtime data)
-├─ python_embeded/            # Embedded Python 3.12 runtime (in release ZIP, excluded from Git)
-└─ tests/                     # Offline self-tests, benchmarks and optional smoke checks
+If `index.json` goes missing, RealTTS leaves the WAVs in place and blocks new saves. Restore the matching index from backup, or move the recordings to a safe folder before rendering again.
+
+## Troubleshooting
+
+<details>
+<summary><strong>Nothing plays, the page won't open, or a model won't load</strong></summary>
+
+- Check the address in the console. Only one instance can run per folder. If the port is busy, change `port` in `config/config.yaml` or use `0` to choose a free port.
+- No model loads automatically. Pick one in **Read**. For a damaged download, use **Verify** and **Repair** in **Model Library**. Downloads use pinned Hugging Face URLs and SHA-256 checks.
+- Audio plays in the browser that opened the page. Check its output device, tab mute and volume. The server needs no audio device.
+- Missing or altered native runtime files can prevent loading. Restore a fresh release ZIP; the updater may skip unchanged files.
+
+</details>
+
+<details>
+<summary><strong>Run OmniVoice on CPU or Vulkan</strong></summary>
+
+By default, OmniVoice tries CUDA, then Vulkan. The `cuda` setting also allows Vulkan fallback. Use `vulkan` for Vulkan only. CPU mode requires an explicit choice. In PowerShell, from the extracted folder:
+
+```powershell
+$env:REALTTS_OMNIVOICE_BACKEND = "cpu"
+.\Start.bat
 ```
 
-## Tests and acceptance
+In Command Prompt, run `set REALTTS_OMNIVOICE_BACKEND=cpu` before `Start.bat`. Close that terminal to discard the setting.
 
-Run with the bundled interpreter from the portable folder: `python_embeded\python.exe tests\test_*.py` (core, web, engines, updater, packaging, playback, chapter store) and `node --test tests\test_helpers.js`. Tests use temporary folders and skip model-dependent checks when weights are absent; optional benchmarks and smoke checks (native runtime, browser smoke, network download) live under `tests/`.
+</details>
 
-Acceptance for 1.4.2: 508 Python tests (1 skipped), 64 Node tests, 28/28 headless Chrome scenarios, the offline upgrade check and the package build passed. Native GPU/model runs, loopback audio measurements and human listening checks remain open.
+<details>
+<summary><strong>LAN access, privacy and diagnostics</strong></summary>
 
-## Licensing, sources and third-party components
+RealTTS listens on localhost by default. To share the interface on a trusted LAN, set `server-mode: true` in `config/config.yaml`. Clients share one playback and control state. **HTTP is unencrypted:** anyone able to observe the connection can read the token, text and audio. Keep the service off the public internet.
 
-- **RealTTS Portable** source: MIT (see [`LICENSE`](LICENSE)); created with AI assistance (DeepSeek).
-- **Qwen3-TTS**: base models and Serveurperso/Qwen3-TTS-GGUF conversions under Apache-2.0; native `qwentts.cpp` / RealtimeTTS runtime under MIT.
-- **OmniVoice**: weights from k2-fsa/OmniVoice and Serveurperso/OmniVoice-GGUF under **CC-BY-NC 4.0 (non-commercial)**; `omnivoice.cpp` runtime (MIT), Higgs Audio v2 tokenizer (Apache-2.0), optional CUDA plugin `bin/omnivoice/cuda/ggml-cuda.dll` containing ggml (MIT).
-- **Piper**: `piper-tts` / `piper1-gpl` runtime under GPL-3.0-or-later; voices from rhasspy/piper-voices under their own licenses (e.g. Siwis CC-BY 4.0).
-- **Bundled native runtimes**: `bin/qwen/runtime/` (qwentts.cpp and ggml, MIT, standard Qwen runtime) and `bin/omnivoice/runtime/` (MIT, `omnivoice.cpp df5059a`, GGML `d5152bf4`, standard OmniVoice runtime; its VC runtime DLLs are copies from `bin/omnivoice/shared/`, which keeps the shared GGML/VC support DLLs).
-- **Runtime and libraries**: Python 3.12 embeddable (PSF), ONNX Runtime (MIT), PyYAML (MIT), NVIDIA CUDA Runtime/cuBLAS/nvrtc 12.9 (NVIDIA CUDA Toolkit EULA; driver not included), Mozilla CA bundle `app/cacert.pem`, and transitive dependencies (NumPy, SoundFile, etc.) under their own licenses.
-- Bundled license texts: [`bin/licenses/omnivoice.txt`](bin/licenses/omnivoice.txt), [`bin/licenses/ggml-omnivoice.txt`](bin/licenses/ggml-omnivoice.txt), [`bin/licenses/qwentts.txt`](bin/licenses/qwentts.txt); other license details are in the `.dist-info` folders under `python_embeded/Lib/site-packages/`.
-- Inspiration: VoiceStudio by debpalash (AGPL-3.0 application; attribute taxonomy and presets reference only, no assets included).
+Leave `access-token` empty to generate a token. To rotate it, close RealTTS, remove `config/access_token.txt` and restart. Custom tokens require at least 12 characters using letters A–Z, a–z, digits, `_` or `-`. Browser preferences and the server-mode token are stored in local storage when available.
 
-Licensing notes are not legal advice; redistributors must check and comply with the applicable licenses themselves. Only clone voices with the explicit permission of the voice owner; do not use the software for unauthorized voice cloning, impersonation, fraud or other illegal activity.
+Logs stay under `logs/`. Optional local performance logging (`REALTTS_PERFORMANCE_LOG=1`) can include the GPU UUID. Set `REALTTS_PERFORMANCE_GPU=0` to disable GPU sampling. Review logs before sharing. Keep your working folder private.
+
+</details>
+
+<details>
+<summary><strong>Testing and packaging</strong></summary>
+
+From the portable folder in PowerShell, with Node.js 22 and Chrome for browser tests:
+
+```powershell
+foreach ($test in Get-ChildItem tests\test_*.py) {
+    & .\python_embeded\python.exe $test.FullName
+    if ($LASTEXITCODE) { throw $test.Name }
+}
+node --test tests\test_helpers.js
+.\python_embeded\python.exe tests\browser_smoke.py
+```
+
+Some Python checks need installed weights. Browser smoke tests use a deterministic test voice. See `tests/native_smoke.py`, `tests/integration_check.py` and `tests/network_download_check.py` for real engine, HTTP and download checks.
+
+Build releases with [`package_release.py`](package_release.py) from a clean Git checkout containing `python_embeded/`. It validates native bundles, copies tracked files and the embedded runtime, excludes private runtime data and records the commit in `.realtts-commit`. Never distribute a ZIP of your working folder.
+
+</details>
+
+## Licensing and credits
+
+The original RealTTS Portable source is [MIT licensed](LICENSE) and was created with AI assistance (DeepSeek). Models, voices and bundled components have their own terms.
+
+- **OmniVoice:** k2-fsa/OmniVoice and Serveurperso/OmniVoice-GGUF weights under **CC BY-NC 4.0**. [omnivoice.cpp](bin/licenses/omnivoice.txt) (`df5059a`) and [GGML](bin/licenses/ggml-omnivoice.txt) (`d5152bf4`, including the CUDA plugin) under MIT. Higgs Audio v2 tokenizer under Apache-2.0.
+- **Qwen3-TTS:** base models and Serveurperso/Qwen3-TTS-GGUF conversions under Apache-2.0. [qwentts.cpp](bin/licenses/qwentts.txt), RealtimeTTS and GGML under MIT.
+- **Piper:** `piper-tts` / `piper1-gpl` under GPL-3.0-or-later. Voices from rhasspy/piper-voices have individual licenses, including Siwis under CC BY 4.0.
+- **Runtime:** Python 3.12 embeddable (PSF), ONNX Runtime and PyYAML (MIT), NVIDIA CUDA Runtime/cuBLAS/nvrtc 12.9 (NVIDIA CUDA Toolkit EULA; driver excluded), Mozilla CA bundle and dependencies including NumPy and SoundFile. See `python_embeded/Lib/site-packages/*.dist-info/` for package notices.
+- **Inspiration:** VoiceStudio by debpalash (AGPL-3.0), referenced for attribute taxonomy and presets. No assets included.
+
+Redistributors must verify the applicable license terms. Do not use RealTTS for unauthorized voice cloning, impersonation, fraud or other illegal activity.

@@ -38,7 +38,7 @@ _GPU_FIELD_KEYS = {
 }
 _SAFE_UUID_RE = re.compile(r"^(GPU|MIG)-[A-Za-z0-9_.:-]{1,80}$")
 
-_NVIDIA_HINT = (
+NVIDIA_REQUIRED_MESSAGE = (
     "Qwen3-TTS benötigt eine NVIDIA-GPU mit CUDA-12-kompatiblem Treiber. "
     "OmniVoice kann auch ohne NVIDIA-GPU über Vulkan oder CPU laufen. "
     "Piper läuft ohne GPU auf der CPU und ist als Alternative verfügbar."
@@ -75,17 +75,17 @@ def detect_gpu() -> GpuInfo:
     except FileNotFoundError:
         return GpuInfo(
             False,
-            error=f"Keine NVIDIA-GPU erkannt: nvidia-smi wurde nicht gefunden. {_NVIDIA_HINT}",
+            error=f"Keine NVIDIA-GPU erkannt: nvidia-smi wurde nicht gefunden. {NVIDIA_REQUIRED_MESSAGE}",
         )
     except subprocess.TimeoutExpired:
         return GpuInfo(
             False,
-            error=f"NVIDIA-Treiber antwortet nicht (nvidia-smi Zeitüberschreitung). {_NVIDIA_HINT}",
+            error=f"NVIDIA-Treiber antwortet nicht (nvidia-smi Zeitüberschreitung). {NVIDIA_REQUIRED_MESSAGE}",
         )
     except OSError as exc:
         return GpuInfo(
             False,
-            error=f"NVIDIA-Treiber konnte nicht abgefragt werden: {exc}. {_NVIDIA_HINT}",
+            error=f"NVIDIA-Treiber konnte nicht abgefragt werden: {exc}. {NVIDIA_REQUIRED_MESSAGE}",
         )
 
     if completed.returncode != 0:
@@ -95,19 +95,19 @@ def detect_gpu() -> GpuInfo:
             False,
             error=(
                 "NVIDIA-Treiber nicht nutzbar (nvidia-smi meldet: "
-                f"{hint}). Bitte den NVIDIA-Treiber aktualisieren. {_NVIDIA_HINT}"
+                f"{hint}). Bitte den NVIDIA-Treiber aktualisieren. {NVIDIA_REQUIRED_MESSAGE}"
             ),
         )
 
     lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
     if not lines:
-        return GpuInfo(False, error=f"Keine NVIDIA-GPU gefunden (nvidia-smi liefert keine Geräte). {_NVIDIA_HINT}")
+        return GpuInfo(False, error=f"Keine NVIDIA-GPU gefunden (nvidia-smi liefert keine Geräte). {NVIDIA_REQUIRED_MESSAGE}")
 
     try:
         name, driver, memory = [part.strip() for part in lines[0].split(",")[:3]]
         memory_mb = int(float(memory))
     except ValueError:
-        return GpuInfo(False, error=f"nvidia-smi-Ausgabe nicht lesbar: {lines[0]}. {_NVIDIA_HINT}")
+        return GpuInfo(False, error=f"nvidia-smi-Ausgabe nicht lesbar: {lines[0]}. {NVIDIA_REQUIRED_MESSAGE}")
 
     return GpuInfo(True, name=name, driver=driver, memory_mb=memory_mb)
 

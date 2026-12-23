@@ -249,6 +249,16 @@
     "Stimmstil-Anweisungen unterstützt nur Qwen3-TTS 1.7B CustomVoice. Bitte das Feld leeren.":
       "Voice style instructions are only supported by Qwen3-TTS 1.7B CustomVoice. Please clear the field.",
     "Die Audiodatei konnte nicht dekodiert werden.": "The audio file could not be decoded.",
+    "Der Text ist zu lang (höchstens 200.000 Zeichen).":
+      "The text is too long (max. 200,000 characters).",
+    "Die Audiodatei ist zu lang (höchstens 2 Stunden).":
+      "The audio file is too long (max. 2 hours).",
+    "Nicht genügend freier Speicherplatz für vorbereitete Audiodateien.":
+      "Not enough free disk space for prepared audio files.",
+    "Freier Speicherplatz für vorbereitete Audiodateien konnte nicht ermittelt werden.":
+      "Free disk space for prepared audio files could not be determined.",
+    "Speicherkontingent für vorbereitete Audiodateien ist erschöpft.":
+      "Storage quota for prepared audio files is exhausted.",
     "Für OmniVoice ist das Transkript der Referenzaufnahme erforderlich (der genaue gesprochene Text der Audiodatei).":
       "For OmniVoice the transcript of the reference recording is required (the exact spoken text of the audio file).",
     "Keine Audioausgabe verfügbar.": "No audio output available.",
@@ -553,6 +563,18 @@
     return text;
   }
 
+  // Error banner policy: a locally shown error stays visible across state refreshes until
+  // dismissed or cleared by a successful action; server errors show unless dismissed.
+  function errorBannerView(localError, serverError, dismissedError) {
+    const local = String(localError || "");
+    if (local) return { visible: true, message: local, source: "local" };
+    const server = String(serverError || "");
+    if (server && server !== String(dismissedError || "")) {
+      return { visible: true, message: server, source: "server" };
+    }
+    return { visible: false, message: "", source: "" };
+  }
+
   // ---------- polling cadence ----------
   // Poll slowly while idle; stay fast while a model is loading, playing, or a task runs.
   function pollDelay(snap) {
@@ -627,6 +649,28 @@
   function shouldSendFinish(state, isCurrent) {
     if (!state || !isCurrent) return false;
     return !(state.finishedSent || state.finishing || state.aborted);
+  }
+
+  // ---------- model list / voice control signatures ----------
+  // Model buttons only need a rebuild when the visible entries themselves change. Download
+  // progress (have/part_files/task) is synced into existing badges in place.
+  function modelListSignature(models) {
+    const list = Array.isArray(models) ? models : [];
+    return JSON.stringify(list.map((m) => [m && m.id, m && m.size, m && m.engine]));
+  }
+
+  // Only the selected language's voices matter for the language/voice controls; the server
+  // sends voices filtered by selection, so this stays small. Clone/design identities cover
+  // uploads, deletes and renames.
+  function voicesSignature(info, language) {
+    if (!info || !info.id) return "";
+    const lang = String(language || "");
+    const voices = (Array.isArray(info.voices) ? info.voices : [])
+      .filter((v) => v && v.language === lang)
+      .map((v) => [v.id, v.label, v.speed]);
+    const clones = (Array.isArray(info.clones) ? info.clones : []).map((c) => [c && c.id, c && c.name]);
+    const designs = (Array.isArray(info.designs) ? info.designs : []).map((d) => [d && d.id, d && d.name]);
+    return JSON.stringify([info.id, lang, clones, designs, voices.length, voices]);
   }
 
   // ---------- model detail panel signature ----------
@@ -742,11 +786,6 @@
     return makeChapterSession(cryptoObj);
   }
 
-  // Automatic replay is only allowed when the server confirms compatibility; anything else falls back fresh.
-  function isChapterCompatibleResponse(payload) {
-    return !!payload && payload.compatible === true;
-  }
-
   // Download name for a prepared file: server filename first, then safe title/id fallback.
   function preparedFileName(file) {
     const entry = file && typeof file === "object" ? file : {};
@@ -798,11 +837,6 @@
       out[key] = value;
     }
     return out;
-  }
-
-  function pausesAreZero(pauses) {
-    const parsed = parsePauses(pauses);
-    return !!parsed && parsed.sentence === 0 && parsed.line === 0 && parsed.paragraph === 0;
   }
 
   function serializePauseSettings(pauses) {
@@ -868,17 +902,6 @@
     return { ok: true, generation: out };
   }
 
-  function canonicalGeneration(generation) {
-    if (!generation || typeof generation !== "object" || Array.isArray(generation)) return "{}";
-    const sorted = {};
-    for (const key of Object.keys(generation).sort()) {
-      const value = generation[key];
-      if (value === undefined || value === null) continue;
-      sorted[key] = value;
-    }
-    return JSON.stringify(sorted);
-  }
-
   // Startup policy: OmniVoice/Qwen use the configured prebuffer when enabled; other engines ignore it.
   function startupPlan(input) {
     const st = input || {};
@@ -906,198 +929,20 @@
     return diff > 0.001 ? diff : 0;
   }
 
-  function shouldOfferPreparation(gaps) {
-    const n = Number(gaps);
-    return Number.isFinite(n) && n >= 2;
-  }
-
-  function estimateRemainingSeconds(input) {
-    const st = input || {};
-    const total = Number(st.totalChars);
-    const processed = Number(st.processedChars);
-    const elapsed = Number(st.elapsedSeconds);
-    if (!Number.isFinite(total) || !Number.isFinite(processed) || !Number.isFinite(elapsed)) return null;
-    if (total <= 0 || processed <= 0 || elapsed < 0) return null;
-    if (processed >= total) return 0;
-    return (elapsed / processed) * (total - processed);
-  }
-
-  // ---------- chapter mapping and automatic replay identity ----------
-  // Dictionary rules that affect synthesis: trimmed word/replacement/case flag in the
-  // same effective order as Python's compile_dictionary (longest word first, stable).
-  function normalizePronunciation(entries) {
-    const list = Array.isArray(entries) ? entries : [];
-    const normalized = [];
-    for (const entry of list) {
-      if (!entry || typeof entry !== "object") continue;
-      const word = String(entry.word ?? "").trim();
-      if (!word) continue;
-      normalized.push({
-        word,
-        replacement: String(entry.replacement ?? "").trim(),
-        case_sensitive: !!entry.case_sensitive,
-      });
-    }
-    return normalized
-      .map((item, index) => ({ item, index }))
-      .sort((a, b) => (b.item.word.length - a.item.word.length) || (a.index - b.index))
-      .map(({ item }) => item);
-  }
-
-  // Snapshot IDs whose local text is no longer needed after eviction, cancel or failure.
-  // maxOrder is the snapshot order at refresh start so a prepare completing during that
-  // refresh is not mistaken for an evicted chapter.
-  function staleChapterSnapshotIds(snapshots, chapters, maxOrder) {
-    const limit = Number.isFinite(Number(maxOrder)) ? Number(maxOrder) : Infinity;
-    const byId = new Map();
-    for (const chapter of Array.isArray(chapters) ? chapters : []) {
-      if (chapter && chapter.chapter_id) byId.set(String(chapter.chapter_id), chapter);
-    }
-    const stale = [];
-    const seen = new Set();
-    for (const snapshot of Array.isArray(snapshots) ? snapshots : []) {
-      if (!snapshot || !snapshot.chapter_id) continue;
-      const id = String(snapshot.chapter_id);
-      if (seen.has(id)) continue;
-      const chapter = byId.get(id);
-      const order = Number.isFinite(Number(snapshot.order)) ? Number(snapshot.order) : 0;
-      let remove = false;
-      if (!chapter) {
-        remove = order <= limit;
-      } else if (chapter.state === "cancelled" || chapter.state === "failed") {
-        remove = true;
-      }
-      if (remove) {
-        seen.add(id);
-        stale.push(id);
-      }
-    }
-    return stale;
-  }
-
-  function chapterRequestKey(request) {
-    const r = request || {};
-    return JSON.stringify([
-      String(r.full ?? ""),
-      String(r.trimmed ?? ""),
-      Number(r.origin) || 0,
-      String(r.model_id ?? ""),
-      String(r.voice_id ?? ""),
-      String(r.instruct ?? "").trim(),
-      String(r.language ?? ""),
-      canonicalGeneration(r.generation),
-      normalizePronunciation(r.pronunciation),
-    ]);
-  }
-
-  function chapterMatchesRequest(snapshot, request) {
-    if (!snapshot || !request) return false;
-    return chapterRequestKey(snapshot) === chapterRequestKey(request);
-  }
-
-  function chapterSnapshot(chapterId, request, order = 0) {
-    const r = request || {};
-    return {
-      chapter_id: String(chapterId || ""),
-      full: String(r.full ?? ""),
-      trimmed: String(r.trimmed ?? ""),
-      origin: Math.max(0, Math.trunc(Number(r.origin) || 0)),
-      model_id: String(r.model_id ?? ""),
-      voice_id: String(r.voice_id ?? ""),
-      instruct: String(r.instruct ?? "").trim(),
-      language: String(r.language ?? ""),
-      generation: { ...(r.generation || {}) },
-      pronunciation: normalizePronunciation(r.pronunciation),
-      order: Number(order) || 0,
-    };
-  }
-
-  function chapterUsable(chapter) {
-    if (!chapter || !chapter.chapter_id) return false;
-    return chapter.state === "ready" && Number(chapter.segments) > 0;
-  }
-
-  function findChapterSegment(starts, cpOffset) {
-    if (!Array.isArray(starts)) return -1;
-    const target = Number(cpOffset);
-    if (!Number.isInteger(target) || target < 0) return -1;
-    for (let i = 0; i < starts.length; i += 1) {
-      const value = Number(starts[i]);
-      if (Number.isInteger(value) && value === target) return i;
-    }
-    return -1;
-  }
-
-  // Code-point offset of a UTF-16 cursor position relative to the prepared trimmed text.
-  function cursorChapterOffset(snapshot, full, baseUtf16) {
-    if (!snapshot) return null;
-    const doc = String(full ?? "");
-    if (doc !== String(snapshot.full ?? "")) return null;
-    const origin = Number(snapshot.origin);
-    const base = Number(baseUtf16);
-    if (!Number.isInteger(origin) || !Number.isInteger(base) || origin < 0 || base < origin || base > doc.length) return null;
-    const trimmed = String(snapshot.trimmed ?? "");
-    if (doc.slice(origin, origin + trimmed.length) !== trimmed) return null;
-    if (base > origin + trimmed.length) return null;
-    return utf16ToCp(doc, base) - utf16ToCp(doc, origin);
-  }
-
-  // Returns only exact verified boundaries of a matching, usable take. Mid-segment starts return null.
-  function findChapterForCursor(input) {
-    const args = input || {};
-    const chapters = Array.isArray(args.chapters) ? args.chapters : [];
-    const snapshots = Array.isArray(args.snapshots) ? args.snapshots : [];
-    const request = args.request || {};
-    const cursorCp = Number(args.cursorCp);
-    if (!Number.isInteger(cursorCp) || cursorCp < 0) return null;
-    const usableById = new Map();
-    for (const chapter of chapters) {
-      if (chapterUsable(chapter)) usableById.set(String(chapter.chapter_id), chapter);
-    }
-    const candidates = [];
-    snapshots.forEach((snapshot, index) => {
-      if (!snapshot || !chapterMatchesRequest(snapshot, request)) return;
-      const chapter = usableById.get(String(snapshot.chapter_id));
-      if (!chapter) return;
-      const segmentIndex = findChapterSegment(Array.isArray(chapter.starts) ? chapter.starts : [], cursorCp);
-      if (segmentIndex < 0) return;
-      const order = Number.isFinite(Number(snapshot.order)) ? Number(snapshot.order) : index;
-      candidates.push({ chapter, snapshot, segmentIndex, order, index });
-    });
-    if (!candidates.length) return null;
-    candidates.sort((a, b) => (b.order - a.order) || (b.index - a.index));
-    const best = candidates[0];
-    return {
-      chapter_id: String(best.chapter.chapter_id),
-      segment_index: best.segmentIndex,
-      chapter: best.chapter,
-      snapshot: best.snapshot,
-    };
-  }
-
-  // Replay metadata spans are code-point offsets relative to the whole prepared trimmed text.
-  function chapterMetaRange(snapshot, meta) {
-    if (!snapshot || !meta || meta.silence) return null;
-    const full = String(snapshot.full ?? "");
-    const base = Math.max(0, Math.trunc(Number(snapshot.origin) || 0));
-    return highlightRange(full, meta, full, base);
-  }
-
   return {
     decodePcmBase64, isTextFile, formatBytes, formatSeconds, formatMediaTime, highlightRange, nextVoiceForLanguage,
-    translateMessage, translateVerifyMessage, nextStateVersion, retryFinish,
+    translateMessage, translateVerifyMessage, errorBannerView,
+    nextStateVersion, retryFinish,
     pollDelay, audioPumpAction, audioResponseAction, audioBufferDecision,
     playbackPauseDecision, snapshotPlayerAction, shouldSendFinish,
     modelDetailSignature, editedVoiceSpeedTarget,
+    modelListSignature, voicesSignature,
     cpToUtf16, utf16ToCp, normalizeNewlines, selectionLeftEdge, selectionSuffix,
-    makeChapterSession, makeRequestId, isChapterCompatibleResponse, modelCleanupState,
+    makeChapterSession, makeRequestId, modelCleanupState,
     preparedFileName,
-    parsePauseMillis, parsePauses, pausesAreZero,
+    parsePauseMillis, parsePauses,
     serializePauseSettings, parseStoredPauseSettings,
-    generationCapabilitiesFor, visibleAdvancedControls, validateGeneration, canonicalGeneration,
-    startupPlan, scheduleGap, shouldOfferPreparation, estimateRemainingSeconds,
-    chapterRequestKey, chapterMatchesRequest, chapterSnapshot, chapterUsable, findChapterSegment,
-    cursorChapterOffset, findChapterForCursor, chapterMetaRange,
-    normalizePronunciation, staleChapterSnapshotIds,
+    generationCapabilitiesFor, visibleAdvancedControls, validateGeneration,
+    startupPlan, scheduleGap,
   };
 });

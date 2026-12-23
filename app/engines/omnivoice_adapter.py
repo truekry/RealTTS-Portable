@@ -2,16 +2,16 @@
 
 Uses the resident ``tts-server`` binary (model stays loaded, OpenAI-compatible loopback API)
 so sentence segments synthesize without a model reload between them. Falls back across the
-backend chain (and to the per-segment ``omnivoice-tts`` CLI when the server binary is
-missing) without retrying a backend that failed already in this session. Supports voice
-cloning from a reference clip (transcript required) and voice-design presets (fixed taxonomy
-tags; random seed per synthesis unless overridden). Output: 24 kHz mono s16le.
+backend chain without retrying a backend that failed already in this session; the verified
+server binary is required (fail closed when missing). Supports voice cloning from a
+reference clip (transcript required) and voice-design presets (fixed taxonomy tags; random
+seed per synthesis unless overridden). Output: 24 kHz mono s16le.
 
 Backend selection (``REALTTS_OMNIVOICE_BACKEND``):
 - ``auto`` (default): CUDA -> Vulkan; CUDA is selected only after the verified external plugin
   and an sm_75 device check. There is no automatic CPU fallback for GPU models.
 - ``vulkan``: explicit Vulkan only; no CPU fallback.
-- ``cpu``: CPU only.
+- ``cpu``: CPU only (manual switch; the only way to run OmniVoice on CPU).
 - ``cuda``: explicit CUDA -> Vulkan, same verified plugin/device checks; no CPU fallback.
   A failed backend is skipped for the rest of the session.
 """
@@ -28,6 +28,7 @@ import os
 import queue
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -40,16 +41,65 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Iterator
 
-from core import clones, designs, generation as generation_options, performance
+from core import clones, designs, generation as generation_options, paths, performance
+from core.util import is_link_path as _is_link_path
 from .base import LOAD_CANCELLED_MESSAGE, AudioChunk, EngineError, LoadCancelled, TTSEngine, Voice
 
 _SAMPLE_RATE = 24000
+_REF_TEMP_PREFIX = ".omnivoice-ref-"
+_REF_TEMP_LOCK = threading.Lock()
+_ACTIVE_REF_TEMP_DIRS: set[str] = set()
+
+
+def _reference_temp_dir(temp_dirs: list[Path]) -> Path:
+    """Per-request reference files stay inside the portable cache folder."""
+    if temp_dirs:
+        return temp_dirs[0]
+    cache = Path(paths.CACHE_DIR)
+    with _REF_TEMP_LOCK:
+        cache.mkdir(parents=True, exist_ok=True)
+        path = Path(tempfile.mkdtemp(prefix=_REF_TEMP_PREFIX, dir=str(cache)))
+        _ACTIVE_REF_TEMP_DIRS.add(path.name)
+    temp_dirs.append(path)
+    return path
+
+
+def _discard_reference_temp_dirs(temp_dirs: list[Path]) -> None:
+    for path in temp_dirs:
+        with _REF_TEMP_LOCK:
+            _ACTIVE_REF_TEMP_DIRS.discard(path.name)
+        shutil.rmtree(path, ignore_errors=True)
+    temp_dirs.clear()
+
+
+def _cleanup_stale_reference_dirs() -> None:
+    """Remove reference temp dirs left in the portable cache by a killed process."""
+    cache = Path(paths.CACHE_DIR)
+    if _is_link_path(cache):
+        return
+    with _REF_TEMP_LOCK:
+        try:
+            entries = list(cache.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.name.startswith(_REF_TEMP_PREFIX) or entry.name in _ACTIVE_REF_TEMP_DIRS:
+                continue
+            try:
+                if entry.is_dir() and not _is_link_path(entry):
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 _CREATE_NO_WINDOW = 0x08000000
 _GPU_CRASH_CODES = {0xC0000005, 0xC0000409, 0xC0000374}
 _CANCEL_POLL = 0.05
 _SERVER_READY_TIMEOUT = 30.0
-_RUN_TIMEOUT = 120.0
 _CHUNK_BYTES = 24000  # 0.5 s mono s16le at 24 kHz
+_SERVER_LOG_LIMIT = 2 * 1024 * 1024
 _RESTART_REASON_CODES = {
     "none": 0,
     "cancel": 1,
@@ -174,16 +224,6 @@ def _relative_plugin_path(plugin: Path, exe_dir: Path) -> str:
         except OSError:
             pass
     raise _BackendUnavailable("plugin_path")
-
-
-def _is_link_path(path: Path) -> bool:
-    try:
-        if path.is_symlink():
-            return True
-        is_junction = getattr(os.path, "isjunction", None)
-        return bool(is_junction(path)) if is_junction is not None else False
-    except OSError:
-        return True
 
 
 def _safe_directory(base: Path, parts: tuple[str, ...]) -> Path | None:
@@ -321,8 +361,8 @@ def _is_native_crash(returncode: int | None) -> bool:
     return returncode is not None and (int(returncode) & 0xFFFFFFFF) in _GPU_CRASH_CODES
 
 
-# Native children (resident tts-server and per-segment CLI processes) tracked process-wide so
-# they are killed on interpreter exit even if a daemon worker is still blocked in load/synthesis.
+# Native children (resident tts-server) tracked process-wide so they are killed on
+# interpreter exit even if a daemon worker is still blocked in load/synthesis.
 _CHILDREN_LOCK = threading.Lock()
 _CHILDREN: set[subprocess.Popen] = set()
 
@@ -364,27 +404,134 @@ def _cleanup_children() -> None:
 atexit.register(_cleanup_children)
 
 
-def _pump(stream, sink: "queue.Queue[bytes | None]") -> None:
-    """Read a pipe as soon as bytes arrive (read1/os.read, not buffered read)."""
+class _ServerLogSink:
+    """Bounded append-only log with one rotated backup (``.1``); size <= 2 MB per file."""
+
+    def __init__(self, path: Path, limit: int = _SERVER_LOG_LIMIT) -> None:
+        self.path = path
+        self.limit = limit
+        self.lock = threading.Lock()
+        self.generation = 0
+        self._size = 0
+        self._handle: io.FileIO | None = path.open("ab", buffering=0)
+        try:
+            self._size = path.stat().st_size
+        except OSError:
+            self._size = 0
+
+    @property
+    def closed(self) -> bool:
+        return self._handle is None
+
+    def write(self, data: bytes) -> None:
+        if not data:
+            return
+        with self.lock:
+            if self._handle is None:
+                return
+            if len(data) > self.limit:
+                data = data[-self.limit:]
+            if self._size > 0 and self._size + len(data) > self.limit:
+                self._rotate_locked()
+            if self._handle is None:
+                return
+            try:
+                written = self._handle.write(data)
+                self._size += written if written else 0
+            except OSError:
+                pass
+
+    def _rotate_locked(self) -> None:
+        old_size = self._size
+        try:
+            self._handle.close()
+        except OSError:
+            pass
+        rotated = False
+        try:
+            os.replace(self.path, self.path.with_name(self.path.name + ".1"))
+            rotated = True
+        except OSError:
+            pass
+        try:
+            self._handle = self.path.open("ab", buffering=0)
+            self._size = 0 if rotated else old_size
+            if rotated:
+                self.generation += 1
+        except OSError:
+            self._handle = None
+
+    def close(self) -> None:
+        with self.lock:
+            if self._handle is not None:
+                try:
+                    self._handle.close()
+                except OSError:
+                    pass
+                self._handle = None
+
+
+class _ServerLogHandle:
+    """Child stdout handle for the resident server; parent keeps the pipe write end until stop."""
+
+    def __init__(self, fd: int, sink: _ServerLogSink) -> None:
+        self._fd = fd
+        self._sink = sink
+        self.closed = False
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def write(self, data: bytes) -> int:
+        # In-process callers (test fakes) bypass the pipe and write straight to the sink.
+        self._sink.write(data)
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+
+
+def _pump_server_log(stream, sink: _ServerLogSink) -> None:
     try:
         fd = stream.fileno()
         while True:
             data = os.read(fd, 16384)
             if not data:
                 break
-            sink.put(data)
+            sink.write(data)
     except Exception:  # noqa: BLE001 - closing pipes during stop is expected
         pass
     finally:
-        sink.put(None)
+        try:
+            stream.close()
+        except OSError:
+            pass
 
 
-class _RunError(RuntimeError):
-    pass
-
-
-class _GpuCrash(_RunError):
-    pass
+def _read_log_window(path: Path, offset: int, limit: int) -> tuple[bytes, int]:
+    """Read new bytes from ``path`` starting at ``offset`` (clamped after truncation)."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            if offset > size:
+                offset = 0
+            if offset >= size:
+                return b"", offset
+            handle.seek(offset)
+            data = handle.read(limit)
+    except OSError:
+        return b"", offset
+    return data, offset + len(data)
 
 
 class _ServerUnavailable(RuntimeError):
@@ -428,18 +575,17 @@ class OmniVoiceAdapter(TTSEngine):
         self._tokenizer: Path | None = None
         self._loaded = False
         self._force_cpu = False
-        self._procs_lock = threading.Lock()
-        self._procs: list[subprocess.Popen] = []
         self._server_proc: subprocess.Popen | None = None
         self._server_port: int | None = None
         self._server_log = None
+        self._server_log_sink: _ServerLogSink | None = None
+        self._server_log_thread: threading.Thread | None = None
         self._server_voices: dict[str, str] = {}
         self._server_voice_cache: dict[tuple, str] = {}
         self._root: Path | None = None
         self._server_active = False
         self._server_dirty = False
         self._server_generation = 0
-        self._cli_generation = 0
         self._restart_reason = "none"
         self._failed_backends: set[str] = set()
         self.chapter_backend = "unknown"
@@ -449,15 +595,16 @@ class OmniVoiceAdapter(TTSEngine):
         self._server_backend: str | None = None
         self._server_log_path: Path | None = None
         self._server_log_offset = 0
+        self._server_log_generation = 0
+        self._server_log_identity: tuple[int, int] | None = None
         self._server_confirmed_backend = "unknown"
         self._server_codec_backend = "unknown"
         self._attempt_backend: str | None = None
         self._attempt_env: dict[str, str] | None = None
-        self._attempt_root: Path | None = None
-        self._attempt_backend_info: dict[str, str] | None = None
         self._runtime_cwd: Path | None = None
         self._last_backend_log: str | None = None
         self._selected_backend: str | None = None
+        _cleanup_stale_reference_dirs()
 
     # -- backend selection -------------------------------------------------------
     @staticmethod
@@ -471,7 +618,8 @@ class OmniVoiceAdapter(TTSEngine):
             return ["cpu"]
         if mode == "vulkan":
             return ["vulkan"]
-        # auto and cuda: CUDA preferred, Vulkan fallback; GPU models never fall back to CPU.
+        # auto and cuda: CUDA preferred, Vulkan fallback; GPU models never fall back to CPU
+        # (CPU requires REALTTS_OMNIVOICE_BACKEND=cpu).
         return ["cuda", "vulkan"]
 
     def _backend_plan(self) -> list[str]:
@@ -529,8 +677,8 @@ class OmniVoiceAdapter(TTSEngine):
             return confirmed in {"cpu", "unknown"}
         return False
 
-    def _runtime_exe_dir(self, server: bool = False) -> Path | None:
-        target = (self._server_binary or self._binary) if server else (self._binary or self._server_binary)
+    def _runtime_exe_dir(self) -> Path | None:
+        target = self._server_binary or self._binary
         return target.resolve().parent if target is not None else None
 
     def _check_runtime_directory(self, directory: Path) -> None:
@@ -729,54 +877,52 @@ class OmniVoiceAdapter(TTSEngine):
         self._root = root
         self._loaded = True
         started = False
-        if self._server_binary is not None:
-            attempted: list[str] = []
-            while True:
-                if cancel is not None and cancel.is_set():
-                    self.unload()
-                    raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
-                backend = self._next_backend()
-                if backend is None or backend in attempted:
-                    break
-                attempted.append(backend)
-                try:
-                    env = self._build_child_env(backend, root, self._runtime_exe_dir(True))
-                except _BackendUnavailable as exc:
-                    self._mark_backend_failed(backend, exc.reason)
-                    logging.warning("OmniVoice-Backend %s nicht verfügbar (%s); übersprungen.", backend, exc.reason)
-                    continue
-                self._attempt_backend, self._attempt_env, self._attempt_root = backend, env, root
-                try:
-                    started = self._start_server(root, cancel=cancel)
-                except _UntrustedRuntimeError:
-                    self.unload()
-                    raise
-                finally:
-                    self._attempt_backend = self._attempt_env = self._attempt_root = None
-                if cancel is not None and cancel.is_set():
-                    self.unload()
-                    raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
-                if started:
-                    break
-                self._mark_backend_failed(backend, "start")
+        attempted: list[str] = []
+        while True:
+            if cancel is not None and cancel.is_set():
+                self.unload()
+                raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
+            backend = self._next_backend()
+            if backend is None or backend in attempted:
+                break
+            attempted.append(backend)
+            try:
+                env = self._build_child_env(backend, root, self._runtime_exe_dir())
+            except _BackendUnavailable as exc:
+                self._mark_backend_failed(backend, exc.reason)
+                logging.warning("OmniVoice-Backend %s nicht verfügbar (%s); übersprungen.", backend, exc.reason)
+                continue
+            self._attempt_backend, self._attempt_env = backend, env
+            try:
+                started = self._start_server(root, cancel=cancel)
+            except _UntrustedRuntimeError:
+                self.unload()
+                raise
+            finally:
+                self._attempt_backend = self._attempt_env = None
+            if cancel is not None and cancel.is_set():
+                self.unload()
+                raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
+            if started:
+                break
+            self._mark_backend_failed(backend, "start")
         if cancel is not None and cancel.is_set():
             self.unload()
             raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
-        if self._server_binary is not None and not started and not self._backend_plan():
-            self.stop()
+        if not started and not self._backend_plan():
             self._stop_server()
             self._loaded = False
             self._binary = self._server_binary = self._base = self._tokenizer = None
             self._root = None
             self._server_active = False
             self._server_dirty = False
-            self._attempt_backend = self._attempt_env = self._attempt_root = None
-            self._attempt_backend_info = None
+            self._attempt_backend = self._attempt_env = None
             self.chapter_backend = "unknown"
             self.codec_backend = "unknown"
             raise EngineError(
                 "OmniVoice konnte mit keinem Backend gestartet werden "
-                f"(angefordert: {self._requested_mode()}, letzter Grund: {self.last_fallback_reason})."
+                f"(angefordert: {self._requested_mode()}, letzter Grund: {self.last_fallback_reason}). "
+                "CPU nur manuell über REALTTS_OMNIVOICE_BACKEND=cpu."
             )
         self._server_active = started
         self._server_dirty = False
@@ -787,20 +933,20 @@ class OmniVoiceAdapter(TTSEngine):
             force_cpu=1 if self._force_cpu else 0,
             backend_known=1 if self._server_confirmed_backend in _KNOWN_BACKENDS else 0,
         )
-        logging.info(
-            "OmniVoice geladen (GGUF, %s, %s)", base.name,
-            "Resident-Server" if started else "CLI-Pfad",
-        )
+        logging.info("OmniVoice geladen (GGUF, %s, Resident-Server)", base.name)
 
     def _refresh_server_backend(self) -> str:
-        """Read only the current server process' appended log bytes for the LM backend line."""
-        path, offset = self._server_log_path, self._server_log_offset
+        """Read only new server log bytes for the LM/codec backend lines and advance the offset."""
+        path = self._server_log_path
         if path is None:
             return self._server_confirmed_backend
+        sink = self._server_log_sink
         try:
-            with path.open("rb") as handle:
-                handle.seek(offset)
-                data = handle.read(2 * 1024 * 1024)
+            if sink is not None:
+                with sink.lock:
+                    data = self._collect_server_log(path, sink)
+            else:
+                data = self._collect_server_log(path, None)
         except OSError:
             return self._server_confirmed_backend
         parsed = _backend_from_log(data)
@@ -810,6 +956,42 @@ class OmniVoiceAdapter(TTSEngine):
         if parsed_codec is not None:
             self._server_codec_backend = parsed_codec
         return self._server_confirmed_backend
+
+    def _collect_server_log(self, path: Path, sink: "_ServerLogSink | None") -> bytes:
+        offset = self._server_log_offset
+        generation = sink.generation if sink is not None else None
+        try:
+            stat = path.stat()
+            identity: tuple[int, int] | None = (stat.st_dev, stat.st_ino)
+        except OSError:
+            identity = None
+        chunks: list[bytes] = []
+        rotated = False
+        if generation is not None and generation != self._server_log_generation:
+            rotated = True
+            if generation == self._server_log_generation + 1:
+                data, _ = _read_log_window(
+                    path.with_name(path.name + ".1"), offset, _SERVER_LOG_LIMIT,
+                )
+                if data:
+                    chunks.append(data)
+            self._server_log_generation = generation
+        elif (
+            generation is None
+            and self._server_log_identity is not None
+            and identity is not None
+            and identity != self._server_log_identity
+        ):
+            rotated = True
+        if rotated:
+            offset = 0
+        data, offset = _read_log_window(path, offset, _SERVER_LOG_LIMIT)
+        if data:
+            chunks.append(data)
+        self._server_log_offset = offset
+        if identity is not None:
+            self._server_log_identity = identity
+        return b"".join(chunks)
 
     def _start_server(self, root: Path, cancel: threading.Event | None = None,
                       warmup: bool = True) -> bool:
@@ -824,7 +1006,7 @@ class OmniVoiceAdapter(TTSEngine):
         env = self._attempt_env
         if env is None:
             try:
-                env = self._build_child_env(backend, root, self._runtime_exe_dir(True))
+                env = self._build_child_env(backend, root, self._runtime_exe_dir())
             except _BackendUnavailable as exc:
                 logging.warning("OmniVoice-Backend %s nicht verfügbar (%s).", backend, exc.reason)
                 return False
@@ -832,6 +1014,8 @@ class OmniVoiceAdapter(TTSEngine):
         self._server_generation += 1
         generation = self._server_generation
         log_handle = None
+        log_sink = None
+        log_reader = None
         try:
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
@@ -840,7 +1024,7 @@ class OmniVoiceAdapter(TTSEngine):
             logs_dir.mkdir(parents=True, exist_ok=True)
             log_path = logs_dir / "omnivoice-server.log"
             try:
-                if log_path.is_file() and log_path.stat().st_size >= 2 * 1024 * 1024:
+                if log_path.is_file() and log_path.stat().st_size >= _SERVER_LOG_LIMIT:
                     os.replace(log_path, log_path.with_name(log_path.name + ".1"))
             except OSError:
                 pass
@@ -848,7 +1032,15 @@ class OmniVoiceAdapter(TTSEngine):
                 log_offset = log_path.stat().st_size if log_path.is_file() else 0
             except OSError:
                 log_offset = 0
-            log_handle = log_path.open("ab")
+            log_sink = _ServerLogSink(log_path)
+            read_fd, write_fd = os.pipe()
+            try:
+                log_reader = os.fdopen(read_fd, "rb", buffering=0)
+            except OSError:
+                os.close(read_fd)
+                os.close(write_fd)
+                raise
+            log_handle = _ServerLogHandle(write_fd, log_sink)
             argv = [
                 str(self._server_binary), "--model", str(self._base), "--codec", str(self._tokenizer),
                 "--host", "127.0.0.1", "--port", str(port),
@@ -863,14 +1055,25 @@ class OmniVoiceAdapter(TTSEngine):
             self._server_proc = proc
             self._server_port = port
             self._server_log = log_handle
+            self._server_log_sink = log_sink
             self._server_backend = backend
             self._server_log_path = log_path
             self._server_log_offset = log_offset
+            self._server_log_generation = 0
+            self._server_log_identity = None
             self._server_confirmed_backend = "unknown"
             self._server_codec_backend = "unknown"
             self.chapter_backend = "unknown"
             self.codec_backend = "unknown"
+            pump_thread = threading.Thread(
+                target=_pump_server_log, args=(log_reader, log_sink),
+                name="omnivoice-log", daemon=True,
+            )
+            self._server_log_thread = pump_thread
+            pump_thread.start()
             log_handle = None  # now owned by self._server_log
+            log_sink = None
+            log_reader = None
             self._server_voices = {}
             self._server_voice_cache = {}
             start_fields = {
@@ -984,15 +1187,30 @@ class OmniVoiceAdapter(TTSEngine):
                     log_handle.close()
                 except OSError:
                     pass
+            if log_reader is not None:
+                try:
+                    log_reader.close()
+                except OSError:
+                    pass
+            if log_sink is not None:
+                try:
+                    log_sink.close()
+                except OSError:
+                    pass
 
     def _stop_server(self) -> None:
         proc, log_handle = self._server_proc, self._server_log
+        sink, pump = self._server_log_sink, self._server_log_thread
         self._server_proc = None
         self._server_port = None
         self._server_log = None
+        self._server_log_sink = None
+        self._server_log_thread = None
         self._server_backend = None
         self._server_log_path = None
         self._server_log_offset = 0
+        self._server_log_generation = 0
+        self._server_log_identity = None
         self._server_confirmed_backend = "unknown"
         self._server_codec_backend = "unknown"
         self._server_voices = {}
@@ -1003,6 +1221,16 @@ class OmniVoiceAdapter(TTSEngine):
         if log_handle is not None:
             try:
                 log_handle.close()
+            except OSError:
+                pass
+        if pump is not None and pump is not threading.current_thread():
+            try:
+                pump.join(timeout=2.0)
+            except RuntimeError:
+                pass
+        if sink is not None:
+            try:
+                sink.close()
             except OSError:
                 pass
 
@@ -1036,17 +1264,17 @@ class OmniVoiceAdapter(TTSEngine):
                 break
             attempted.append(backend)
             try:
-                env = self._build_child_env(backend, self._root, self._runtime_exe_dir(True))
+                env = self._build_child_env(backend, self._root, self._runtime_exe_dir())
             except _BackendUnavailable as exc:
                 self._mark_backend_failed(backend, exc.reason)
                 logging.warning("OmniVoice-Backend %s nicht verfügbar (%s); übersprungen.", backend, exc.reason)
                 continue
-            self._attempt_backend, self._attempt_env, self._attempt_root = backend, env, self._root
+            self._attempt_backend, self._attempt_env = backend, env
             try:
                 # A restart after a cancelled request or crash skips the expensive GPU warm-up.
                 started = self._start_server(self._root, cancel=cancel, warmup=False)
             finally:
-                self._attempt_backend = self._attempt_env = self._attempt_root = None
+                self._attempt_backend = self._attempt_env = None
             if cancel is not None and cancel.is_set() and not started:
                 # Keep the restart pending so the next utterance can try again.
                 self._server_dirty = True
@@ -1177,146 +1405,35 @@ class OmniVoiceAdapter(TTSEngine):
 
         errors: list[str] = []
         attempted: list[str] = []
-        temp_paths: list[Path] = []
-        cli_base_argv: list[str] | None = None
-
-        def cli_argv() -> list[str]:
-            nonlocal cli_base_argv
-            if cli_base_argv is None:
-                argv = [
-                    str(self._binary), "--model", str(self._base), "--codec", str(self._tokenizer),
-                    "-o", "-", "--lang", language,
-                ]
-                if voice.ref_audio:
-                    ref_wav = self._prepare_wav(Path(voice.ref_audio), temp_paths)
-                    fd, name = tempfile.mkstemp(suffix=".ref.txt")
-                    os.close(fd)
-                    ref_txt = Path(name)
-                    temp_paths.append(ref_txt)
-                    ref_txt.write_text(voice.ref_text, encoding="utf-8")
-                    argv += ["--ref-wav", str(ref_wav), "--ref-text", str(ref_txt)]
-                elif voice.speaker:
-                    argv += ["--instruct", voice.speaker]
-                argv += ["--seed", str(seed)]
-                cli_base_argv = argv
-            return cli_base_argv
-
-        try:
-            while True:
-                if cancel.is_set():
-                    return
-                backend = self._next_backend()
-                if backend is None or backend in attempted:
-                    if errors:
-                        raise EngineError(errors[-1])
-                    raise EngineError("OmniVoice: kein nutzbares Synthese-Backend verfügbar.")
-                attempted.append(backend)
-                use_server = self._server_binary is not None and self._root is not None
-
-                if use_server:
-                    server_live = (
-                        self._server_proc is not None and self._server_port is not None
-                        and self._server_proc.poll() is None
-                    )
-                    can_reuse = (
-                        server_live and self._server_dirty is False
-                        and self._server_backend in (None, backend)
-                    )
-                    if server_live and self._server_backend not in (None, backend):
-                        self._stop_server()
-                        server_live = False
-                    if not can_reuse and self._server_active and self._server_binary.is_file():
-                        try:
-                            env = self._build_child_env(backend, self._root, self._runtime_exe_dir(True))
-                        except _BackendUnavailable as exc:
-                            self._mark_backend_failed(backend, exc.reason)
-                            self._record_backend_result("unavailable", backend, "unknown")
-                            logging.warning(
-                                "OmniVoice-Backend %s nicht verfügbar (%s); übersprungen.",
-                                backend, exc.reason,
-                            )
-                            errors.append(f"OmniVoice-Backend {backend} nicht verfügbar ({exc.reason}).")
-                            continue
-                        self._attempt_backend, self._attempt_env, self._attempt_root = backend, env, self._root
-                        try:
-                            warmup = not self._server_dirty
-                            self.chapter_backend = "unknown"
-                            started = self._start_server(self._root, cancel=cancel, warmup=warmup)
-                        finally:
-                            self._attempt_backend = self._attempt_env = self._attempt_root = None
-                        if cancel.is_set():
-                            if not started and self._server_active:
-                                self._server_dirty = True
-                                self._restart_reason = "cancel"
-                            return
-                        if not started:
-                            self._server_active = False
-                            self._mark_backend_failed(backend, "start")
-                            self._record_backend_result("failed", backend, "unknown")
-                            errors.append(f"OmniVoice-Backend {backend} konnte nicht gestartet werden.")
-                            continue
-                        self._server_active = True
-                        self._server_dirty = False
-                    if (
-                        self._server_proc is not None and self._server_port is not None
-                        and self._server_proc.poll() is None
-                        and self._server_backend in (None, backend)
-                    ):
-                        pre_confirmed = self._refresh_server_backend()
-                        if not self._confirmation_matches(backend, pre_confirmed):
-                            self._fail_server()
-                            self._record_backend_result("failed", backend, pre_confirmed)
-                            logging.warning(
-                                "OmniVoice-Backend %s nicht bestätigt (Log meldet %s); Backend-Fallback.",
-                                backend, pre_confirmed,
-                            )
-                            errors.append(
-                                f"OmniVoice-Backend {backend} nicht bestätigt ({pre_confirmed})."
-                            )
-                            continue
-                        yielded = False
-                        try:
-                            # Synthesize whole sentences only: tts-server answers after synthesizing the
-                            # complete request, and splitting inside a sentence causes audible stops.
-                            for chunk in self._synthesize_via_server(text, voice, language, seed, cancel):
-                                if cancel.is_set():
-                                    if yielded:
-                                        self.chapter_backend = self._refresh_server_backend()
-                                    return
-                                yielded = True
-                                yield chunk
-                            if cancel.is_set():
-                                if yielded:
-                                    self.chapter_backend = self._refresh_server_backend()
-                                    self.codec_backend = self._server_codec_backend
-                                return
-                            confirmed = self._refresh_server_backend()
-                            self.chapter_backend = confirmed
-                            self.codec_backend = self._server_codec_backend
-                            self._record_backend_result("confirmed", backend, confirmed)
-                            return
-                        except _TextModelError as exc:
-                            raise EngineError(str(exc)) from exc
-                        except _ServerUnavailable as exc:
-                            if yielded:
-                                confirmed_after = self._refresh_server_backend()
-                                self._fail_server()
-                                self.chapter_backend = confirmed_after
-                                raise EngineError(
-                                    f"OmniVoice-Serverfehler während der Ausgabe: {exc}"
-                                ) from exc
-                            self._fail_server()
-                            logging.warning(
-                                "OmniVoice-Server nicht verfügbar (%s); Backend-Fallback.",
-                                _safe_error_label(exc),
-                            )
-                            self._record_backend_result("failed", backend, "unknown")
-                            errors.append(str(exc))
-                            continue
-
-                # CLI path: same selected backend, fresh child environment.
+        while True:
+            if cancel.is_set():
+                return
+            backend = self._next_backend()
+            if backend is None or backend in attempted:
+                if errors:
+                    raise EngineError(errors[-1])
+                raise EngineError(
+                    "OmniVoice: kein nutzbares Synthese-Backend verfügbar "
+                    "(CPU nur manuell über REALTTS_OMNIVOICE_BACKEND=cpu)."
+                )
+            attempted.append(backend)
+            server_live = (
+                self._server_proc is not None and self._server_port is not None
+                and self._server_proc.poll() is None
+            )
+            can_reuse = (
+                server_live and self._server_dirty is False
+                and self._server_backend in (None, backend)
+            )
+            if server_live and self._server_backend not in (None, backend):
+                self._stop_server()
+                server_live = False
+            if (
+                not can_reuse and self._server_active
+                and self._server_binary is not None and self._server_binary.is_file()
+            ):
                 try:
-                    env = self._build_child_env(backend, self._root, self._runtime_exe_dir(False))
+                    env = self._build_child_env(backend, self._root, self._runtime_exe_dir())
                 except _BackendUnavailable as exc:
                     self._mark_backend_failed(backend, exc.reason)
                     self._record_backend_result("unavailable", backend, "unknown")
@@ -1326,91 +1443,96 @@ class OmniVoiceAdapter(TTSEngine):
                     )
                     errors.append(f"OmniVoice-Backend {backend} nicht verfügbar ({exc.reason}).")
                     continue
-                argv = cli_argv()
-                backend_info: dict[str, str] = {"backend": "unknown", "codec": "unknown"}
-                self._attempt_backend, self._attempt_env, self._attempt_root = backend, env, self._root
-                self._attempt_backend_info = backend_info
-                self.chapter_backend = "unknown"
-                yielded = False
+                self._attempt_backend, self._attempt_env = backend, env
                 try:
-                    for chunk in self._run_once(argv, text, cancel, backend == "cpu"):
-                        if cancel.is_set():
-                            if yielded:
-                                self.chapter_backend = backend_info.get("backend", "unknown")
-                            return
-                        yielded = True
-                        yield chunk
-                    if cancel.is_set():
-                        if yielded:
-                            self.chapter_backend = backend_info.get("backend", "unknown")
-                        return
-                    confirmed = backend_info.get("backend", "unknown")
-                    if not self._confirmation_matches(backend, confirmed):
-                        self._mark_backend_failed(backend, "unconfirmed")
-                        self.chapter_backend = confirmed
-                        self._record_backend_result("failed", backend, confirmed)
-                        if yielded:
-                            logging.warning(
-                                "OmniVoice-Backend %s nicht bestätigt (Log meldet %s); "
-                                "keine Wiederholung nach bereits ausgegebener Audiospur.",
-                                backend, confirmed,
-                            )
-                            return
-                        logging.warning(
-                            "OmniVoice-Backend %s nicht bestätigt (Log meldet %s); Backend-Fallback.",
-                            backend, confirmed,
-                        )
-                        errors.append(f"OmniVoice-Backend {backend} nicht bestätigt ({confirmed}).")
-                        continue
-                    self.chapter_backend = confirmed
-                    self.codec_backend = backend_info.get("codec", "unknown")
-                    self._record_backend_result("confirmed", backend, confirmed)
-                    return
-                except _TextModelError as exc:
-                    raise EngineError(str(exc)) from exc
-                except _GpuCrash as exc:
-                    if cancel.is_set():
-                        return
-                    self._mark_backend_failed(backend, "gpu_crash")
-                    if yielded:
-                        self.chapter_backend = backend_info.get("backend", "unknown")
-                        raise EngineError(self._gpu_error(str(exc), backend, exhausted=False)) from exc
-                    logging.warning("OmniVoice-GPU-Laufzeit abgestürzt (%s); Backend-Fallback.", backend)
-                    errors.append(self._gpu_error(str(exc), backend))
-                    continue
-                except _RunError as exc:
-                    if cancel.is_set():
-                        return
-                    message = str(exc)
-                    if yielded:
-                        self.chapter_backend = backend_info.get("backend", "unknown")
-                        raise EngineError(message) from exc
-                    if _is_text_model_error(message):
-                        raise EngineError(message) from exc
-                    self._mark_backend_failed(backend, "run")
-                    logging.warning("OmniVoice-CLI-Laufzeit fehlgeschlagen; Backend-Fallback.")
-                    errors.append(message)
-                    continue
+                    warmup = not self._server_dirty
+                    self.chapter_backend = "unknown"
+                    started = self._start_server(self._root, cancel=cancel, warmup=warmup)
                 finally:
-                    self._attempt_backend = self._attempt_env = self._attempt_root = None
-                    self._attempt_backend_info = None
-        finally:
-            for path in temp_paths:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    self._attempt_backend = self._attempt_env = None
+                if cancel.is_set():
+                    if not started and self._server_active:
+                        self._server_dirty = True
+                        self._restart_reason = "cancel"
+                    return
+                if not started:
+                    self._server_active = False
+                    self._mark_backend_failed(backend, "start")
+                    self._record_backend_result("failed", backend, "unknown")
+                    errors.append(f"OmniVoice-Backend {backend} konnte nicht gestartet werden.")
+                    continue
+                self._server_active = True
+                self._server_dirty = False
+            if not (
+                self._server_proc is not None and self._server_port is not None
+                and self._server_proc.poll() is None
+                and self._server_backend in (None, backend)
+            ):
+                self._mark_backend_failed(backend, "server")
+                errors.append(f"OmniVoice-Backend {backend} nicht verfügbar (Resident-Server fehlt).")
+                continue
+            pre_confirmed = self._refresh_server_backend()
+            if not self._confirmation_matches(backend, pre_confirmed):
+                self._fail_server()
+                self._record_backend_result("failed", backend, pre_confirmed)
+                logging.warning(
+                    "OmniVoice-Backend %s nicht bestätigt (Log meldet %s); Backend-Fallback.",
+                    backend, pre_confirmed,
+                )
+                errors.append(
+                    f"OmniVoice-Backend {backend} nicht bestätigt ({pre_confirmed})."
+                )
+                continue
+            yielded = False
+            try:
+                # Synthesize whole sentences only: tts-server answers after synthesizing the
+                # complete request, and splitting inside a sentence causes audible stops.
+                for chunk in self._synthesize_via_server(text, voice, language, seed, cancel):
+                    if cancel.is_set():
+                        if yielded:
+                            self.chapter_backend = self._refresh_server_backend()
+                        return
+                    yielded = True
+                    yield chunk
+                if cancel.is_set():
+                    if yielded:
+                        self.chapter_backend = self._refresh_server_backend()
+                        self.codec_backend = self._server_codec_backend
+                    return
+                confirmed = self._refresh_server_backend()
+                self.chapter_backend = confirmed
+                self.codec_backend = self._server_codec_backend
+                self._record_backend_result("confirmed", backend, confirmed)
+                return
+            except _TextModelError as exc:
+                raise EngineError(str(exc)) from exc
+            except _ServerUnavailable as exc:
+                if yielded:
+                    confirmed_after = self._refresh_server_backend()
+                    self._fail_server()
+                    self.chapter_backend = confirmed_after
+                    raise EngineError(
+                        f"OmniVoice-Serverfehler während der Ausgabe: {exc}"
+                    ) from exc
+                self._fail_server()
+                logging.warning(
+                    "OmniVoice-Server nicht verfügbar (%s); Backend-Fallback.",
+                    _safe_error_label(exc),
+                )
+                self._record_backend_result("failed", backend, "unknown")
+                errors.append(str(exc))
+                continue
 
     def _synthesize_via_server(self, text: str, voice: Voice, language: str, seed: int,
                                cancel: threading.Event) -> Iterator[AudioChunk]:
-        temp_paths: list[Path] = []
+        temp_dirs: list[Path] = []
         try:
             payload: dict = {
                 "input": text.rstrip("\r\n"), "response_format": "wav",
                 "language": language, "seed": int(seed),
             }
             if voice.ref_audio:
-                name = self._server_voice(voice, temp_paths, cancel)
+                name = self._server_voice(voice, temp_dirs, cancel)
                 if name is None:
                     return
                 payload["voice"] = name
@@ -1453,7 +1575,42 @@ class OmniVoiceAdapter(TTSEngine):
                 with wave.open(io.BytesIO(body), "rb") as wav:
                     frames = wav.getnframes()
                     frame_rate = wav.getframerate()
-                    pcm = wav.readframes(frames)
+                    frame_bytes = wav.getnchannels() * wav.getsampwidth()
+                    if frame_bytes <= 0 or frame_rate <= 0:
+                        raise ValueError("ungültiges WAV-Format")
+                    if frames <= 0:
+                        raise _TextModelError(
+                            "OmniVoice-Server lieferte keine Audiodaten (0 Frames)."
+                        )
+                    frames_per_chunk = max(1, _CHUNK_BYTES // frame_bytes)
+                    pcm_bytes = frames * frame_bytes
+                    audio_seconds = frames / float(frame_rate)
+                    performance.record(
+                        "omnivoice_wav_arrival",
+                        duration_ms=request_ms,
+                        wav_bytes=len(body),
+                        pcm_bytes=pcm_bytes,
+                        audio_seconds=audio_seconds,
+                        chunks=(pcm_bytes + _CHUNK_BYTES - 1) // _CHUNK_BYTES,
+                        seed=int(seed),
+                        server_generation=self._server_generation,
+                        force_cpu=1 if self._force_cpu else 0,
+                    )
+                    while True:
+                        if cancel.is_set():
+                            return
+                        pcm = wav.readframes(frames_per_chunk)
+                        if not pcm:
+                            break
+                        yield AudioChunk(pcm=pcm, sample_rate=_SAMPLE_RATE)
+            except _TextModelError:
+                performance.record(
+                    "omnivoice_request_error",
+                    duration_ms=request_ms,
+                    seed=int(seed),
+                    server_generation=self._server_generation,
+                )
+                raise
             except Exception as exc:  # noqa: BLE001
                 performance.record(
                     "omnivoice_request_error",
@@ -1462,30 +1619,11 @@ class OmniVoiceAdapter(TTSEngine):
                     server_generation=self._server_generation,
                 )
                 raise _ServerUnavailable(f"WAV nicht lesbar: {exc}") from exc
-            audio_seconds = frames / float(frame_rate) if frame_rate else 0.0
-            performance.record(
-                "omnivoice_wav_arrival",
-                duration_ms=request_ms,
-                wav_bytes=len(body),
-                pcm_bytes=len(pcm),
-                audio_seconds=audio_seconds,
-                chunks=(len(pcm) + _CHUNK_BYTES - 1) // _CHUNK_BYTES,
-                seed=int(seed),
-                server_generation=self._server_generation,
-                force_cpu=1 if self._force_cpu else 0,
-            )
-            for offset in range(0, len(pcm), _CHUNK_BYTES):
-                if cancel.is_set():
-                    return
-                yield AudioChunk(pcm=pcm[offset:offset + _CHUNK_BYTES], sample_rate=_SAMPLE_RATE)
         finally:
-            for path in temp_paths:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            _discard_reference_temp_dirs(temp_dirs)
 
-    def _server_voice(self, voice: Voice, temp_paths: list[Path], cancel: threading.Event) -> str | None:
+    def _server_voice(self, voice: Voice, temp_dirs: list[Path],
+                      cancel: threading.Event) -> str | None:
         source = Path(voice.ref_audio)
         try:
             stat = source.stat()
@@ -1498,7 +1636,7 @@ class OmniVoiceAdapter(TTSEngine):
             performance.record("omnivoice_reference_cache", hit=1)
             return cached
         prepare_started = time.perf_counter()
-        ref_wav = self._prepare_wav(source, temp_paths)
+        ref_wav = self._prepare_wav(source, temp_dirs)
         prepare_ms = (time.perf_counter() - prepare_started) * 1000.0
         data = ref_wav.read_bytes()
         digest = hashlib.sha256(data + b"\0" + voice.ref_text.encode("utf-8")).hexdigest()
@@ -1523,14 +1661,11 @@ class OmniVoiceAdapter(TTSEngine):
         self._server_voice_cache[cache_key] = name
         return name
 
-    def _prepare_wav(self, source: Path, temp_paths: list[Path]) -> Path:
+    def _prepare_wav(self, source: Path, temp_dirs: list[Path]) -> Path:
         """Convert WAV/FLAC/OGG reference audio to a plain PCM16 mono WAV (runtime needs WAV)."""
         import soundfile as sf
 
-        fd, name = tempfile.mkstemp(suffix=".ref.wav")
-        os.close(fd)
-        dest = Path(name)
-        temp_paths.append(dest)
+        dest = _reference_temp_dir(temp_dirs) / "ref.wav"
         try:
             data, rate = sf.read(str(source), dtype="float32", always_2d=True)
             if data.shape[1] > 1:
@@ -1539,280 +1674,12 @@ class OmniVoiceAdapter(TTSEngine):
                 data = data[:, 0]
             sf.write(str(dest), data, int(rate), subtype="PCM_16", format="WAV")
         except Exception as exc:  # noqa: BLE001 - soundfile raises various types
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise EngineError(f"Referenz-Audiodatei konnte nicht gelesen werden: {exc}") from exc
         return dest
-
-    def _run_once(self, argv: list[str], text: str, cancel: threading.Event, cpu: bool) -> Iterator[AudioChunk]:
-        backend = self._attempt_backend or ("cpu" if cpu else self._default_backend())
-        self._selected_backend = backend
-        root = self._attempt_root if self._attempt_root is not None else self._root
-        binary = Path(self._binary).resolve() if self._binary is not None else Path(argv[0]).resolve()
-        self._verify_runtime_before_start(root, binary.parent)
-        env = self._attempt_env
-        if env is None:
-            try:
-                env = self._build_child_env(backend, root, binary.parent)
-            except _BackendUnavailable as exc:
-                raise EngineError(f"OmniVoice-Backend {backend} nicht verfügbar ({exc.reason}).") from exc
-        else:
-            env = dict(env)
-        backend_info = self._attempt_backend_info
-        if backend_info is None:
-            backend_info = {}
-        backend_info.setdefault("backend", "unknown")
-        launch_started = time.perf_counter()
-        try:
-            proc = subprocess.Popen(
-                argv,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=str(self._child_runtime_cwd(binary.parent)),
-                env=env,
-                creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-        except OSError as exc:
-            raise _RunError(f"OmniVoice-Synthese konnte nicht gestartet werden: {exc}") from exc
-        _track_child(proc)
-        self._cli_generation += 1
-        generation = self._cli_generation
-        launch_fields = {
-            "generation": generation,
-            "cpu": 1 if backend == "cpu" else 0,
-            "requested_cpu": 1 if backend == "cpu" else 0,
-            "confirmed_cpu": -1,
-            "backend_known": 0,
-            "forced_cpu": 1 if self._force_cpu else 0,
-            "chars": len(text),
-            "pid": int(getattr(proc, "pid", 0) or 0),
-        }
-        launch_fields.update(_backend_flags("requested", backend))
-        performance.record("omnivoice_cli_launch", **launch_fields)
-        with self._procs_lock:
-            self._procs.append(proc)
-        out_q: "queue.Queue[bytes | None]" = queue.Queue()
-        deadline = time.monotonic() + _RUN_TIMEOUT
-        err_buf = bytearray()
-        err_lock = threading.Lock()
-        line_tail = bytearray()
-
-        def parse_line(raw: bytes) -> None:
-            match = _LM_BACKEND_RE.search(raw)
-            if match:
-                backend_info["backend"] = _backend_from_device(
-                    match.group(1).decode("ascii", "replace")
-                )
-            codec_match = _CODEC_BACKEND_RE.search(raw)
-            if codec_match:
-                backend_info["codec"] = _backend_from_device(
-                    codec_match.group(1).decode("ascii", "replace")
-                )
-
-        chunk_count = 0
-        pcm_bytes = 0
-        first_chunk_at: float | None = None
-
-        def pump_err() -> None:
-            try:
-                fd = proc.stderr.fileno()
-                while True:
-                    data = os.read(fd, 8192)
-                    if not data:
-                        break
-                    with err_lock:
-                        err_buf.extend(data)
-                        if len(err_buf) > 65536:
-                            del err_buf[:-65536]
-                        line_tail.extend(data)
-                        while True:
-                            newline = line_tail.find(b"\n")
-                            if newline < 0:
-                                break
-                            raw_line = bytes(line_tail[:newline])
-                            del line_tail[:newline + 1]
-                            parse_line(raw_line)
-            except Exception:  # noqa: BLE001
-                pass
-
-        t_out = threading.Thread(target=_pump, args=(proc.stdout, out_q), name="omnivoice-out", daemon=True)
-        t_err = threading.Thread(target=pump_err, name="omnivoice-err", daemon=True)
-        t_out.start()
-        t_err.start()
-        try:
-            try:
-                proc.stdin.write(text.encode("utf-8"))
-                proc.stdin.close()
-            except (BrokenPipeError, OSError):
-                pass
-
-            buffer = bytearray()
-            header_done = False
-            audio_yielded = False
-            while True:
-                if cancel.is_set():
-                    _terminate(proc)
-                    return
-                if time.monotonic() >= deadline:
-                    _terminate(proc)
-                    raise _RunError(self._timeout_error())
-                try:
-                    item = out_q.get(timeout=_CANCEL_POLL)
-                except queue.Empty:
-                    if proc.poll() is not None and not t_out.is_alive():
-                        break
-                    continue
-                if item is None:
-                    break
-                buffer.extend(item)
-                if not header_done:
-                    consumed = self._parse_wav_header(buffer)
-                    if consumed is None:
-                        continue
-                    del buffer[:consumed]
-                    header_done = True
-                while len(buffer) >= _CHUNK_BYTES:
-                    chunk = bytes(buffer[:_CHUNK_BYTES])
-                    del buffer[:_CHUNK_BYTES]
-                    paused = time.monotonic()
-                    audio_yielded = True
-                    if first_chunk_at is None:
-                        first_chunk_at = time.perf_counter()
-                    chunk_count += 1
-                    pcm_bytes += len(chunk)
-                    yield AudioChunk(pcm=chunk, sample_rate=_SAMPLE_RATE)
-                    # Playback backpressure is not synthesis time.
-                    deadline += time.monotonic() - paused
-            if header_done and len(buffer) >= 2:
-                usable = len(buffer) - (len(buffer) % 2)
-                if usable:
-                    paused = time.monotonic()
-                    audio_yielded = True
-                    if first_chunk_at is None:
-                        first_chunk_at = time.perf_counter()
-                    chunk_count += 1
-                    pcm_bytes += usable
-                    yield AudioChunk(pcm=bytes(buffer[:usable]), sample_rate=_SAMPLE_RATE)
-                    deadline += time.monotonic() - paused
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                _terminate(proc)
-                raise _RunError(self._timeout_error())
-            try:
-                proc.wait(timeout=min(15.0, remaining))
-            except subprocess.TimeoutExpired:
-                _terminate(proc)
-                if time.monotonic() >= deadline:
-                    raise _RunError(self._timeout_error()) from None
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-            t_err.join(timeout=2)
-            with err_lock:
-                if line_tail:
-                    parse_line(bytes(line_tail))
-                    line_tail.clear()
-            rc = proc.returncode
-            if cancel.is_set():
-                return
-            if rc is None:
-                raise _RunError(
-                    "OmniVoice-Syntheseprozess wurde nicht beendet (kein Exit-Code verfügbar)."
-                )
-            if rc != 0:
-                message = self._clean_error(err_buf.decode("utf-8", "replace"))
-                if _is_native_crash(rc):
-                    raise _GpuCrash(message or f"Exit-Code {rc}")
-                raise _RunError(self._friendly_error(message, rc))
-            if not header_done:
-                raise _RunError("OmniVoice-Synthese wurde ohne gültige WAV-Ausgabe beendet (Exit-Code 0).")
-            if not audio_yielded:
-                raise _RunError("OmniVoice-Synthese wurde ohne Audiodaten beendet (Exit-Code 0).")
-        finally:
-            with err_lock:
-                if line_tail:
-                    parse_line(bytes(line_tail))
-                    line_tail.clear()
-            confirmed = backend_info.get("backend", "unknown")
-            done_fields = {
-                "generation": generation,
-                "duration_ms": (time.perf_counter() - launch_started) * 1000.0,
-                "first_chunk_ms": ((first_chunk_at - launch_started) * 1000.0) if first_chunk_at is not None else -1,
-                "chunks": chunk_count,
-                "pcm_bytes": pcm_bytes,
-                "returncode": int(proc.poll()) if proc.poll() is not None else -1,
-                "cpu": 1 if backend == "cpu" else 0,
-                "cancelled": 1 if cancel.is_set() else 0,
-                "confirmed_cpu": 1 if confirmed == "cpu" else 0,
-                "backend_known": 1 if confirmed in _KNOWN_BACKENDS else 0,
-            }
-            done_fields.update(_backend_flags("requested", backend))
-            done_fields.update(_backend_flags("confirmed", confirmed))
-            performance.record("omnivoice_cli_done", **done_fields)
-            if proc.poll() is None:
-                _terminate(proc)
-            _untrack_child(proc)
-            with self._procs_lock:
-                if proc in self._procs:
-                    self._procs.remove(proc)
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                try:
-                    if stream:
-                        stream.close()
-                except OSError:
-                    pass
-
-    @staticmethod
-    def _parse_wav_header(buffer: bytearray) -> int | None:
-        """Return header length once the 'data' chunk starts, else None (wait for more bytes)."""
-        if len(buffer) < 12:
-            return None
-        if buffer[:4] != b"RIFF" or buffer[8:12] != b"WAVE":
-            raise _RunError("OmniVoice lieferte keine gültige WAV-Ausgabe.")
-        pos = 12
-        while True:
-            if len(buffer) < pos + 8:
-                return None
-            chunk_id = bytes(buffer[pos:pos + 4])
-            size = int.from_bytes(buffer[pos + 4:pos + 8], "little")
-            if chunk_id == b"data":
-                return pos + 8
-            pos += 8 + size + (size & 1)
-            if pos > 1024 * 1024:
-                raise _RunError("OmniVoice-WAV-Kopf ist unerwartet groß.")
-
-    @staticmethod
-    def _timeout_error() -> str:
-        return f"OmniVoice-Synthese hat das Zeitlimit von {_RUN_TIMEOUT:g} Sekunden überschritten."
-
-    @staticmethod
-    def _clean_error(text: str) -> str:
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
-        interesting = [l for l in lines if "error" in l.lower() or "fatal" in l.lower()
-                       or "unsupported" in l.lower() or "failed" in l.lower()]
-        return "\n".join(interesting[-4:] or lines[-4:])
-
-    @staticmethod
-    def _friendly_error(message: str, returncode: int) -> str:
-        lowered = message.lower()
-        if "instruct" in lowered and ("vocabulary" in lowered or "unsupported" in lowered):
-            return "OmniVoice-Stimmvorgabe ungültig. Bitte eine der vorgefertigten Stimmen wählen."
-        if "ref" in lowered and ("text" in lowered or "wav" in lowered):
-            return f"OmniVoice-Referenzstimme konnte nicht verwendet werden: {message}"
-        return f"OmniVoice-Synthese fehlgeschlagen (Exit-Code {returncode}): {message or 'keine Details'}"
-
-    @staticmethod
-    def _gpu_error(details: str, backend: str | None = None, exhausted: bool = True) -> str:
-        label = {"cuda": "CUDA", "vulkan": "Vulkan"}.get(backend or "", "GPU")
-        if exhausted:
-            return (
-                f"OmniVoice ist auf der {label}-Laufzeit abgestürzt und auch der Ausweichweg "
-                f"schlug fehl. Details: {details}"
-            )
-        return (
-            f"OmniVoice ist auf der {label}-Laufzeit nach bereits ausgegebener Audiospur "
-            f"abgestürzt; keine doppelte Ausgabe. Details: {details}"
-        )
 
     def backend_status(self) -> dict:
         """Report requested mode, selected and confirmed LM/codec backend and fallback reason."""
@@ -1828,28 +1695,24 @@ class OmniVoiceAdapter(TTSEngine):
             "fallback_reason": self.last_fallback_reason,
         }
 
-    def stop(self) -> None:
-        with self._procs_lock:
-            procs = list(self._procs)
-        for proc in procs:
-            _terminate(proc)
-
     def unload(self) -> None:
-        self.stop()
         self._stop_server()
         self._loaded = False
         self._binary = self._base = self._tokenizer = None
         self._root = None
         self._server_active = False
         self._server_dirty = False
-        self._attempt_backend = self._attempt_env = self._attempt_root = None
-        self._attempt_backend_info = None
+        self._attempt_backend = self._attempt_env = None
         self._runtime_cwd = None
         self._last_backend_log = None
         self._selected_backend = None
         self._server_backend = None
         self._server_log_path = None
         self._server_log_offset = 0
+        self._server_log_generation = 0
+        self._server_log_identity = None
+        self._server_log_sink = None
+        self._server_log_thread = None
         self._server_confirmed_backend = "unknown"
         self._server_codec_backend = "unknown"
         self.chapter_backend = "unknown"

@@ -26,11 +26,15 @@ from . import generation as generation_options
 from .audio import OUTPUT_RATE, ChunkProcessor
 from .paths import LOGS_DIR, METRICS_FILE, ROOT
 from .segmentation import split_text_spans
-from .util import format_seconds
+from .util import exception_type as _exception_type, format_seconds
 
 _SILENCE_CHUNK_BYTES = 48 * 250  # 250 ms of s16le mono at 24 kHz, bounded for backpressure/cancel
 _MAX_QUEUED_COMMANDS = 8
-_PLAYBACK_KINDS = ("speak", "replay")
+_PLAYBACK_KINDS = ("speak",)
+_PREPARE_SAVE_ERROR = (
+    "Die vorbereitete Audiodatei konnte nicht gespeichert werden. "
+    "Bitte Speicherplatz und Schreibrechte prüfen."
+)
 
 
 class _CommandQueue:
@@ -95,11 +99,6 @@ def _friendly(exc: BaseException) -> str:
     return f"Unerwarteter Fehler: {exc}"
 
 
-def _exception_type(exc: BaseException) -> str:
-    name = type(exc).__name__
-    return name if name.isascii() and name.isidentifier() else "Exception"
-
-
 def _log_error(phase: str, exc: BaseException, *, level: int = logging.ERROR) -> None:
     """Log only the safe exception class and phase; never traceback or raw messages."""
     logging.log(level, "Fehler in %s (%s)", phase, _exception_type(exc))
@@ -123,15 +122,35 @@ def _validate_generation(model: dict, value):
     return generation_options.validate_generation(model, value)
 
 
-def _snapshot_dictionary():
-    """Compile the pronunciation dictionary once at submit time; returns (applier, seconds)."""
-    started = time.perf_counter()
+_DICTIONARY_LOCK = threading.Lock()
+_DICTIONARY_CACHE: tuple[tuple, object] | None = None
+
+
+def _dictionary_stamp() -> tuple:
+    path = pronunciation.PRONUNCIATION_FILE
     try:
-        dictionary = pronunciation.compile_dictionary(pronunciation.list_entries())
-    except pronunciation.PronunciationError as exc:
-        logging.warning("Aussprache-Wörterbuch nicht lesbar (%s)", _exception_type(exc))
-        dictionary = pronunciation.compile_dictionary([])
-    return dictionary, time.perf_counter() - started
+        stat = path.stat()
+        return (str(path), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return (str(path), None, None)
+
+
+def _snapshot_dictionary():
+    """Return the compiled pronunciation dictionary for the current registry stamp."""
+    global _DICTIONARY_CACHE
+    started = time.perf_counter()
+    stamp = _dictionary_stamp()
+    with _DICTIONARY_LOCK:
+        cached = _DICTIONARY_CACHE
+        if cached is not None and cached[0] == stamp:
+            return cached[1], time.perf_counter() - started
+        try:
+            dictionary = pronunciation.compile_dictionary(pronunciation.list_entries())
+        except pronunciation.PronunciationError as exc:
+            logging.warning("Aussprache-Wörterbuch nicht lesbar (%s)", _exception_type(exc))
+            dictionary = pronunciation.compile_dictionary([])
+        _DICTIONARY_CACHE = (stamp, dictionary)
+        return dictionary, time.perf_counter() - started
 
 
 def _queue_wait_seconds(job: dict) -> float:
@@ -240,23 +259,6 @@ class _ChaptersView:
     def list(self, owner):
         return self._controller._list_chapters(owner)
 
-    def delete(self, owner, chapter_id) -> None:
-        self._controller._delete_chapter(owner, chapter_id)
-
-    def compatible(self, owner, chapter_id, model, voice_id):
-        controller = self._controller
-        adapter = controller._adapter
-        backend = None
-        if (adapter is not None
-                and hasattr(adapter, "chapter_backend")
-                and getattr(adapter, "engine_id", "omnivoice") == "omnivoice"):
-            backend = _chapter_backend_value(getattr(adapter, "chapter_backend", "unknown"))
-        if backend is None:
-            return controller._chapters_store.compatible(owner, chapter_id, model, voice_id)
-        return controller._chapters_store.compatible(
-            owner, chapter_id, model, voice_id, backend=backend,
-        )
-
 
 class PlaybackCallbacks:
     """Observer hooks; all are called from the playback worker thread."""
@@ -276,8 +278,9 @@ class AudioFeed:
 
     def __init__(self, utterance_id: str, max_buffer_seconds: float = 30.0,
                  consumer_timeout: float = 30.0, is_paused=None,
-                 paused_grace: float | None = 300.0) -> None:
+                 paused_grace: float | None = 300.0, owner: str | None = None) -> None:
         self.utterance_id = utterance_id
+        self.owner = owner
         self.max_buffer_seconds = float(max_buffer_seconds)
         self._consumer_timeout = float(consumer_timeout) if consumer_timeout is not None else None
         self._paused_grace = float(paused_grace) if paused_grace is not None else None
@@ -436,7 +439,7 @@ class AudioFeed:
 class PlaybackController:
     MAX_BUFFER_SECONDS = 30.0
     CONSUMER_TIMEOUT_SECONDS = 30.0
-    # Extra time (beyond the audio duration) the worker waits for the client's "finished"
+    # Extra time (beyond the still-queued audio) the worker waits for the client's "finished"
     # message before assuming the browser tab is gone and ending the utterance.
     CLIENT_FINISH_GRACE_SECONDS = 45.0
     # Maximum time a paused utterance may wait without the client fetching/reporting finished.
@@ -462,6 +465,7 @@ class PlaybackController:
         self._feed_lock = threading.Lock()
         self._feed: AudioFeed | None = None
         self._pending_utterance: str | None = None
+        self._pending_owner: str | None = None
         self._adapter = None
         self._loaded_model_id: str | None = None
         self._state_lock = threading.Lock()
@@ -471,7 +475,6 @@ class PlaybackController:
         self.chapters = _ChaptersView(self)
         self._prepare_lock = threading.Lock()
         self._prepare_jobs: dict[str, tuple[str, dict]] = {}
-        self._chapter_models: dict[str, str] = {}
         self._shutdown_event = threading.Event()
         self._serial_lock = threading.Lock()
         self._latest_serial = 0
@@ -568,28 +571,26 @@ class PlaybackController:
                 (begin, finish) for begin, finish in self._pause_intervals if finish > before
             ]
 
+    def _clear_pending_locked(self, utterance_id: str | None = None) -> None:
+        if utterance_id is None or self._pending_utterance == utterance_id:
+            self._pending_utterance = None
+            self._pending_owner = None
+
     def _discard_pending_command(self, command) -> None:
         """Cancel and release resources of a command removed before the worker took it."""
         if not command:
             return
         kind = command[0]
-        if kind in ("speak", "replay"):
+        if kind == "speak":
             job = command[1]
             event = job.get("cancel")
             if event is not None:
                 event.set()
                 self._forget_cancel(event)
-            if kind == "replay":
-                handle = job.get("handle")
-                if handle is not None:
-                    try:
-                        handle.close()
-                    except Exception as exc:  # noqa: BLE001 - best effort pin release
-                        _log_error("replay-handle-close", exc, level=logging.DEBUG)
             utterance_id = job.get("utterance_id")
             with self._feed_lock:
                 if self._pending_utterance == utterance_id:
-                    self._pending_utterance = None
+                    self._clear_pending_locked(utterance_id)
         elif kind == "preload" and len(command) > 2:
             event = command[2]
             if event is not None:
@@ -601,7 +602,8 @@ class PlaybackController:
             self._discard_pending_command(command)
 
     def speak(self, model_id: str, text: str, voice_id: str, speed: float, instruct: str = "",
-              utterance_id: str | None = None, *, pauses_ms=None, generation=None) -> str:
+              utterance_id: str | None = None, *, pauses_ms=None, generation=None,
+              owner: str | None = None) -> str:
         pauses = _validate_pauses(pauses_ms)
         model = self._models.get(model_id)
         if model is None:
@@ -626,6 +628,7 @@ class PlaybackController:
             job = {
                 "model_id": model_id, "text": text, "voice_id": voice_id,
                 "speed": speed_value, "instruct": str(instruct or ""), "utterance_id": utterance_id,
+                "owner": owner,
                 "pauses_ms": pauses, "generation": validated_generation,
                 "serial": serial, "dictionary": dictionary,
                 "pronunciation_seconds": pronunciation_seconds, "cancel": cancel,
@@ -640,11 +643,12 @@ class PlaybackController:
             with self._feed_lock:
                 previous_feed = self._feed
                 self._pending_utterance = utterance_id
+                self._pending_owner = owner
             if previous_feed is not None:
                 previous_feed.cancel()
         return utterance_id
 
-    # -- chapter preparation and replay ---------------------------------------------
+    # -- chapter preparation ---------------------------------------------------------
     def prepare(self, owner, origin, model_id, text, voice_id, instruct="", generation=None,
                 speed=1.0, pauses_ms=None) -> str:
         if self._shutdown_event.is_set():
@@ -653,6 +657,7 @@ class PlaybackController:
             raise ValueError("owner muss ein nicht leeres Token sein.")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Bitte zuerst einen Text zum Vorlesen eingeben.")
+        prepared_files.validate_prepared_text(text)
         model = self._models.get(model_id)
         if model is None:
             raise ValueError("Unbekanntes Modell.")
@@ -693,13 +698,11 @@ class PlaybackController:
             }
             with self._prepare_lock:
                 self._prepare_jobs[chapter_id] = (owner, job)
-                self._chapter_models[chapter_id] = model_id
             if not self._commands.put(("prepare", job)):
                 self._forget_cancel(cancel)
                 cancel.set()
                 with self._prepare_lock:
                     self._prepare_jobs.pop(chapter_id, None)
-                    self._chapter_models.pop(chapter_id, None)
                 try:
                     self._chapters_store.cancel(owner, chapter_id)
                 except Exception as exc:  # noqa: BLE001 - best effort cleanup
@@ -722,84 +725,6 @@ class PlaybackController:
         if entry is not None and entry[0] == owner:
             entry[1]["cancel"].set()
         self._chapters_store.cancel(owner, chapter_id)
-
-    def _delete_chapter(self, owner, chapter_id) -> None:
-        if not isinstance(owner, str) or not owner.strip():
-            raise ValueError("owner muss ein nicht leeres Token sein.")
-        if not isinstance(chapter_id, str) or not chapter_id.strip():
-            raise ValueError("chapter_id muss eine Zeichenkette sein.")
-        with self._prepare_lock:
-            entry = self._prepare_jobs.get(chapter_id)
-        if entry is not None and entry[0] == owner:
-            entry[1]["cancel"].set()
-        self._chapters_store.delete(owner, chapter_id)
-        with self._prepare_lock:
-            self._chapter_models.pop(chapter_id, None)
-
-    def replay(self, owner, chapter_id, segment_index, speed, pauses_ms, utterance_id,
-               *, cancel: threading.Event | None = None) -> str:
-        if not isinstance(owner, str) or not owner.strip():
-            raise ValueError("owner muss ein nicht leeres Token sein.")
-        if not isinstance(chapter_id, str) or not chapter_id.strip():
-            raise ValueError("chapter_id muss eine Zeichenkette sein.")
-        if isinstance(segment_index, bool) or not isinstance(segment_index, int) or segment_index < 0:
-            raise ValueError("Segmentindex muss eine nicht negative Ganzzahl sein.")
-        if isinstance(speed, bool):
-            raise ValueError("Ungültige Geschwindigkeit.")
-        speed_value = float(speed)
-        if not math.isfinite(speed_value):
-            raise ValueError("Ungültige Geschwindigkeit.")
-        pauses = _validate_pauses(pauses_ms)
-        if not isinstance(utterance_id, str) or not utterance_id.strip():
-            raise ValueError("utterance_id muss eine Zeichenkette sein.")
-        if cancel is not None and cancel.is_set():
-            raise ValueError("Wiedergabe wurde abgebrochen.")
-        handle = self._chapters_store.open_replay(
-            owner, chapter_id, segment_index, cancel=cancel,
-        )
-        if cancel is not None and cancel.is_set():
-            try:
-                handle.close()
-            except Exception as exc:  # noqa: BLE001 - best effort pin release
-                _log_error("replay-handle-close", exc, level=logging.DEBUG)
-            raise ValueError("Wiedergabe wurde abgebrochen.")
-        queued = False
-        try:
-            with self._submit_lock:
-                if cancel is not None and cancel.is_set():
-                    raise ValueError("Wiedergabe wurde abgebrochen.")
-                if not self._commands.would_fit_replacing(_PLAYBACK_KINDS):
-                    raise ValueError("Die Warteschlange ist voll. Bitte warten, bis laufende Aufträge beendet sind.")
-                self._cancel_live(_PLAYBACK_KINDS)
-                serial = self._next_serial()
-                job_cancel = self._new_cancel("replay")
-                job = {
-                    "owner": owner, "chapter_id": chapter_id, "segment_index": segment_index,
-                    "speed": max(0.5, min(2.0, speed_value)), "pauses_ms": pauses,
-                    "utterance_id": utterance_id, "handle": handle, "serial": serial,
-                    "cancel": job_cancel, "external_cancel": cancel,
-                    "queued_at": time.perf_counter(),
-                }
-                ok, removed = self._commands.put_replacing(("replay", job), _PLAYBACK_KINDS)
-                if not ok:
-                    job_cancel.set()
-                    self._forget_cancel(job_cancel)
-                    raise ValueError("Die Warteschlange ist voll. Bitte warten, bis laufende Aufträge beendet sind.")
-                queued = True
-                self._cancel_pending_playback(removed)
-                with self._feed_lock:
-                    previous_feed = self._feed
-                    self._pending_utterance = utterance_id
-                if previous_feed is not None:
-                    previous_feed.cancel()
-        except Exception:
-            if not queued:
-                try:
-                    handle.close()
-                except Exception as close_exc:  # noqa: BLE001 - best effort pin release
-                    _log_error("replay-handle-close", close_exc, level=logging.DEBUG)
-            raise
-        return utterance_id
 
     def preload(self, model_id: str) -> None:
         # A stale Stop flag from an earlier job must not block a fresh activation; each
@@ -886,29 +811,42 @@ class PlaybackController:
         with self._speed_lock:
             return self._speed
 
-    def audio_next(self, utterance_id: str, after_seq: int, timeout: float = 20.0) -> dict:
+    def audio_next(self, utterance_id: str, after_seq: int, timeout: float = 20.0,
+                   owner: str | None = None) -> dict:
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
             with self._feed_lock:
                 feed = self._feed
                 pending = self._pending_utterance
+                pending_owner = self._pending_owner
             if feed is not None and feed.utterance_id == utterance_id:
+                if not self._feed_owner_matches(feed.owner, owner):
+                    return {"stale": True, "done": True, "pending": False, "denied": True}
                 remaining = max(0.0, deadline - time.monotonic())
                 return feed.next_chunk(after_seq, remaining)
             if pending != utterance_id:
                 return {"stale": True, "done": True, "pending": False}
+            if not self._feed_owner_matches(pending_owner, owner):
+                return {"stale": True, "done": True, "pending": False, "denied": True}
             # The speak command is queued (e.g. waiting behind model loading); keep waiting.
             if time.monotonic() >= deadline:
                 return {"done": False, "pending": True, "stale": False}
             time.sleep(0.03)
 
-    def audio_finished(self, utterance_id: str) -> bool:
+    def audio_finished(self, utterance_id: str, owner: str | None = None) -> bool:
         with self._feed_lock:
             feed = self._feed
         if feed is not None and feed.utterance_id == utterance_id:
+            if not self._feed_owner_matches(feed.owner, owner):
+                return False
             feed.finished_event.set()
             return True
         return False
+
+    @staticmethod
+    def _feed_owner_matches(feed_owner: str | None, caller_owner: str | None) -> bool:
+        # Feeds started without an owner (legacy speak) stay reachable; bound feeds require their owner.
+        return feed_owner is None or feed_owner == caller_owner
 
     def loaded_model_id(self) -> str | None:
         return self._loaded_model_id
@@ -988,7 +926,7 @@ class PlaybackController:
             if uid is not None and pending == uid:
                 with self._feed_lock:
                     if self._pending_utterance == uid:
-                        self._pending_utterance = None
+                        self._clear_pending_locked(uid)
             self.callbacks.on_error(message)
             self._emit_state("idle")
         except Exception as exc:  # noqa: BLE001 - callbacks must not kill the worker
@@ -1000,7 +938,7 @@ class PlaybackController:
                         feed.cancel()
                         self._feed = None
                     if utterance_id is not None and self._pending_utterance == str(utterance_id):
-                        self._pending_utterance = None
+                        self._clear_pending_locked(str(utterance_id))
                 self._emit_state("idle")
             except Exception as reset_exc:  # noqa: BLE001
                 _log_error("worker-state-reset", reset_exc)
@@ -1022,16 +960,6 @@ class PlaybackController:
                         self._do_speak(job)
                 except Exception as exc:  # noqa: BLE001 - worker must stay alive
                     _log_error("playback", exc)
-                    self._recover_worker_failure(job, exc)
-                finally:
-                    self._forget_cancel(job.get("cancel"))
-            elif kind == "replay":
-                job = command[1]
-                try:
-                    with self._performance_context(str(job.get("utterance_id") or "")):
-                        self._do_replay(job)
-                except Exception as exc:  # noqa: BLE001 - worker must stay alive
-                    _log_error("replay", exc)
                     self._recover_worker_failure(job, exc)
                 finally:
                     self._forget_cancel(job.get("cancel"))
@@ -1133,7 +1061,7 @@ class PlaybackController:
                 if self._feed is feed:
                     self._feed = None
                 if self._pending_utterance == feed.utterance_id:
-                    self._pending_utterance = None
+                    self._clear_pending_locked(feed.utterance_id)
         self.callbacks.on_error(message)
         self._emit_state("idle")
 
@@ -1143,7 +1071,10 @@ class PlaybackController:
         previous = time.monotonic()
         waited_running = 0.0
         waited_paused = 0.0
-        limit = audio_seconds + self.CLIENT_FINISH_GRACE_SECONDS
+        # Synthesis may finish long after the browser has already played most of a long
+        # utterance; only the audio still queued on the server can still need playback time.
+        remaining = max(0.0, min(float(audio_seconds), feed.buffered_seconds()))
+        limit = remaining + self.CLIENT_FINISH_GRACE_SECONDS
         while True:
             if feed.finished_event.wait(0.1):
                 break
@@ -1195,15 +1126,11 @@ class PlaybackController:
             if self._feed is feed:
                 self._feed = None
             if self._pending_utterance == feed.utterance_id:
-                self._pending_utterance = None
+                self._clear_pending_locked(feed.utterance_id)
         self.callbacks.on_status("Wiedergabe gestoppt.")
         self._emit_state("idle")
 
     # -- pause and audio helpers -----------------------------------------------------
-    def _job_aborted(self, feed: AudioFeed, job: dict) -> bool:
-        return (self._job_cancelled(job) or self._is_superseded(job)
-                or feed.cancelled or bool(feed.error))
-
     def _push_audio(self, feed: AudioFeed, pcm: bytes, meta, metrics: dict, *, speech: bool,
                     blocks: list | None = None):
         """Push one processed/output chunk; returns (ok, feed-block seconds)."""
@@ -1359,10 +1286,11 @@ class PlaybackController:
             feed = AudioFeed(utterance_id, buffer_seconds,
                              consumer_timeout=self.CONSUMER_TIMEOUT_SECONDS,
                              is_paused=lambda: self._pause_flag,
-                             paused_grace=self.PAUSED_GRACE_SECONDS)
+                             paused_grace=self.PAUSED_GRACE_SECONDS,
+                             owner=job.get("owner"))
             self._feed = feed
             if self._pending_utterance == utterance_id:
-                self._pending_utterance = None
+                self._clear_pending_locked(utterance_id)
         if self._job_cancelled(job) or self._is_superseded(job):
             # Stop/restart happened before loading started: do not load the model.
             self._finish_cancelled(feed)
@@ -1581,158 +1509,27 @@ class PlaybackController:
             _log_error("synthesize", exc)
             error = _friendly(exc)
         metrics["synthesis_seconds"] = round(time.perf_counter() - synthesis_started, 3)
+        # Silence from configured pauses must not hide an engine that produced no audio.
+        if (error is None and metrics["speech_seconds"] <= 0.0
+                and not self._job_cancelled(job) and not self._is_superseded(job)
+                and not feed.cancelled and not feed.error):
+            error = "Synthese lieferte keine Audiodaten."
         self._finalize_utterance(
             feed, metrics, started, error, self._is_superseded(job),
             lambda: self._job_cancelled(job),
         )
         _record("playback.cancel", utterance_id, cancelled=1 if metrics["cancelled"] else 0)
 
-    def _do_replay(self, job: dict) -> None:
-        started = time.perf_counter()
-        handle = job["handle"]
-        try:
-            self._reset_pause_tracking()
-            utterance_id = str(job["utterance_id"])
-            chapter_id = str(job["chapter_id"])
-            queue_wait = _queue_wait_seconds(job)
-            _record("playback.queue", utterance_id, seconds=queue_wait)
-            segment_index = int(job["segment_index"])
-            pauses = job.get("pauses_ms")
-            if pauses is None:
-                pauses = _validate_pauses(None)
-            self.set_speed(float(job.get("speed", 1.0)))
-            with self._prepare_lock:
-                model_id = self._chapter_models.get(chapter_id, "")
-            model = self._models.get(model_id) if model_id else None
-            buffer_seconds = float(
-                model.get("playback_buffer_seconds", self.MAX_BUFFER_SECONDS)
-                if model is not None else self.MAX_BUFFER_SECONDS
-            )
-            spans = list(handle.spans)
-            boundaries = list(getattr(handle, "boundaries", []) or [])
-            with self._feed_lock:
-                if self._feed is not None:
-                    self._feed.cancel()
-                feed = AudioFeed(utterance_id, buffer_seconds,
-                                 consumer_timeout=self.CONSUMER_TIMEOUT_SECONDS,
-                                 is_paused=lambda: self._pause_flag,
-                                 paused_grace=self.PAUSED_GRACE_SECONDS)
-                self._feed = feed
-                if self._pending_utterance == utterance_id:
-                    self._pending_utterance = None
-            if self._job_cancelled(job) or self._is_superseded(job):
-                self._finish_cancelled(feed)
-                return
-            self._emit_state("playing")
-            self.callbacks.on_status("Wiedergabe aus vorbereitetem Kapitel …")
-            metrics: dict = {
-                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "model_id": model_id,
-                "engine": "chapter",
-                "voice_id": "",
-                "utterance_id": utterance_id,
-                "segments": len(spans),
-                "characters": 0,
-                "load_seconds": 0.0,
-                "queue_wait_seconds": round(queue_wait, 3),
-                "first_chunk_seconds": None,
-                "first_audio_seconds": None,
-                "synthesis_seconds": None,
-                "audio_seconds": 0.0,
-                "speech_seconds": 0.0,
-                "silence_seconds": 0.0,
-                "total_seconds": None,
-                "cancelled": False,
-                "playback": "browser",
-                "mode": "replay",
-            }
-            processor = ChunkProcessor(self.current_speed())
-            error: str | None = None
-            last_meta: dict | None = None
-            synthesis_started = time.perf_counter()
-            try:
-                aborted = False
-                for rel_index, span in enumerate(spans):
-                    seg_text, seg_start, seg_end = span[0], int(span[1]), int(span[2])
-                    meta = {
-                        "index": segment_index + rel_index,
-                        "start": seg_start, "end": seg_end, "text": str(seg_text),
-                    }
-                    if self._job_aborted(feed, job):
-                        aborted = True
-                        break
-                    if not self._wait_while_paused(feed, job):
-                        aborted = True
-                        break
-                    last_meta = meta
-                    feed_wait = 0.0
-                    segment_speech = 0.0
-                    for item in handle.chunks(rel_index):
-                        if self._job_aborted(feed, job):
-                            aborted = True
-                            break
-                        if not self._wait_while_paused(feed, job):
-                            aborted = True
-                            break
-                        pcm, rate = item
-                        processor.set_speed(self.current_speed())
-                        processed = processor.process(pcm, int(rate))
-                        if not processed:
-                            continue
-                        if self._job_aborted(feed, job):
-                            aborted = True
-                            break
-                        if metrics["first_chunk_seconds"] is None:
-                            metrics["first_chunk_seconds"] = round(time.perf_counter() - started, 3)
-                        ok, wait = self._push_audio(feed, processed, meta, metrics, speech=True)
-                        feed_wait += wait
-                        if not ok:
-                            aborted = True
-                            break
-                        segment_speech += len(processed) / 2.0 / OUTPUT_RATE
-                    if aborted:
-                        break
-                    _record(
-                        "playback.replay_segment", utterance_id,
-                        index=segment_index + rel_index,
-                        speech_seconds=segment_speech,
-                        feed_wait_seconds=feed_wait,
-                    )
-                    if rel_index + 1 < len(spans):
-                        boundary = boundaries[rel_index] if rel_index < len(boundaries) else ""
-                        pause_ms = _pause_for_boundary(boundary, pauses)
-                        if pause_ms > 0:
-                            ok, boundary_wait = self._emit_pause(
-                                feed, pause_ms, processor, meta, metrics, job
-                            )
-                            _record(
-                                "playback.pause", utterance_id,
-                                milliseconds=pause_ms,
-                                feed_wait_seconds=boundary_wait,
-                                index=segment_index + rel_index,
-                            )
-                            if not ok:
-                                aborted = True
-                                break
-                tail = processor.flush()
-                if (tail and last_meta is not None and not aborted and not self._job_cancelled(job)
-                        and not self._is_superseded(job)):
-                    self._push_audio(feed, tail, last_meta, metrics, speech=True)
-            except Exception as exc:  # noqa: BLE001
-                _log_error("replay", exc)
-                error = _friendly(exc)
-            metrics["synthesis_seconds"] = round(time.perf_counter() - synthesis_started, 3)
-            self._finalize_utterance(
-                feed, metrics, started, error, self._is_superseded(job),
-                lambda: self._job_cancelled(job),
-            )
-        finally:
-            try:
-                handle.close()
-            except Exception as exc:  # noqa: BLE001 - best effort pin release
-                _log_error("replay-handle-close", exc, level=logging.DEBUG)
-
     # -- chapter preparation worker ---------------------------------------------------
+    def _discard_prepared_file(self, entry) -> None:
+        file_id = entry.get("id") if isinstance(entry, dict) else None
+        if not file_id:
+            return
+        try:
+            self.prepared_files.delete(file_id)
+        except Exception as exc:  # noqa: BLE001 - best effort cleanup after failed finish
+            _log_error("prepared-file-cleanup", exc, level=logging.DEBUG)
+
     def _do_prepare(self, job: dict) -> None:
         chapter_id = str(job["chapter_id"])
         owner = str(job["owner"])
@@ -1766,10 +1563,12 @@ class PlaybackController:
             except Exception as exc:  # noqa: BLE001 - chapter may be gone or already failed
                 _log_error("prepare-fail-store", exc, level=logging.DEBUG)
 
+        writer = None
         try:
             if aborted():
                 mark_cancelled()
                 return
+            prepared_files.validate_prepared_text(text)
             try:
                 load_seconds = self._ensure_loaded(model_id, cancel=cancel)
             except Exception as exc:  # noqa: BLE001
@@ -1791,7 +1590,9 @@ class PlaybackController:
                 mark_failed("Die gewählte Stimme ist für das aktive Modell nicht verfügbar.")
                 return
             model = self._models[model_id]
-            segments = segmentation.split_paragraph_spans(text)
+            segments = segmentation.split_paragraph_spans(
+                text, max_chars=segmentation.MAX_PARAGRAPH_CHARS,
+            )
             if not segments:
                 mark_failed("Bitte zuerst einen Text zum Vorlesen eingeben.")
                 return
@@ -1814,69 +1615,82 @@ class PlaybackController:
             )
             tracks_chapter_backend = hasattr(adapter, "chapter_backend")
             prepared_backends: set[str] = set()
-            # Raw chunks go to the chapter store (replay re-applies speed/pauses); the
-            # persisted WAV already contains speed and configured pauses.
+            # Raw chunks stream through the processor into the prepared WAV only; the
+            # chapter store keeps progress metadata.
             speed = float(job.get("speed", 1.0))
             pauses = job.get("pauses_ms")
             if pauses is None:
                 pauses = _validate_pauses(None)
             processor = ChunkProcessor(speed)
-            prepared_chunks: list[tuple[bytes, int]] = []
+            writer = self.prepared_files.open_writer(text, filename=job.get("filename"))
             stopped = False
             for index, (segment, _seg_start, _seg_end) in enumerate(segments):
                 if aborted():
                     stopped = True
                     break
                 segment_started = time.perf_counter()
-                chunks: list[tuple[bytes, int]] = []
+                stats = {"chunks": 0, "bytes": 0, "stopped": False}
                 iterator = None
+                chunk_stream = None
+
+                def raw_chunks():
+                    for chunk in iterator:
+                        if aborted():
+                            stats["stopped"] = True
+                            return
+                        pcm = bytes(chunk.pcm)
+                        rate = int(chunk.sample_rate)
+                        if not pcm or rate <= 0:
+                            continue
+                        processed = processor.process(pcm, rate)
+                        if processed:
+                            writer.write_chunk(processed, OUTPUT_RATE)
+                        stats["chunks"] += 1
+                        stats["bytes"] += len(pcm)
+                        yield pcm, rate
+                    if stats["chunks"] == 0 and not stats["stopped"] and not aborted():
+                        raise RuntimeError("Synthese lieferte keine Audiodaten.")
+
                 try:
                     iterator = self._stream_call(
                         adapter, spoken_texts[index], voice, cancel, instruct, generation
                     )
-                    for chunk in iterator:
-                        if aborted():
-                            stopped = True
-                            break
-                        pcm = bytes(chunk.pcm)
-                        rate = int(chunk.sample_rate)
-                        if pcm and rate > 0:
-                            chunks.append((pcm, rate))
+                    chunk_stream = raw_chunks()
+                    self._chapters_store.append(chapter_id, index, chunk_stream)
                 finally:
-                    close = getattr(iterator, "close", None)
-                    if close is not None:
-                        try:
-                            close()
-                        except Exception:  # noqa: BLE001
-                            pass
-                if stopped or aborted():
+                    if chunk_stream is not None:
+                        close_stream = getattr(chunk_stream, "close", None)
+                        if close_stream is not None:
+                            try:
+                                close_stream()
+                            except Exception:  # noqa: BLE001
+                                pass
+                    if iterator is not None:
+                        close = getattr(iterator, "close", None)
+                        if close is not None:
+                            try:
+                                close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                if stats["stopped"] or aborted():
                     stopped = True
                     break
-                if not chunks:
-                    raise RuntimeError("Synthese lieferte keine Audiodaten.")
-                self._chapters_store.append(chapter_id, index, chunks)
-                for pcm, rate in chunks:
-                    if not pcm:
-                        continue
-                    processed = processor.process(pcm, rate)
-                    if processed:
-                        prepared_chunks.append((processed, OUTPUT_RATE))
                 if index + 1 < len(segments):
                     boundary = boundary_kinds[index] if index < len(boundary_kinds) else ""
                     pause_ms = _pause_for_boundary(boundary, pauses)
                     if pause_ms > 0:
                         tail = processor.flush()
                         if tail:
-                            prepared_chunks.append((tail, OUTPUT_RATE))
-                        prepared_chunks.append((b"\x00" * (48 * int(pause_ms)), OUTPUT_RATE))
+                            writer.write_chunk(tail, OUTPUT_RATE)
+                        writer.write_chunk(b"\x00" * (48 * int(pause_ms)), OUTPUT_RATE)
+                    writer.flush()
                 if tracks_chapter_backend:
                     prepared_backends.add(_chapter_backend_value(
                         getattr(adapter, "chapter_backend", "unknown")
                     ))
                 _record(
                     "playback.prepare.segment", chapter_id,
-                    index=index, chunks=len(chunks),
-                    bytes=sum(len(pcm) for pcm, _rate in chunks),
+                    index=index, chunks=stats["chunks"], bytes=stats["bytes"],
                     seconds=time.perf_counter() - segment_started,
                 )
             if stopped or aborted():
@@ -1884,24 +1698,51 @@ class PlaybackController:
                 return
             tail = processor.flush()
             if tail:
-                prepared_chunks.append((tail, OUTPUT_RATE))
+                writer.write_chunk(tail, OUTPUT_RATE)
             # Persist before finish so a visible ready chapter always has its prepared file.
             try:
-                self.prepared_files.save(text, prepared_chunks, filename=job.get("filename"))
-            except Exception as exc:  # noqa: BLE001 - chapter stays ready if file persistence fails
+                saved_entry = writer.save()
+            except Exception as exc:  # noqa: BLE001 - a missing WAV must fail the prepare
                 _log_error("prepared-file-save", exc)
-            if tracks_chapter_backend:
-                if len(prepared_backends) == 1 and "unknown" not in prepared_backends:
-                    prepared_backend = next(iter(prepared_backends))
+                if aborted():
+                    mark_cancelled()
+                elif isinstance(exc, prepared_files.PreparedFileIndexError):
+                    mark_failed(str(exc).strip() or _PREPARE_SAVE_ERROR)
                 else:
-                    prepared_backend = "unknown"
-                self._chapters_store.finish(chapter_id, backend=prepared_backend)
-            else:
-                self._chapters_store.finish(chapter_id)
+                    mark_failed(_PREPARE_SAVE_ERROR)
+                return
+            if aborted():
+                self._discard_prepared_file(saved_entry)
+                mark_cancelled()
+                return
+            try:
+                if tracks_chapter_backend:
+                    if len(prepared_backends) == 1 and "unknown" not in prepared_backends:
+                        prepared_backend = next(iter(prepared_backends))
+                    else:
+                        prepared_backend = "unknown"
+                    self._chapters_store.finish(chapter_id, backend=prepared_backend)
+                else:
+                    self._chapters_store.finish(chapter_id)
+            except Exception:
+                self._discard_prepared_file(saved_entry)
+                raise
             _record(
                 "playback.prepare.finish", chapter_id,
                 segments=len(segments), seconds=time.perf_counter() - started,
             )
+        except prepared_files.PreparedFileLimitError as exc:
+            if aborted():
+                mark_cancelled()
+            else:
+                _log_error("prepare-limit", exc)
+                mark_failed(str(exc).strip() or _PREPARE_SAVE_ERROR)
+        except OSError as exc:
+            if aborted():
+                mark_cancelled()
+            else:
+                _log_error("prepare-write", exc)
+                mark_failed(_PREPARE_SAVE_ERROR)
         except Exception as exc:  # noqa: BLE001
             if aborted():
                 mark_cancelled()
@@ -1909,6 +1750,8 @@ class PlaybackController:
                 _log_error("prepare", exc)
                 mark_failed(_friendly(exc))
         finally:
+            if writer is not None:
+                writer.abort()
             with self._prepare_lock:
                 entry = self._prepare_jobs.get(chapter_id)
                 if entry is not None and entry[1] is job:

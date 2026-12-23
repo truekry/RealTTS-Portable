@@ -123,6 +123,24 @@ class SettingsRecoveryTests(unittest.TestCase):
         self.assertEqual(self._backups(), [])
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["volume"], 0.5)
 
+    def test_invalid_active_model_type_becomes_none_without_backup(self) -> None:
+        for bad in ([], {}, ["m1"], 5, True, {"model": "m1"}):
+            with self.subTest(bad=bad):
+                original = {"active_model": bad, "volume": 0.35}
+                self.path.write_text(json.dumps(original), encoding="utf-8")
+                settings = Settings(self.path)
+                self.assertIsNone(settings.get("active_model"))
+                self.assertEqual(settings.get("volume"), 0.35)
+                self.assertEqual(self._backups(), [])
+                settings.save()
+                self.assertEqual(self._backups(), [])
+                saved = json.loads(self.path.read_text(encoding="utf-8"))
+                self.assertIsNone(saved["active_model"])
+                self.assertEqual(saved["volume"], 0.35)
+        self.path.unlink()
+        settings = Settings(self.path)
+        self.assertIsNone(settings.get("active_model"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

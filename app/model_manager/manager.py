@@ -100,7 +100,8 @@ class ModelManager:
                 installed = False
                 part_size = self._file_size(part)
                 if part_size is not None:
-                    have += min(part_size, size)
+                    if part_size <= size:
+                        have += part_size
                     part_files += 1
         return {
             "installed": installed,
@@ -197,32 +198,46 @@ class ModelManager:
         report = progress or (lambda done, total, label: None)
         total = self.total_bytes(model)
 
-        # Hash existing same-size files up front so corrupt ones are downloaded again and
-        # counted in the free-space check instead of being skipped as installed.
+        # Hash existing same-size files up front so corrupt ones are downloaded again.
+        # Invalid destination files and oversized partials are removed before the
+        # free-space check so their space is actually free during this download.
         already_valid: set[int] = set()
+        stale: list[Path] = []
         needed = 0
-        reclaimable = 0
+        report(0, total, "Prüfsumme vorhandener Dateien prüfen …")
+        hashed_bytes = 0
         for index, entry in enumerate(model["files"]):
             dest = resolve_relative(entry["path"])
             size = int(entry["size"])
             dest_size = self._file_size(dest)
-            if (dest_size == size
-                    and self._sha256(dest, cancel) == str(entry["sha256"]).lower()):
-                already_valid.add(index)
-                continue
+            if dest_size == size:
+                def on_hash_read(count: int, _name: str = dest.name) -> None:
+                    nonlocal hashed_bytes
+                    hashed_bytes += count
+                    report(hashed_bytes, total, f"Prüfsumme vorhandener Dateien prüfen: {_name}")
+
+                if self._sha256(dest, cancel, on_read=on_hash_read) == str(entry["sha256"]).lower():
+                    already_valid.add(index)
+                    continue
             if dest_size is not None:
-                # Invalid existing files are unlinked before downloading; count their space as free.
-                reclaimable += dest_size
-            part_size = self._file_size(self._part_path(dest))
-            have = min(part_size, size) if part_size is not None else 0
-            needed += max(0, size - have)
+                stale.append(dest)
+            part = self._part_path(dest)
+            part_size = self._file_size(part)
+            if part_size is not None and part_size > size:
+                stale.append(part)
+                part_size = None
+            have = part_size if part_size is not None else 0
+            needed += size - have
+        self._check_cancel(cancel)
+        for path in stale:
+            path.unlink(missing_ok=True)
         free = shutil.disk_usage(ROOT).free
-        required = needed + _MIN_FREE_MARGIN - reclaimable
+        required = needed + _MIN_FREE_MARGIN
         if free < required:
             raise DownloadError(
                 f"Nicht genügend Speicherplatz für „{model['name']}“: benötigt werden noch "
                 f"{format_bytes(max(0, required))} (inkl. Reserve), frei sind "
-                f"{format_bytes(free)} auf dem Laufwerk von {ROOT}."
+                f"{format_bytes(free)} auf dem Laufwerk von RealTTS Portable."
             )
 
         base = 0
@@ -246,10 +261,17 @@ class ModelManager:
             report(base + size, total, f"Prüfsumme prüfen: {dest.name}")
             digest = self._sha256(part, cancel)
             if digest != str(entry["sha256"]).lower():
-                part.unlink(missing_ok=True)
+                try:
+                    part.unlink(missing_ok=True)
+                    removed_note = " und wurde entfernt"
+                except OSError as cleanup_exc:
+                    logging.warning(
+                        "Beschädigte Teildatei %s konnte nicht entfernt werden: %s", part.name, cleanup_exc
+                    )
+                    removed_note = ""
                 raise DownloadError(
                     f"Integritätsprüfung fehlgeschlagen für {dest.name}: Die heruntergeladene Datei "
-                    "ist beschädigt (SHA-256 stimmt nicht) und wurde entfernt. Bitte erneut herunterladen."
+                    f"ist beschädigt (SHA-256 stimmt nicht){removed_note}. Bitte erneut herunterladen."
                 )
             os.replace(part, dest)
             base += size
@@ -271,9 +293,15 @@ class ModelManager:
         attempts = 0
         while True:
             self._check_cancel(cancel)
-            offset = part.stat().st_size if part.is_file() else 0
+            part_size = self._file_size(part)
+            offset = part_size if part_size is not None else 0
             if offset > size:
-                part.unlink(missing_ok=True)
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise DownloadError(
+                        f"Beschädigte Teildatei {name} konnte nicht entfernt werden: {exc}."
+                    ) from exc
                 offset = 0
             if offset == size:
                 return
@@ -284,7 +312,12 @@ class ModelManager:
                 response = urlopen(Request(url, headers=headers), timeout=_SOCKET_TIMEOUT)
             except HTTPError as exc:
                 if exc.code == 416 and offset > 0:
-                    part.unlink(missing_ok=True)
+                    try:
+                        part.unlink(missing_ok=True)
+                    except OSError as cleanup_exc:
+                        raise DownloadError(
+                            f"Beschädigte Teildatei {name} konnte nicht entfernt werden: {cleanup_exc}."
+                        ) from exc
                     continue
                 attempts += 1
                 if attempts >= _MAX_ATTEMPTS or exc.code in (401, 403, 404, 410):
@@ -345,15 +378,23 @@ class ModelManager:
                     time.sleep(min(2.0, 0.5 * attempts))
                     continue
                 except _Corrupt as exc:
-                    part.unlink(missing_ok=True)
+                    try:
+                        part.unlink(missing_ok=True)
+                    except OSError as cleanup_exc:
+                        logging.warning(
+                            "Beschädigte Teildatei %s konnte nicht entfernt werden: %s",
+                            part.name, cleanup_exc,
+                        )
                     raise DownloadError(f"Downloadfehler: {exc}") from exc
                 except (DownloadError, DownloadCancelled):
                     raise
                 except OSError as exc:
-                    part.unlink(missing_ok=True)
+                    # Keep the partial file: a transient lock or full disk must not discard
+                    # resumable progress. The next attempt continues via Range.
                     raise DownloadError(
                         f"Schreibfehler beim Herunterladen von {name}: {exc}. Möglicherweise ist der "
-                        "Datenträger voll oder nicht beschreibbar."
+                        "Datenträger voll oder nicht beschreibbar. Die Teildatei bleibt für eine "
+                        "spätere Fortsetzung erhalten."
                     ) from exc
 
             if offset == size:
@@ -373,7 +414,7 @@ class ModelManager:
             raise DownloadCancelled()
 
     @staticmethod
-    def _sha256(path: Path, cancel: threading.Event) -> str:
+    def _sha256(path: Path, cancel: threading.Event, on_read: Callable[[int], None] | None = None) -> str:
         digest = hashlib.sha256()
         with open(path, "rb") as handle:
             while True:
@@ -382,4 +423,6 @@ class ModelManager:
                 if not block:
                     break
                 digest.update(block)
+                if on_read is not None:
+                    on_read(len(block))
         return digest.hexdigest()

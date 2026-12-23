@@ -4,12 +4,12 @@
 Runs real PlaybackController + adapters with isolated runtime settings (no auth token,
 settings.json, pronunciation, clones, voice designs, logs or caches from the checkout).
 Each selected model gets one cold start, --repeats warm starts, and optionally one
-chapter preparation followed by two replays after the model was unloaded.
+chapter preparation (prepare time and chapter metadata only; no replay).
 No CI thresholds are enforced. Measurements contain no user data or filesystem paths.
 
 Examples:
     python tests/benchmark_native.py --help
-    python tests/benchmark_native.py --repeats 30 --prepare-replay
+    python tests/benchmark_native.py --repeats 30 --prepare
     python tests/benchmark_native.py --models piper-de-kerstin-medium --repeats 2
 """
 
@@ -127,11 +127,10 @@ class _Probe:
             self.metrics.append(dict(metrics))
 
 
-def _run_utterance(controller, probe: _Probe, start, timeout: float, *, collect_pcm: bool = False) -> dict:
+def _run_utterance(controller, probe: _Probe, start, timeout: float) -> dict:
     probe.reset()
     uid = f"bench-{time.monotonic_ns()}"
     started = time.perf_counter()
-    buffer = bytearray() if collect_pcm else None
     try:
         start(uid)
         if not probe.feed_ready.wait(timeout):
@@ -163,8 +162,6 @@ def _run_utterance(controller, probe: _Probe, start, timeout: float, *, collect_
             seq = int(result["seq"])
             chunks += 1
             pcm_bytes += len(pcm)
-            if buffer is not None:
-                buffer.extend(pcm)
         if first_pcm_ms is None or drain_ms is None or pcm_bytes <= 0:
             raise RuntimeError("Es wurden keine PCM-Daten abgerufen.")
         if not controller.audio_finished(uid):
@@ -186,7 +183,6 @@ def _run_utterance(controller, probe: _Probe, start, timeout: float, *, collect_
         "pcm_seconds": pcm_bytes / 2.0 / float(OUTPUT_RATE),
         "pcm_bytes": pcm_bytes,
         "chunks": chunks,
-        "pcm": bytes(buffer) if buffer is not None else None,
     }
 
 
@@ -292,7 +288,7 @@ def _wait_chapter_ready(controller, owner: str, chapter_id: str, timeout: float)
 
 
 def _measure_model(repo: Path, runtime: Path, model_id: str, repeats: int,
-                   timeout: float, prepare_replay: bool) -> dict:
+                   timeout: float, prepare: bool) -> dict:
     voice_id = VOICES[model_id]
     catalog = json.loads((repo / "config" / "models.json").read_text(encoding="utf-8-sig"))
     model = next((item for item in catalog.get("models", []) if item.get("id") == model_id), None)
@@ -335,8 +331,8 @@ def _measure_model(repo: Path, runtime: Path, model_id: str, repeats: int,
             "pcm_seconds": _pcm_stats([item["pcm_seconds"] for item in warm]),
         }
 
-        replay_report = None
-        if prepare_replay:
+        prepare_report = None
+        if prepare:
             owner = "benchmark-owner"
             prepare_started = time.perf_counter()
             chapter_id = controller.prepare(
@@ -345,42 +341,10 @@ def _measure_model(repo: Path, runtime: Path, model_id: str, repeats: int,
             )
             chapter = _wait_chapter_ready(controller, owner, chapter_id, timeout)
             prepare_ms = (time.perf_counter() - prepare_started) * 1000.0
-
-            unloaded = controller.unload(wait=True)
-            loaded_after_unload = controller.loaded_model_id()
-            if not unloaded or loaded_after_unload is not None:
-                raise RuntimeError("Modell konnte vor dem Replay nicht entladen werden.")
-
-            def start_replay(uid: str) -> None:
-                controller.replay(owner, chapter_id, 0, SPEED, None, uid)
-
-            replay1 = _run_utterance(
-                controller, probe, start_replay, timeout, collect_pcm=True
-            )
-            if controller.loaded_model_id() is not None:
-                raise RuntimeError("Replay hat das Modell unerwartet geladen.")
-            controller.unload(wait=True)
-            if controller.loaded_model_id() is not None:
-                raise RuntimeError("Modell ist zwischen den Replays geladen.")
-            replay2 = _run_utterance(
-                controller, probe, start_replay, timeout, collect_pcm=True
-            )
-            loaded_after_replays = controller.loaded_model_id()
-            if loaded_after_replays is not None:
-                raise RuntimeError("Replay hat das Modell unerwartet geladen.")
-            pcm_equal = replay1["pcm"] == replay2["pcm"]
-            replay_report = {
+            prepare_report = {
                 "prepare_ms": round(prepare_ms, 3),
                 "chapter_segments": int(chapter.get("segments", 0)),
                 "chapter_bytes": int(chapter.get("bytes", 0)),
-                "unloaded_before_replay": True,
-                "unloaded_between_replays": True,
-                "engine_loaded_after_replays": bool(loaded_after_replays is not None),
-                "replay1": _sample_for_json(replay1),
-                "replay2": _sample_for_json(replay2),
-                "pcm_equal": bool(pcm_equal),
-                "pcm_bytes": len(replay1["pcm"] or b""),
-                "pcm_seconds": round(replay1["pcm_seconds"], 4),
             }
 
         return {
@@ -388,7 +352,7 @@ def _measure_model(repo: Path, runtime: Path, model_id: str, repeats: int,
             "voice_id": voice_id,
             "cold": _sample_for_json(cold),
             "warm": warm_summary,
-            "prepare_replay": replay_report,
+            "prepare": prepare_report,
         }
     finally:
         try:
@@ -407,7 +371,7 @@ def _worker_main(args: argparse.Namespace) -> int:
     result_path = args._result.resolve()
     try:
         result = _measure_model(
-            repo, runtime, args._model_id, args._repeats, args._timeout, args._prepare_replay
+            repo, runtime, args._model_id, args._repeats, args._timeout, args._prepare
         )
     except Exception as exc:  # noqa: BLE001 - report per-model failure and keep going
         result = {
@@ -424,7 +388,7 @@ def _print_report(report: dict) -> None:
     print(
         f"repeats={report['repeats']} speed={report['speed']} "
         f"phrase_chars={report['phrase_chars']} timeout_s={report['timeout_s']} "
-        f"prepare_replay={'yes' if report['prepare_replay_requested'] else 'no'}"
+        f"prepare={'yes' if report['prepare_requested'] else 'no'}"
     )
     for model_id, entry in report["results"].items():
         print()
@@ -456,15 +420,12 @@ def _print_report(report: dict) -> None:
             f"  warm pcm (s): median={pcm['median']:.4f}  "
             f"min={pcm['min']:.4f}  max={pcm['max']:.4f}"
         )
-        replay = entry.get("prepare_replay")
-        if replay:
+        prepare = entry.get("prepare")
+        if prepare:
             print(
-                f"  prepare/replay: prepare={replay['prepare_ms']:.3f} ms  "
-                f"replay1={replay['replay1']['finished_ms']:.3f} ms  "
-                f"replay2={replay['replay2']['finished_ms']:.3f} ms  "
-                f"pcm_equal={'yes' if replay['pcm_equal'] else 'NO'}  "
-                f"pcm={replay['pcm_seconds']:.4f} s  "
-                f"unloaded={replay['unloaded_before_replay'] and replay['unloaded_between_replays']}"
+                f"  prepare: prepare={prepare['prepare_ms']:.3f} ms  "
+                f"segments={prepare['chapter_segments']}  "
+                f"bytes={prepare['chapter_bytes']}"
             )
 
 
@@ -472,7 +433,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Optional native RealTTS benchmark with isolated runtime settings. "
-            "Measures cold start and warm repetitions; no CI thresholds."
+            "Measures cold start and warm repetitions plus optional chapter prepare; "
+            "no CI thresholds."
         )
     )
     parser.add_argument(
@@ -488,8 +450,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Per-step timeout in seconds (default: {DEFAULT_TIMEOUT:g}).",
     )
     parser.add_argument(
-        "--prepare-replay", action="store_true",
-        help="Also prepare one chapter, unload, replay twice and compare PCM bytes.",
+        "--prepare", "--prepare-replay", dest="prepare", action="store_true",
+        help="Also prepare one chapter and report prepare time and chapter metadata (no replay).",
     )
     parser.add_argument(
         "--json", dest="json_path", type=Path, default=None,
@@ -502,7 +464,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--_result", dest="_result", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--_repeats", dest="_repeats", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--_timeout", dest="_timeout", type=float, help=argparse.SUPPRESS)
-    parser.add_argument("--_prepare-replay", dest="_prepare_replay", action="store_true",
+    parser.add_argument("--_prepare", dest="_prepare", action="store_true",
                         help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if not args._worker:
@@ -537,8 +499,8 @@ def _run_worker_subprocess(repo: Path, model_id: str, runtime: Path, result_path
         "--_repeats", str(args.repeats),
         "--_timeout", str(args.timeout),
     ]
-    if args.prepare_replay:
-        command.append("--_prepare-replay")
+    if args.prepare:
+        command.append("--_prepare")
     completed = subprocess.run(
         command, cwd=str(repo), env=env,
         capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -567,7 +529,7 @@ def main(argv: list[str] | None = None) -> int:
         for index, model_id in enumerate(args.models):
             print(
                 f"[{index + 1}/{len(args.models)}] {model_id}: cold + {args.repeats} warm"
-                + (" + prepare/replay" if args.prepare_replay else ""),
+                + (" + prepare" if args.prepare else ""),
                 flush=True,
             )
             runtime = base / f"runtime-{index}"
@@ -583,7 +545,7 @@ def main(argv: list[str] | None = None) -> int:
         "speed": SPEED,
         "phrase_chars": len(PHRASE),
         "timeout_s": args.timeout,
-        "prepare_replay_requested": bool(args.prepare_replay),
+        "prepare_requested": bool(args.prepare),
         "p95_method": "linear",
         "results": results,
     }
@@ -593,11 +555,7 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(report, ensure_ascii=True, indent=2) + "\n", encoding="utf-8"
         )
     failed = any(entry.get("error") for entry in results.values())
-    replay_failed = any(
-        (entry.get("prepare_replay") or {}).get("pcm_equal") is False
-        for entry in results.values()
-    )
-    return 1 if failed or replay_failed else 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

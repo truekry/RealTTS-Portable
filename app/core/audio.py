@@ -67,20 +67,18 @@ class StreamingTimeStretcher:
         hop = self.hop
         target_norm = float(np.sqrt(np.dot(target, target))) + 1e-9
         search = float(max(1, self.search))
-        best_candidate = min(max(nominal, lo), hi)
-        best_score = -np.inf
-        for candidate in range(lo, hi + 1):
-            segment = self._buf[candidate: candidate + hop]
-            denom = float(np.sqrt(np.dot(segment, segment))) * target_norm + 1e-9
-            correlation = float(np.dot(segment, target)) / denom
-            # Prefer the position nearest to the ideal tempo when matches are equally good
-            # (periodic signals have aliases; without this the tempo would drift).
-            distance = (candidate - nominal) / search
-            score = correlation - 0.15 * distance * distance
-            if score > best_score:
-                best_score = score
-                best_candidate = candidate
-        return best_candidate
+        # One vectorized correlation pass over every candidate window instead of a Python loop.
+        span = self._buf[lo: hi + hop]
+        correlations = np.correlate(span, target, mode="valid")
+        squares = np.cumsum(span.astype(np.float64) ** 2)
+        squares = np.concatenate(([0.0], squares))
+        norms = np.sqrt(squares[hop:] - squares[:-hop])
+        correlations = correlations / (norms * target_norm + 1e-9)
+        # Prefer the position nearest to the ideal tempo when matches are equally good
+        # (periodic signals have aliases; without this the tempo would drift).
+        distances = (np.arange(lo, hi + 1, dtype=np.float64) - nominal) / search
+        scores = correlations - 0.15 * distances * distances
+        return lo + int(np.argmax(scores))
 
     def _process(self, final: bool) -> np.ndarray:
         hop, frame, search = self.hop, self.frame, self.search

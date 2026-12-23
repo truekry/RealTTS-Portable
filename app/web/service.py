@@ -4,26 +4,26 @@ from __future__ import annotations
 
 import base64
 import binascii
-import inspect
 import logging
 import math
+import os
 import re
-import secrets
 import threading
 import time
 import uuid
 
-from core import clones, designs, generation, pronunciation, segmentation
+from core import clones, designs, generation, paths, pronunciation, segmentation
 from core.clones import CloneError
 from core.designs import DesignError
 from core.pronunciation import PronunciationError
-from core.hardware import detect_gpu
+from core.hardware import NVIDIA_REQUIRED_MESSAGE, detect_gpu
 from core.labels import LANGUAGE_LABELS, LANGUAGE_LABELS_EN, language_label, language_label_en
 from core.paths import ensure_dirs
 from core.playback import PlaybackCallbacks, PlaybackController, encode_chunk_response
+from core.prepared_files import MAX_PREPARED_TEXT_CHARS, TEXT_TOO_LONG_MESSAGE, PreparedFileIndexError
 from core.settings import Settings
 from core.tasks import TaskCallbacks, TaskController
-from core.util import clamp
+from core.util import clamp, exception_type as _exception_type
 from engines.base import Voice
 from engines.registry import create_engine
 from model_manager.manager import ModelManager
@@ -37,6 +37,42 @@ _REQUEST_ID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _CHAPTER_PUBLIC_FIELDS = (
     "chapter_id", "state", "segments", "seconds", "bytes", "origin", "starts", "error",
 )
+_WINDOWS_ABS_PATH_RE = re.compile(r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]|\\\\)[^\s\"'<>|?*\r\n]+")
+_POSIX_ABS_PATH_RE = re.compile(r"(?<![\w:/])/[^\s\"'<>|?*\r\n]+")
+
+
+def _replace_path_placeholder(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    trailing = ""
+    while raw and raw[-1] in ".,;:!?)]}":
+        trailing = raw[-1] + trailing
+        raw = raw[:-1]
+    return ("<Pfad>" if raw else raw) + trailing
+
+
+def _sanitize_shared_error(text: str) -> str:
+    """Strip the install root and absolute filesystem paths from shared status/error text."""
+    value = str(text or "")
+    try:
+        root = str(paths.ROOT)
+    except Exception:  # noqa: BLE001 - diagnostics must never break error reporting
+        root = ""
+    if root:
+        flags = re.IGNORECASE if os.name == "nt" else 0
+        root_pattern = re.compile(re.escape(root) + r"[^\s\"'<>|?*\r\n]*", flags)
+        value = root_pattern.sub(_replace_path_placeholder, value)
+    value = _WINDOWS_ABS_PATH_RE.sub(_replace_path_placeholder, value)
+    value = _POSIX_ABS_PATH_RE.sub(_replace_path_placeholder, value)
+    return value
+
+
+def _voice_identity(voice_id: str) -> str:
+    """Stable part of a voice id across languages: clone:<id>:<lang> / design:<id>:<lang> -> clone:<id>."""
+    value = str(voice_id or "")
+    if not value.startswith("clone:") and not value.startswith("design:"):
+        return ""
+    last = value.rfind(":")
+    return value[:last] if last > value.find(":") else ""
 
 
 def _require_owner(owner) -> str:
@@ -60,14 +96,10 @@ def _optional_request_id(request_id) -> str | None:
     return None if request_id is None else _require_request_id(request_id)
 
 
-def _exception_type(exc: BaseException) -> str:
-    name = type(exc).__name__
-    return name if name.isascii() and name.isidentifier() else "Exception"
-
-
 def _chapter_api_error(exc: BaseException) -> ApiError:
-    message = str(exc).strip() or "Kapitelvorgang fehlgeschlagen."
-    lower = message.lower()
+    raw = str(exc).strip()
+    message = _sanitize_shared_error(raw) or "Kapitelvorgang fehlgeschlagen."
+    lower = raw.lower()
     if any(word in lower for word in ("unbekannt", "nicht gefunden", "gelöscht")):
         return ApiError(message, 404)
     if any(word in lower for word in (
@@ -98,6 +130,16 @@ def _as_float(value, name: str) -> float:
     if not math.isfinite(number):
         raise ApiError(f"Ungültiger Wert für {name}.")
     return number
+
+
+def _optional_speed(value) -> float | None:
+    if not value:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _model_mode(model: dict) -> str:
@@ -135,7 +177,6 @@ class AppService:
         self.last_metrics: dict | None = None
         self.verify_result: dict | None = None
         self.task: dict | None = None
-        self._task_active = False
         self._voices_cache: dict[str, list[Voice]] = {}
         self._voices_errors: dict[str, str] = {}
         # Verified per-model capability map is immutable for the service lifetime; snapshots
@@ -154,13 +195,13 @@ class AppService:
         self._activation_previous: str | None = None
         self._loading_for_speak = False
         self._loading_for_prepare = False
+        self._model_reservation: str | None = None
         self._active_job: dict | None = None
         self._job_serial = 0
         self._prepare_timer: threading.Timer | None = None
         self._prepare_lease_seq = 0
         self._shutting_down = False
         self._state_version = 0
-        self._replay_utterances: dict[str, str] = {}
         self.stop_event = threading.Event()
 
         self.active_model_id = self._initial_active_model()
@@ -319,7 +360,7 @@ class AppService:
     def _on_error(self, message: str) -> None:
         with self._lock:
             if self._active_job is not None and self._active_job.get("kind") == "activate":
-                text = "Modell konnte nicht geladen werden."
+                text = message if message == NVIDIA_REQUIRED_MESSAGE else "Modell konnte nicht geladen werden."
             else:
                 text = "Wiedergabe fehlgeschlagen."
             self.error_message = text
@@ -352,10 +393,10 @@ class AppService:
 
     # -- task callbacks (worker threads) -----------------------------------------------
     def _on_task_state_changed(self, running: bool) -> None:
-        with self._lock:
-            self._task_active = bool(running)
-            if not running:
-                self._invalidate_status()
+        # Called under TaskController's notification lock: keep this lock-free so a
+        # worker callback cannot deadlock with start_download/snapshot holding _lock.
+        if not running:
+            self._invalidate_status()
 
     def _invalidate_status(self) -> None:
         self._status_cache = None
@@ -442,7 +483,7 @@ class AppService:
 
     def _on_task_progress(self, model_id: str, done: int, total: int, label: str) -> None:
         with self._lock:
-            self._invalidate_status()
+            # Progress updates only move task bytes; installed/have/part stats change on finish/fail/cancel.
             if self.task is not None and self.task.get("model_id") == model_id:
                 self.task.update({
                     "done": done, "total": total, "label": label,
@@ -463,7 +504,7 @@ class AppService:
         with self._lock:
             self._invalidate_status()
             self.task = None
-            text = "Download fehlgeschlagen: " + message
+            text = "Download fehlgeschlagen: " + _sanitize_shared_error(message)
             self.error_message = text
             self.status_message = text
         logging.error("Download fehlgeschlagen (%s)", model_id)
@@ -480,15 +521,16 @@ class AppService:
 
     def _on_verify_finished(self, model_id: str, ok: bool, messages: list) -> None:
         name = self.manager.get(model_id)["name"]
+        safe_messages = [_sanitize_shared_error(str(m)) for m in messages]
         with self._lock:
             self._invalidate_status()
             self.task = None
-            self.verify_result = {"model_id": model_id, "ok": bool(ok), "messages": [str(m) for m in messages]}
+            self.verify_result = {"model_id": model_id, "ok": bool(ok), "messages": safe_messages}
             if ok:
                 self.error_message = ""
                 self.status_message = f"Integritätsprüfung „{name}“: alle Dateien in Ordnung (SHA-256 stimmt)."
             else:
-                text = f"Integritätsprüfung „{name}“ fehlgeschlagen: " + "; ".join(str(m) for m in messages)
+                text = f"Integritätsprüfung „{name}“ fehlgeschlagen: " + "; ".join(safe_messages)
                 self.error_message = text
                 self.status_message = text
 
@@ -548,7 +590,7 @@ class AppService:
             "instruct": saved_instruct,
         }
 
-    def _active_info_locked(self) -> dict | None:
+    def _active_info_locked(self, selection: dict | None = None) -> dict | None:
         model_id = self.active_model_id
         if not model_id or not self.manager.has(model_id):
             return None
@@ -556,6 +598,10 @@ class AppService:
         qwen = model.get("qwen", {}) if model.get("engine") == "qwen" else {}
         mode = _model_mode(model)
         voices = self._voices_for(model_id)
+        if selection is None:
+            selection = self._selection_locked(model_id)
+        selected_language = str(selection.get("language") or "")
+        visible_voices = [v for v in voices if str(v.language) == selected_language]
         instruction = qwen.get("instruction") if isinstance(qwen.get("instruction"), dict) else None
         if not instruction or not instruction.get("supported"):
             instruction = {"supported": False, "required": False}
@@ -577,8 +623,8 @@ class AppService:
             "mode": mode,
             "voices": [
                 {"id": v.id, "label": v.label, "language": v.language, "speaker": v.speaker,
-                 "speed": float(v.speed) if getattr(v, "speed", 0) else None}
-                for v in voices
+                 "speed": _optional_speed(getattr(v, "speed", 0))}
+                for v in visible_voices
             ],
             "languages": [
                 {"code": str(code), "label": language_label(str(code)), "label_en": language_label_en(str(code))}
@@ -595,8 +641,8 @@ class AppService:
         with self._lock:
             if advance_version:
                 self._state_version += 1
-            active_info = self._active_info_locked()
             selection = self._selection_locked(self.active_model_id)
+            active_info = self._active_info_locked(selection)
             models = []
             statuses = self._statuses_locked()
             active_setting = self.active_model_id
@@ -632,8 +678,7 @@ class AppService:
             task = dict(self.task) if self.task else None
             last_metrics = dict(self.last_metrics) if self.last_metrics else None
             if last_metrics is not None:
-                # Utterance ids are per-session secrets (especially replay); never expose them
-                # through the shared state snapshot.
+                # Utterance ids are per-session secrets; never expose them through the shared state snapshot.
                 last_metrics.pop("utterance_id", None)
                 last_metrics.pop("chapter_id", None)
             can_stop = self.state == "playing" or (self.state == "loading" and self._loading_for_speak)
@@ -667,10 +712,9 @@ class AppService:
                 "error": self.error_message,
                 "last_metrics": last_metrics,
                 "task": task,
-                "task_active": self._task_active or self.tasks.running_kind() is not None,
+                "task_active": self.tasks.running_kind() is not None,
                 "verify_result": dict(self.verify_result) if self.verify_result else None,
                 "models": models,
-                "pronunciation": [dict(e) for e in self._pronunciation_public_locked()],
                 "voice_library_error": self._voice_library_error_locked(),
                 "language_labels": LANGUAGE_LABELS,
                 "language_labels_en": LANGUAGE_LABELS_EN,
@@ -692,12 +736,22 @@ class AppService:
             raise ApiError(str(exc) or "Ungültige Generierungseinstellungen.") from exc
 
     def _ensure_idle_locked(self) -> None:
+        if self._model_reservation is not None:
+            raise ApiError("Ein Modell wird gerade entladen. Bitte warten, bis der Vorgang beendet ist.", 409)
         if self.state != "idle":
             if self._loading_for_prepare:
                 raise ApiError(
                     "Ein Kapitel wird gerade vorbereitet. Bitte warten, bis die Vorbereitung beendet ist.", 409,
                 )
             raise ApiError("Es läuft bereits eine Wiedergabe oder ein Modell wird geladen.", 409)
+
+    def _ensure_no_model_task_locked(self, own_reservation: str | None = None) -> None:
+        if self._model_reservation is not None and self._model_reservation != own_reservation:
+            raise ApiError(
+                "Es läuft bereits ein Download oder eine Integritätsprüfung. Bitte abwarten oder abbrechen.", 409,
+            )
+        if self.tasks.running_kind() is not None:
+            raise ApiError("Es läuft bereits ein Download oder eine Integritätsprüfung. Bitte abwarten oder abbrechen.", 409)
 
     def _resolve_job_locked(self, voice_id, instruct, speed, volume, generation):
         """Shared speak/prepare checks, voice selection and settings persistence (lock held)."""
@@ -737,18 +791,25 @@ class AppService:
         resolved_generation = self._generation_options(model, generation)
         speed_value = None if speed is None else clamp(_as_float(speed, "Sprechtempo"), 0.5, 2.0)
         volume_value = None if volume is None else clamp(_as_float(volume, "Lautstärke"), 0.0, 1.0)
+        changed = False
         if speed_value is not None:
+            if float(self.settings.get("speed")) != speed_value:
+                changed = True
             self.settings.set("speed", speed_value, save=False)
             self.playback.set_speed(speed_value)
         if volume_value is not None:
+            if float(self.settings.get("volume")) != volume_value:
+                changed = True
             self.settings.set("volume", volume_value, save=False)
-        self.settings.set(
-            "language_by_model",
-            {**self.settings.get("language_by_model"), model_id: chosen.language},
-            save=False,
-        )
-        self.settings.remember_selection(model_id, chosen.id, effective_instruct)
-        self.settings.save()
+        languages = dict(self.settings.get("language_by_model"))
+        if languages.get(model_id) != chosen.language:
+            changed = True
+        languages[model_id] = chosen.language
+        self.settings.set("language_by_model", languages, save=False)
+        if self.settings.remember_selection(model_id, chosen.id, effective_instruct, save=False):
+            changed = True
+        if changed:
+            self.settings.save()
         self.error_message = ""
         return model_id, chosen, effective_instruct, resolved_generation
 
@@ -757,6 +818,8 @@ class AppService:
         text = str(text or "").strip()
         if not text:
             raise ApiError("Bitte zuerst einen Text zum Vorlesen eingeben.")
+        if len(text) > MAX_PREPARED_TEXT_CHARS:
+            raise ApiError(TEXT_TOO_LONG_MESSAGE, 400)
         pauses = self._pauses_option(pauses_ms)
         request_id = _optional_request_id(request_id)
         if request_id is not None:
@@ -778,15 +841,14 @@ class AppService:
                 self.playback.speak(
                     model_id, text, chosen.id, float(self.settings.get("speed")),
                     effective_instruct, utterance_id,
-                    pauses_ms=pauses, generation=resolved_generation,
+                    pauses_ms=pauses, generation=resolved_generation, owner=owner,
                 )
             except ValueError as exc:
                 self._release_job_locked(job)
                 raise ApiError(str(exc) or "Ungültige Wiedergabeoptionen.") from exc
-            self._replay_utterances.clear()
             return {"ok": True, "utterance_id": utterance_id}
 
-    # -- lossless chapters + replay --------------------------------------------------------
+    # -- lossless chapters ----------------------------------------------------------------
     def prepare(self, owner, text, voice_id=None, instruct=None, speed=None, volume=None,
                 origin=None, generation=None, pauses_ms=None, request_id=None) -> dict:
         owner = _require_owner(owner)
@@ -822,20 +884,6 @@ class AppService:
                 self._arm_prepare_lease_locked(job)
             return {"ok": True, "chapter_id": chapter_id}
 
-    def _owned_chapter_locked(self, owner: str, chapter_id: str) -> dict:
-        chapter_id = str(chapter_id or "").strip()
-        if not chapter_id:
-            raise ApiError("chapter_id fehlt.")
-        try:
-            listed = self.playback.chapters.list(owner)
-        except ValueError as exc:
-            raise _chapter_api_error(exc) from exc
-        for item in listed:
-            if item.get("chapter_id") == chapter_id:
-                return item
-        # Foreign chapters look exactly like missing ones; never touch them.
-        raise ApiError("Unbekanntes Kapitel.", 404)
-
     def list_chapters(self, owner) -> dict:
         owner = _require_owner(owner)
         with self._lock:
@@ -844,105 +892,49 @@ class AppService:
             except ValueError as exc:
                 raise _chapter_api_error(exc) from exc
             self._refresh_prepare_lease_locked(owner)
-        chapters = [
-            {key: item.get(key) for key in _CHAPTER_PUBLIC_FIELDS if key in item}
-            for item in listed
-        ]
+        chapters = []
+        for item in listed:
+            entry = {key: item.get(key) for key in _CHAPTER_PUBLIC_FIELDS if key in item}
+            if entry.get("error") is not None:
+                entry["error"] = _sanitize_shared_error(str(entry["error"]))
+            chapters.append(entry)
         return {"chapters": chapters}
-
-    def chapter_compatible(self, owner, chapter_id, voice_id=None) -> dict:
-        owner = _require_owner(owner)
-        chapter_id = str(chapter_id or "").strip()
-        if not chapter_id:
-            raise ApiError("chapter_id fehlt.")
-        with self._lock:
-            model_id = self.active_model_id
-            if not model_id or not self.manager.has(model_id) or not self.manager.status(model_id)["installed"]:
-                return {"compatible": False}
-            model = self.manager.get(model_id)
-            voices = self._voices_for(model_id)
-            if not voices:
-                return {"compatible": False}
-            if voice_id is None or str(voice_id).strip() == "":
-                wanted = self._selection_locked(model_id)["voice_id"] or voices[0].id
-            else:
-                wanted = str(voice_id).strip()
-            chosen = next((v for v in voices if v.id == wanted), None)
-            if chosen is None:
-                return {"compatible": False}
-            try:
-                compatible = self.playback.chapters.compatible(owner, chapter_id, model, chosen.id)
-            except ValueError:
-                return {"compatible": False}
-        return {"compatible": bool(compatible)}
-
-    def cancel_chapter(self, owner, chapter_id) -> dict:
-        owner = _require_owner(owner)
-        chapter_id = str(chapter_id or "").strip()
-        with self._lock:
-            self._owned_chapter_locked(owner, chapter_id)
-            try:
-                self.playback.cancel_chapter(owner, chapter_id)
-            except ValueError as exc:
-                raise _chapter_api_error(exc) from exc
-            job = self._active_job
-            if (job is not None and job.get("kind") == "prepare"
-                    and job.get("chapter_id") == chapter_id and job.get("owner") == owner):
-                job["stop_requested"] = True
-                self._cancel_prepare_timer_locked()
-        return {"ok": True}
-
-    def delete_chapter(self, owner, chapter_id) -> dict:
-        owner = _require_owner(owner)
-        chapter_id = str(chapter_id or "").strip()
-        with self._lock:
-            self._owned_chapter_locked(owner, chapter_id)
-            try:
-                self.playback.chapters.delete(owner, chapter_id)
-            except ValueError as exc:
-                raise _chapter_api_error(exc) from exc
-            job = self._active_job
-            if (job is not None and job.get("kind") == "prepare"
-                    and job.get("chapter_id") == chapter_id and job.get("owner") == owner):
-                job["stop_requested"] = True
-                self._cancel_prepare_timer_locked()
-        return {"ok": True}
 
     # -- persistent prepared files ------------------------------------------------------
     _FILE_PUBLIC_FIELDS = (
         "id", "filename", "title", "preview", "created_at", "duration_seconds", "size_bytes",
     )
 
+    @staticmethod
+    def _prepared_file_error(exc: PreparedFileIndexError, fallback: str) -> ApiError:
+        logging.error("Dateiindex nicht verfügbar (%s)", _exception_type(exc))
+        return ApiError(str(exc).strip() or fallback, 500)
+
     def list_files(self) -> dict:
+        try:
+            entries = self.playback.prepared_files.list()
+        except PreparedFileIndexError as exc:
+            raise self._prepared_file_error(exc, "Die Dateiliste konnte nicht gelesen werden.") from exc
         files = [
             {key: entry.get(key) for key in self._FILE_PUBLIC_FIELDS}
-            for entry in self.playback.prepared_files.list()
+            for entry in entries
         ]
         return {"files": files}
 
-    def get_file_audio(self, file_id) -> bytes:
+    def get_file_info(self, file_id) -> dict:
+        """Resolve id, filename, path and size with one prepared-file index parse."""
         file_id = str(file_id or "").strip()
         if not file_id:
             raise ApiError("file_id fehlt.")
         try:
-            audio_bytes = self.playback.prepared_files.get_audio(file_id)
+            info = self.playback.prepared_files.resolve_audio(file_id)
         except ValueError:
             raise ApiError("Ungültige Datei-ID.") from None
-        if audio_bytes is None:
+        except PreparedFileIndexError as exc:
+            raise self._prepared_file_error(exc, "Die Datei konnte nicht gelesen werden.") from exc
+        if info is None:
             raise ApiError("Datei nicht gefunden.", 404)
-        return audio_bytes
-
-    def get_file_filename(self, file_id) -> str:
-        file_id = str(file_id or "").strip()
-        if not file_id:
-            raise ApiError("file_id fehlt.")
-        try:
-            filename = self.playback.prepared_files.filename_for(file_id)
-        except ValueError:
-            raise ApiError("Ungültige Datei-ID.") from None
-        if filename is None:
-            raise ApiError("Datei nicht gefunden.", 404)
-        return filename
+        return info
 
     def delete_file(self, file_id) -> dict:
         if not isinstance(file_id, str) or not file_id.strip():
@@ -951,113 +943,14 @@ class AppService:
             deleted = self.playback.prepared_files.delete(file_id.strip())
         except ValueError:
             raise ApiError("Ungültige Datei-ID.") from None
+        except PreparedFileIndexError as exc:
+            raise self._prepared_file_error(exc, "Die Datei konnte nicht gelöscht werden.") from exc
+        except OSError as exc:
+            logging.error("Datei löschen fehlgeschlagen (%s)", _exception_type(exc))
+            raise ApiError("Die Datei konnte nicht gelöscht werden.", 500) from None
         if not deleted:
             raise ApiError("Datei nicht gefunden.", 404)
         return {"ok": True}
-
-    def _remember_replay_utterance(self, utterance_id: str, owner: str) -> None:
-        with self._lock:
-            # Keep the map small: only the most recent replay utterances matter.
-            while len(self._replay_utterances) >= 8:
-                self._replay_utterances.pop(next(iter(self._replay_utterances)))
-            self._replay_utterances[utterance_id] = owner
-
-    def _check_replay_access(self, utterance_id: str, owner) -> None:
-        if owner is not None:
-            _require_owner(owner)
-        with self._lock:
-            bound = self._replay_utterances.get(utterance_id)
-        if bound is None:
-            return
-        if owner is None or owner != bound:
-            raise ApiError("Kein Zugriff auf die Wiedergabe dieses Kapitels.", 403)
-
-    def _playback_replay(self, owner, chapter_id, segment_index, speed_value, pauses, utterance_id, cancel):
-        try:
-            parameters = list(inspect.signature(self.playback.replay).parameters.values())
-        except (TypeError, ValueError):
-            parameters = []
-        if any(p.name == "cancel" or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters):
-            return self.playback.replay(
-                owner, chapter_id, segment_index, speed_value, pauses, utterance_id, cancel=cancel,
-            )
-        return self.playback.replay(owner, chapter_id, segment_index, speed_value, pauses, utterance_id)
-
-    def _fail_reserved_replay_locked(self, job: dict, cancelled: bool, message: str) -> None:
-        if self._active_job is not job:
-            return
-        self._release_job_locked(job)
-        if cancelled:
-            self.error_message = ""
-            self.status_message = "Wiedergabe gestoppt."
-        else:
-            self.error_message = message
-            self.status_message = message
-
-    def replay(self, owner, chapter_id, segment_index, speed=None, pauses_ms=None, request_id=None) -> dict:
-        owner = _require_owner(owner)
-        request_id = _optional_request_id(request_id)
-        chapter_id = str(chapter_id or "").strip()
-        if not chapter_id:
-            raise ApiError("chapter_id fehlt.")
-        if isinstance(segment_index, bool) or not isinstance(segment_index, int) or segment_index < 0:
-            raise ApiError("Ungültiger Segmentindex.")
-        pauses = self._pauses_option(pauses_ms)
-        if speed is None:
-            speed_value = float(self.settings.get("speed"))
-        else:
-            speed_value = clamp(_as_float(speed, "Sprechtempo"), 0.5, 2.0)
-        with self._lock:
-            self._ensure_idle_locked()
-            entry = self._owned_chapter_locked(owner, chapter_id)
-            starts = entry.get("starts")
-            if isinstance(starts, list) and segment_index >= len(starts):
-                raise ApiError("Ungültiger Segmentindex.")
-            if entry.get("state") != "ready":
-                raise ApiError("Kapitel ist noch nicht fertig vorbereitet.", 409)
-            self.error_message = ""
-            self.paused = False
-            self.state = "loading"
-            self._loading_for_speak = True
-            self._loading_for_prepare = False
-            self.status_message = "Kapitel wird abgespielt …"
-            utterance_id = secrets.token_hex(16)  # 128-bit secret for replay audio/next + finished
-            cancel_event = threading.Event()
-            job = self._begin_job_locked(
-                "replay", owner=owner, request_id=request_id, chapter_id=chapter_id,
-                utterance_id=utterance_id, cancel_event=cancel_event,
-            )
-        failure_message = "Kapitel konnte nicht abgespielt werden."
-        try:
-            effective = self._playback_replay(
-                owner, chapter_id, segment_index, speed_value, pauses, utterance_id, cancel_event,
-            )
-        except ValueError as exc:
-            cancelled = cancel_event.is_set() or bool(job.get("stop_requested"))
-            with self._lock:
-                self._fail_reserved_replay_locked(job, cancelled, failure_message)
-            if cancelled:
-                raise ApiError("Wiedergabe wurde abgebrochen.", 409) from None
-            raise _chapter_api_error(exc) from exc
-        except Exception as exc:  # noqa: BLE001 - always release the reservation
-            cancelled = cancel_event.is_set() or bool(job.get("stop_requested"))
-            if not cancelled:
-                logging.error("Fehler bei der Replay-Vorbereitung (%s)", _exception_type(exc))
-            with self._lock:
-                self._fail_reserved_replay_locked(job, cancelled, failure_message)
-            if cancelled:
-                raise ApiError("Wiedergabe wurde abgebrochen.", 409) from None
-            raise ApiError(failure_message, 500) from None
-        with self._lock:
-            if cancel_event.is_set() or job.get("stop_requested"):
-                # The controller queued anyway (stop raced in); let the worker's idle end the job.
-                self.playback.stop()
-                raise ApiError("Wiedergabe wurde abgebrochen.", 409)
-            if self._active_job is not job:
-                raise ApiError("Wiedergabe wurde abgebrochen.", 409)
-            effective = str(effective or utterance_id)
-            self._remember_replay_utterance(effective, owner)
-            return {"ok": True, "utterance_id": effective}
 
     def pause_playback(self) -> dict:
         with self._lock:
@@ -1094,7 +987,7 @@ class AppService:
                         return {"ok": True, "accepted": False}
                     self.status_message = "Kapitelvorbereitung wird abgebrochen …"
                     return {"ok": True, "accepted": True}
-                if kind in ("speak", "replay"):
+                if kind == "speak":
                     self.paused = False
                     job["stop_requested"] = True
                     cancel_event = job.get("cancel_event")
@@ -1121,7 +1014,8 @@ class AppService:
         utterance_id = str(utterance_id or "").strip()
         if not utterance_id:
             raise ApiError("utterance fehlt.")
-        self._check_replay_access(utterance_id, owner)
+        if owner is not None:
+            _require_owner(owner)
         try:
             after = max(0, int(after_seq))
         except (TypeError, ValueError):
@@ -1130,7 +1024,9 @@ class AppService:
             wait_seconds = max(0.0, min(30.0, float(timeout)))
         except (TypeError, ValueError):
             wait_seconds = 20.0
-        result = self.playback.audio_next(utterance_id, after, wait_seconds)
+        result = self.playback.audio_next(utterance_id, after, wait_seconds, owner=owner)
+        if result.get("denied"):
+            raise ApiError("Diese Wiedergabe gehört zu einer anderen Sitzung.", 403)
         return encode_chunk_response(result)
 
     def audio_finished(self, utterance_id, owner=None) -> dict:
@@ -1138,20 +1034,27 @@ class AppService:
         utterance_id = str(utterance_id or "").strip()
         if not utterance_id:
             raise ApiError("utterance_id fehlt.")
-        self._check_replay_access(utterance_id, owner)
-        accepted = self.playback.audio_finished(utterance_id)
+        if owner is not None:
+            _require_owner(owner)
+        accepted = self.playback.audio_finished(utterance_id, owner=owner)
         return {"ok": True, "accepted": bool(accepted)}
 
     def set_settings(self, volume=None, speed=None) -> dict:
         volume_value = None if volume is None else clamp(_as_float(volume, "Lautstärke"), 0.0, 1.0)
         speed_value = None if speed is None else clamp(_as_float(speed, "Sprechtempo"), 0.5, 2.0)
         with self._lock:
+            changed = False
             if volume_value is not None:
+                if float(self.settings.get("volume")) != volume_value:
+                    changed = True
                 self.settings.set("volume", volume_value, save=False)
             if speed_value is not None:
+                if float(self.settings.get("speed")) != speed_value:
+                    changed = True
                 self.settings.set("speed", speed_value, save=False)
                 self.playback.set_speed(speed_value)
-            self.settings.save()
+            if changed:
+                self.settings.save()
             return {"settings": {"volume": float(self.settings.get("volume")), "speed": float(self.settings.get("speed"))}}
 
     def set_selection(self, voice_id=None, language=None, instruct=None) -> dict:
@@ -1176,7 +1079,20 @@ class AppService:
                 raise ApiError("Stimmstil-Anweisungen unterstützt nur Qwen3-TTS 1.7B CustomVoice.")
             if voice_id is None:
                 if language != current["language"]:
-                    chosen = next((v for v in voices if v.language == language), None)
+                    in_lang = [v for v in voices if v.language == language]
+                    current_voice = (
+                        next((v for v in voices if v.id == current["voice_id"]), None)
+                        if current["voice_id"] else None
+                    )
+                    current_id = current_voice.id if current_voice is not None else current["voice_id"]
+                    identity = _voice_identity(current_id)
+                    chosen = None
+                    if identity:
+                        chosen = next((v for v in in_lang if _voice_identity(v.id) == identity), None)
+                    if chosen is None and current_voice is not None and current_voice.speaker:
+                        chosen = next((v for v in in_lang if v.speaker == current_voice.speaker), None)
+                    if chosen is None:
+                        chosen = in_lang[0] if in_lang else None
                     if chosen is None:
                         raise ApiError("Für die gewählte Sprache ist keine Stimme verfügbar.")
                 else:
@@ -1190,9 +1106,18 @@ class AppService:
                 chosen = next((v for v in voices if v.language == language), None)
             if chosen is not None:
                 language = chosen.language
-            self.settings.set("language_by_model", {**self.settings.get("language_by_model"), model_id: language}, save=False)
-            self.settings.remember_selection(model_id, chosen.id if chosen is not None else None, new_instruct)
-            self.settings.save()
+            changed = False
+            languages = dict(self.settings.get("language_by_model"))
+            if languages.get(model_id) != language:
+                changed = True
+            languages[model_id] = language
+            self.settings.set("language_by_model", languages, save=False)
+            if self.settings.remember_selection(
+                model_id, chosen.id if chosen is not None else None, new_instruct, save=False,
+            ):
+                changed = True
+            if changed:
+                self.settings.save()
             return {"selection": self._selection_locked(model_id)}
 
     # -- model management ---------------------------------------------------------------
@@ -1206,32 +1131,66 @@ class AppService:
                 raise ApiError("Dieses Modell ist bereits installiert.", 409)
             if repair and self.state != "idle":
                 raise ApiError("Modellreparatur ist während Wiedergabe oder Laden nicht möglich.", 409)
-            if self.tasks.running_kind() is not None:
-                raise ApiError("Es läuft bereits ein Download oder eine Integritätsprüfung. Bitte abwarten oder abbrechen.", 409)
+            self._ensure_no_model_task_locked()
             needs_unload = bool(repair and installed and self.playback.loaded_model_id() == model_id)
-        if needs_unload:
-            # Wait without holding the service lock: the worker's unload callback needs it.
-            if self.playback.unload(wait=True) is False:
-                raise ApiError("Das geladene Modell konnte nicht vor der Reparatur entladen werden. Bitte erneut versuchen.", 409)
-        with self._lock:
-            if repair and self.state != "idle":
-                raise ApiError("Modellreparatur ist während Wiedergabe oder Laden nicht möglich.", 409)
-            if self.tasks.running_kind() is not None:
-                raise ApiError("Es läuft bereits ein Download oder eine Integritätsprüfung. Bitte abwarten oder abbrechen.", 409)
-            self.error_message = ""
-            self.verify_result = None
-            self.task = {
-                "kind": "download", "model_id": model_id, "done": 0,
-                "total": self.manager.total_bytes(model), "label": "Download wird vorbereitet …", "percent": 0.0,
-            }
-            self.status_message = (
-                f"Reparatur gestartet: {model['name']}" if repair else f"Download gestartet: {model['name']}"
-            )
-            started = self.tasks.start_download(model_id)
-            if not started:
-                self.task = None
-                raise ApiError("Es läuft bereits ein Download oder eine Integritätsprüfung.", 409)
-            return {"ok": True}
+            if needs_unload:
+                # Reserve before releasing the lock so speak/prepare/activate/delete/verify and
+                # other downloads cannot reload the model while the unload wait is in progress.
+                self._model_reservation = model_id
+        try:
+            if needs_unload:
+                for _attempt in range(2):
+                    # Wait without holding the service lock: the worker's unload callback needs it.
+                    try:
+                        unloaded = self.playback.unload(wait=True)
+                    except Exception as exc:  # noqa: BLE001 - never start repair while the engine may hold files
+                        logging.error(
+                            "Modell konnte vor der Reparatur nicht entladen werden (%s)", _exception_type(exc),
+                        )
+                        unloaded = False
+                    if unloaded is False:
+                        raise ApiError(
+                            "Das geladene Modell konnte nicht vor der Reparatur entladen werden. "
+                            "Bitte erneut versuchen.", 409,
+                        )
+                    with self._lock:
+                        if repair and self.state != "idle":
+                            raise ApiError("Modellreparatur ist während Wiedergabe oder Laden nicht möglich.", 409)
+                        self._ensure_no_model_task_locked(model_id)
+                        if self.playback.loaded_model_id() != model_id:
+                            needs_unload = False
+                            break
+                if needs_unload:
+                    raise ApiError(
+                        "Das Modell wurde während der Reparaturvorbereitung erneut geladen. "
+                        "Bitte erneut versuchen.", 409,
+                    )
+            with self._lock:
+                if repair and self.state != "idle":
+                    raise ApiError("Modellreparatur ist während Wiedergabe oder Laden nicht möglich.", 409)
+                self._ensure_no_model_task_locked(model_id)
+                if repair and self.playback.loaded_model_id() == model_id:
+                    raise ApiError(
+                        "Das Modell ist noch geladen und kann nicht repariert werden. Bitte erneut versuchen.", 409,
+                    )
+                self.error_message = ""
+                self.verify_result = None
+                self.task = {
+                    "kind": "download", "model_id": model_id, "done": 0,
+                    "total": self.manager.total_bytes(model), "label": "Download wird vorbereitet …", "percent": 0.0,
+                }
+                self.status_message = (
+                    f"Reparatur gestartet: {model['name']}" if repair else f"Download gestartet: {model['name']}"
+                )
+                started = self.tasks.start_download(model_id)
+                if not started:
+                    self.task = None
+                    raise ApiError("Es läuft bereits ein Download oder eine Integritätsprüfung.", 409)
+                return {"ok": True}
+        finally:
+            with self._lock:
+                if self._model_reservation == model_id:
+                    self._model_reservation = None
 
     def cancel_download(self) -> dict:
         if self.tasks.running_kind() != "download":
@@ -1248,8 +1207,7 @@ class AppService:
         with self._lock:
             if self.state != "idle":
                 raise ApiError("Modellwechsel ist während Wiedergabe oder Laden nicht möglich.", 409)
-            if self.tasks.running_kind() is not None:
-                raise ApiError("Bitte warten, bis Download oder Integritätsprüfung beendet sind.", 409)
+            self._ensure_no_model_task_locked()
             if not self.manager.status(model_id)["installed"]:
                 raise ApiError("Das Modell ist noch nicht vollständig installiert. Bitte zuerst herunterladen.", 409)
             # Also (re)load when the model is already active but not loaded yet (e.g. after a restart).
@@ -1259,7 +1217,9 @@ class AppService:
 
     def _activate_locked(self, model_id: str) -> None:
         model = self.manager.get(model_id)
-        self._activation_previous = self.active_model_id
+        previous = self.active_model_id
+        previous_verify = self.verify_result
+        self._activation_previous = previous
         self.active_model_id = model_id
         self.settings.set("active_model", model_id)
         self.error_message = ""
@@ -1269,8 +1229,25 @@ class AppService:
         self._loading_for_prepare = False
         self.state = "loading"
         self.status_message = f"Lade Modell „{model['name']}“ … (einmalig, bitte warten)"
-        self._begin_job_locked("activate", owner=None, request_id=None)
-        self.playback.preload(model_id)
+        job = self._begin_job_locked("activate", owner=None, request_id=None)
+        try:
+            self.playback.preload(model_id)
+        except Exception as exc:  # noqa: BLE001 - restore state on any synchronous preload failure
+            self._release_job_locked(job)
+            self._activation_previous = None
+            self.active_model_id = previous
+            self.settings.set("active_model", previous)
+            self.verify_result = previous_verify
+            if isinstance(exc, ValueError):
+                message = _sanitize_shared_error(str(exc).strip()) or "Modell konnte nicht geladen werden."
+                status = 409
+            else:
+                logging.error("Modellaktivierung fehlgeschlagen (%s)", _exception_type(exc))
+                message = "Modell konnte nicht geladen werden."
+                status = 500
+            self.error_message = message
+            self.status_message = message
+            raise ApiError(message, status) from None
 
     def verify_model(self, model_id: str) -> dict:
         if not self.manager.has(model_id):
@@ -1278,8 +1255,7 @@ class AppService:
         with self._lock:
             if not self.manager.status(model_id)["installed"]:
                 raise ApiError("Das Modell ist nicht installiert und kann nicht geprüft werden.", 409)
-            if self.tasks.running_kind() is not None:
-                raise ApiError("Es läuft bereits ein Download oder eine Integritätsprüfung.", 409)
+            self._ensure_no_model_task_locked()
             self.task = {"kind": "verify", "model_id": model_id, "done": 0, "total": 0,
                          "label": "Integritätsprüfung läuft (SHA-256) …", "percent": None}
             self.verify_result = None
@@ -1295,8 +1271,7 @@ class AppService:
             raise ApiError("Unbekanntes Modell.", 404)
         if self.state != "idle":
             raise ApiError("Löschen ist während Wiedergabe oder Laden nicht möglich.", 409)
-        if self.tasks.running_kind() is not None:
-            raise ApiError("Bitte warten, bis Download oder Integritätsprüfung beendet sind.", 409)
+        self._ensure_no_model_task_locked()
         if model_id == self.active_model_id:
             raise ApiError("Das aktive Modell kann nicht gelöscht werden. Bitte zuerst ein anderes Modell aktivieren.", 409)
         status = self.manager.status(model_id)
@@ -1492,10 +1467,17 @@ class AppService:
             return {"ok": True, "designs": [designs.public_design(d) for d in designs.list_designs()]}
 
     # -- pronunciation dictionary ---------------------------------------------------------
+    def list_pronunciation(self) -> dict:
+        with self._lock:
+            return {
+                "ok": True,
+                "pronunciation": [dict(e) for e in self._pronunciation_public_locked()],
+            }
+
     def add_pronunciation(self, word, replacement, case_sensitive=False) -> dict:
         with self._lock:
             try:
-                entry = pronunciation.add_entry(word, replacement, bool(case_sensitive))
+                entry = pronunciation.add_entry(word, replacement, case_sensitive)
             except PronunciationError as exc:
                 raise ApiError(str(exc)) from exc
             self._invalidate_pronunciation()

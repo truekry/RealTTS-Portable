@@ -3,22 +3,26 @@
 from __future__ import annotations
 
 import hmac
+from html import escape as _html_escape
 import json
 import logging
 import os
 import re
 import secrets
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from core.util import exception_type as _exception_type, is_safe_wav_filename
 from version import VERSION
 from .service import ApiError, AppService
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY_BYTES = 36 * 1024 * 1024  # base64 upload of up to 25 MB reference audio
 
-_SAFE_FILENAME_RE = re.compile(r"^[0-9A-Za-z_-]{1,120}\.wav$")
+_TOKEN_QUERY_RE = re.compile(r"([?&]token=)[^&\s\"]*", re.IGNORECASE)
+_STREAM_BLOCK_BYTES = 64 * 1024
 
 _STATIC_FILES = {
     "/static/styles.css": ("styles.css", "text/css; charset=utf-8"),
@@ -26,6 +30,53 @@ _STATIC_FILES = {
     "/static/helpers.js": ("helpers.js", "text/javascript; charset=utf-8"),
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
+
+
+def _parse_range(header: str, size: int) -> tuple[int, int]:
+    """Parse one HTTP byte range; raise ValueError for invalid/unsatisfiable ranges."""
+    unit, sep, spec = str(header).strip().partition("=")
+    if not sep or unit.strip().lower() != "bytes":
+        raise ValueError("invalid range unit")
+    spec = spec.strip()
+    if not spec or "," in spec:
+        raise ValueError("invalid range spec")
+    start_raw, sep, end_raw = spec.partition("-")
+    if not sep:
+        raise ValueError("invalid range spec")
+    start_raw = start_raw.strip()
+    end_raw = end_raw.strip()
+    if not start_raw and not end_raw:
+        raise ValueError("empty range")
+    if not start_raw:
+        if not end_raw.isdigit():
+            raise ValueError("invalid suffix")
+        suffix = int(end_raw)
+        if suffix <= 0 or size <= 0:
+            raise ValueError("unsatisfiable suffix")
+        return max(0, size - suffix), size - 1
+    if not start_raw.isdigit() or (end_raw and not end_raw.isdigit()):
+        raise ValueError("invalid bounds")
+    start = int(start_raw)
+    if start >= size:
+        raise ValueError("unsatisfiable start")
+    end = size - 1 if not end_raw else min(int(end_raw), size - 1)
+    if end < start:
+        raise ValueError("invalid bounds")
+    return start, end
+
+
+def _iter_file_range(handle, start: int, length: int, block_size: int | None = None):
+    if block_size is None:
+        block_size = _STREAM_BLOCK_BYTES
+    block_size = max(1, int(block_size))
+    handle.seek(int(start))
+    remaining = max(0, int(length))
+    while remaining > 0:
+        chunk = handle.read(min(block_size, remaining))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+        yield chunk
 
 def _repair_flag(data: dict) -> bool:
     if "repair" not in data:
@@ -38,15 +89,8 @@ def _repair_flag(data: dict) -> bool:
 
 # Routes that receive the raw X-Chapter-Session header value as an extra argument.
 _OWNER_ROUTES = {
-    "/api/speak", "/api/prepare", "/api/replay", "/api/stop",
-    "/api/audio/finished", "/api/chapter-compatible",
-    "/api/cancel-chapter", "/api/delete-chapter",
+    "/api/speak", "/api/prepare", "/api/stop", "/api/audio/finished",
 }
-
-
-def _exception_type(exc: BaseException) -> str:
-    name = type(exc).__name__
-    return name if name.isascii() and name.isidentifier() else "Exception"
 
 
 _POST_ROUTES = {
@@ -58,15 +102,6 @@ _POST_ROUTES = {
         o, d.get("text"), d.get("voice_id"), d.get("instruct"), d.get("speed"), d.get("volume"),
         d.get("origin"), d.get("generation"), d.get("pauses_ms"), d.get("request_id"),
     ),
-    "/api/replay": lambda s, d, o: s.replay(
-        o, str(d.get("chapter_id") or ""), d.get("segment_index"), d.get("speed"), d.get("pauses_ms"),
-        d.get("request_id"),
-    ),
-    "/api/chapter-compatible": lambda s, d, o: s.chapter_compatible(
-        o, d.get("chapter_id"), d.get("voice_id"),
-    ),
-    "/api/cancel-chapter": lambda s, d, o: s.cancel_chapter(o, str(d.get("chapter_id") or "")),
-    "/api/delete-chapter": lambda s, d, o: s.delete_chapter(o, str(d.get("chapter_id") or "")),
     "/api/files/delete": lambda s, d: s.delete_file(d.get("file_id")),
     "/api/pause": lambda s, d: s.pause_playback(),
     "/api/resume": lambda s, d: s.resume_playback(),
@@ -106,12 +141,84 @@ class AppHTTPServer(ThreadingHTTPServer):
     # keep it off there so the free-port fallback in main.py works.
     allow_reuse_address = os.name != "nt"
     request_queue_size = 64
+    max_connections = 64
+    per_ip_max_connections = 8
 
     def __init__(self, address, service: AppService, token: str, server_mode: bool = False) -> None:
         self.service = service
         self.token = token
         self.server_mode = bool(server_mode)
+        self._connection_slots = threading.BoundedSemaphore(max(1, int(self.max_connections)))
+        self._per_ip_lock = threading.Lock()
+        self._per_ip_connections: dict[str, int] = {}
         super().__init__(address, RequestHandler)
+
+    @staticmethod
+    def _client_host(client_address) -> str:
+        try:
+            return str(client_address[0])
+        except (TypeError, IndexError):
+            return ""
+
+    def _acquire_per_ip(self, host: str) -> bool:
+        with self._per_ip_lock:
+            count = self._per_ip_connections.get(host, 0)
+            if count >= max(1, int(self.per_ip_max_connections)):
+                return False
+            self._per_ip_connections[host] = count + 1
+            return True
+
+    def _release_per_ip(self, host: str) -> None:
+        with self._per_ip_lock:
+            count = self._per_ip_connections.get(host, 0)
+            if count <= 1:
+                self._per_ip_connections.pop(host, None)
+            else:
+                self._per_ip_connections[host] = count - 1
+
+    @staticmethod
+    def _reject_connection(request) -> None:
+        try:
+            # Drain queued request bytes first so closing does not reset the 503 on Windows.
+            request.settimeout(0.05)
+            for _ in range(4):
+                if not request.recv(65536):
+                    break
+        except OSError:
+            pass
+        try:
+            request.settimeout(0.5)
+            request.sendall(
+                b"HTTP/1.1 503 Service Unavailable\r\n"
+                b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        except OSError:
+            pass
+
+    def process_request(self, request, client_address) -> None:
+        host = self._client_host(client_address)
+        if not self._acquire_per_ip(host):
+            self._reject_connection(request)
+            self.shutdown_request(request)
+            return
+        if not self._connection_slots.acquire(blocking=False):
+            self._release_per_ip(host)
+            self._reject_connection(request)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._connection_slots.release()
+            self._release_per_ip(host)
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
+            self._release_per_ip(self._client_host(client_address))
 
 
 class RequestHandler(BaseHTTPRequestHandler):
@@ -122,23 +229,28 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     # -- helpers -----------------------------------------------------------------
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003 - stdlib API
-        logging.debug("%s - %s", self.address_string(), fmt % args)
+        message = _TOKEN_QUERY_RE.sub(r"\1***", fmt % args)
+        logging.debug("%s - %s", self.address_string(), message)
 
     @property
     def app(self) -> AppHTTPServer:
         return self.server  # type: ignore[return-value]
 
+    def _write_headers(self, status: int, content_length: int, content_type: str, *,
+                       extra: dict | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(int(content_length)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+
     def _send(self, status: int, body: bytes, content_type: str, *, extra: dict | None = None) -> None:
         try:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            for key, value in (extra or {}).items():
-                self.send_header(key, value)
-            self.end_headers()
+            self._write_headers(status, len(body), content_type, extra=extra)
             if self.command != "HEAD":
                 self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -178,8 +290,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-    def _token_ok(self) -> bool:
-        provided = self.headers.get("X-App-Token", "")
+    def _token_ok(self, fallback: str = "") -> bool:
+        provided = self.headers.get("X-App-Token", "") or (fallback or "")
         token = self.app.token or ""
         return bool(provided) and hmac.compare_digest(
             provided.encode("utf-8", "replace"), token.encode("utf-8", "replace")
@@ -235,18 +347,61 @@ class RequestHandler(BaseHTTPRequestHandler):
         if not self._token_ok():
             raise ApiError("Ungültiges oder fehlendes App-Token. Bitte die Seite neu laden.", 403)
 
-    def _send_file_audio(self, parsed) -> None:
-        query = parse_qs(parsed.query)
+    def _send_file_audio(self, parsed, query: dict | None = None) -> None:
+        query = query if query is not None else parse_qs(parsed.query)
         file_id = (query.get("id") or [""])[0]
         download = (query.get("download") or [""])[0].strip().lower() in ("1", "true", "yes")
-        filename = self.app.service.get_file_filename(file_id)
-        audio_bytes = self.app.service.get_file_audio(file_id)
-        if not _SAFE_FILENAME_RE.fullmatch(filename):
-            filename = f"{file_id}.wav"
+        info = self.app.service.get_file_info(file_id)
+        path = info["path"]
+        size = int(info["size_bytes"])
+        filename = info["filename"]
+        if not is_safe_wav_filename(filename):
+            filename = f"{info['id']}.wav"
         disposition = "attachment" if download else "inline"
-        self._send(200, audio_bytes, "audio/wav", extra={
+        extra = {
+            "Accept-Ranges": "bytes",
             "Content-Disposition": f'{disposition}; filename="{filename}"',
-        })
+        }
+        range_header = self.headers.get("Range")
+        if range_header:
+            try:
+                start, end = _parse_range(range_header, size)
+            except ValueError:
+                try:
+                    self._send(416, b"", "text/plain; charset=utf-8", extra={
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": f"bytes */{size}",
+                    })
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+                return
+            status = 206
+            length = end - start + 1
+            extra["Content-Range"] = f"bytes {start}-{end}/{size}"
+        else:
+            status = 200
+            start = 0
+            length = size
+        try:
+            handle = open(path, "rb")
+        except OSError:
+            raise ApiError("Datei nicht gefunden.", 404) from None
+        try:
+            self._write_headers(status, length, "audio/wav", extra=extra)
+            if self.command == "HEAD" or length <= 0:
+                return
+            try:
+                for block in _iter_file_range(handle, start, length):
+                    self.wfile.write(block)
+            except OSError:
+                pass
+        except OSError:
+            pass
+        finally:
+            try:
+                handle.close()
+            except OSError:
+                pass
 
     # -- GET -----------------------------------------------------------------------
     def do_GET(self) -> None:  # noqa: N802 - stdlib API
@@ -262,7 +417,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 # in the browser (or opens the tokenised URL printed on the server console).
                 page_token = "" if self.app.server_mode else self.app.token
                 page_mode = "server" if self.app.server_mode else "local"
-                html = (template.replace("__APP_TOKEN__", page_token)
+                html = (template.replace("__APP_TOKEN__", _html_escape(page_token, quote=True))
                         .replace("__APP_MODE__", page_mode)
                         .replace("__APP_VERSION__", VERSION))
                 self._send(200, html.encode("utf-8"), "text/html; charset=utf-8", extra={
@@ -317,9 +472,17 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._require_token()
                 self._send_json(200, self.app.service.list_files())
                 return
-            if path == "/api/files/audio":
+            if path == "/api/pronunciation":
                 self._require_token()
-                self._send_file_audio(parsed)
+                self._send_json(200, self.app.service.list_pronunciation())
+                return
+            if path == "/api/files/audio":
+                query = parse_qs(parsed.query)
+                query_token = (query.get("token") or [""])[0]
+                if not self._token_ok(query_token):
+                    self._error(403, "Ungültiges oder fehlendes App-Token. Bitte die Seite neu laden.")
+                    return
+                self._send_file_audio(parsed, query)
                 return
             if path.startswith("/api/"):
                 self._error(404, "Unbekannter API-Endpunkt.")
@@ -344,6 +507,24 @@ class RequestHandler(BaseHTTPRequestHandler):
                     self._error(403, "Ungültiges oder fehlendes App-Token. Bitte die Seite neu laden.")
                     return
                 self._send_json(200, self.app.service.snapshot(advance_version=False))
+            except ApiError as exc:
+                self._error(exc.status, exc.message)
+            except Exception as exc:  # noqa: BLE001
+                logging.error("Interner Serverfehler bei HEAD (%s)", _exception_type(exc))
+                self._error(500, "Interner Serverfehler. Details stehen in logs/app.log.")
+            return
+        if path == "/api/files/audio":
+            try:
+                if not self._host_allowed():
+                    self._error(403, "Dieser Host ist im lokalen Modus nicht erlaubt.")
+                    return
+                parsed = urlparse(self.path)
+                query = parse_qs(parsed.query)
+                query_token = (query.get("token") or [""])[0]
+                if not self._token_ok(query_token):
+                    self._error(403, "Ungültiges oder fehlendes App-Token. Bitte die Seite neu laden.")
+                    return
+                self._send_file_audio(parsed, query)
             except ApiError as exc:
                 self._error(exc.status, exc.message)
             except Exception as exc:  # noqa: BLE001

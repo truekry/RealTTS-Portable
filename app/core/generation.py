@@ -22,6 +22,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from .paths import ROOT
+from .util import is_link_path as _is_link_path
 
 SEED_MIN = 0
 SEED_MAX = 0x7FFFFFFF
@@ -64,6 +65,49 @@ OMNIVOICE_FAST_BINARY_SHA256: dict[str, str] = {
     "vcruntime140_1.dll": "a14b4a42a2c6df04d6d53a8340816023d953406f7f3d94996c7cab30c414ff63",
 }
 OMNIVOICE_FAST_MANIFEST_SHA256 = "05e53f9d82c9e6bc1690d53f1f634dbc910fcc0f40a9d4e1744dec3fbeee4a4f"
+# Geprüfte Shared-Laufzeit unter bin/omnivoice/shared (22.12.2026): exakt 18
+# Dateien, gegen die echten Dateien gepinnt. Jede Abweichung, fehlende oder
+# zusätzliche Datei blockiert den Fast-Start.
+OMNIVOICE_FAST_SHARED_FILES = (
+    "ggml-base.dll",
+    "ggml-cpu-alderlake.dll",
+    "ggml-cpu-cannonlake.dll",
+    "ggml-cpu-cascadelake.dll",
+    "ggml-cpu-haswell.dll",
+    "ggml-cpu-icelake.dll",
+    "ggml-cpu-sandybridge.dll",
+    "ggml-cpu-skylakex.dll",
+    "ggml-cpu-sse42.dll",
+    "ggml-cpu-x64.dll",
+    "ggml-vulkan.dll",
+    "ggml.dll",
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+    "vcomp140.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+)
+OMNIVOICE_FAST_SHARED_SHA256: dict[str, str] = {
+    "ggml-base.dll": "7c7035089bfb01dc7b5482d331990d721f752fe683dfb428b0e14f7a18f1ae91",
+    "ggml-cpu-alderlake.dll": "2166a5ccbec66b6b4bab52edb363f050120caaad8972463703cd8a88be58f2b3",
+    "ggml-cpu-cannonlake.dll": "cbf58c86170c34690e44b7681a5ebb5590172b621580823683903ef7c51dc3ce",
+    "ggml-cpu-cascadelake.dll": "4bad28866afec7d6eba6a6d844bfe44b60578ebb55218ae5fa94e53a30477676",
+    "ggml-cpu-haswell.dll": "8d2cc6ada2711529d99c409aae9aa2604408c95c868ad144fbadc3e4b42d5bef",
+    "ggml-cpu-icelake.dll": "0fab1991d55e31e35dc8a20c015ae17d5b58ddf8094db97717b0e1c331a3b4dc",
+    "ggml-cpu-sandybridge.dll": "8a2a9ce783d9cfbd3e7f0125c736903f3936906e1ee139e814723f08fb2cd481",
+    "ggml-cpu-skylakex.dll": "ab8ede6756a3ef707278d3d5c38b0a8cf26e0a5ad6775b2e71f3add7dbdfa150",
+    "ggml-cpu-sse42.dll": "2442c79977c2e3a7e260dead3fa7d323212ed0012adfd9cb92897e6a2a2e5165",
+    "ggml-cpu-x64.dll": "f91838bb809e6c7ecc3a739b17ff0f8c5ea98e30a6a3ba73674a888c8b0e8d42",
+    "ggml-vulkan.dll": "9e7f0431d38cb7093458dd61b17e69044d1e88d76ef4e5d5f4ad26dc787b6075",
+    "ggml.dll": "a0baa94ce4e15b5d8f002b3ba71f99514af433ac48f479fe9103cc6ea799f902",
+    "msvcp140.dll": "59d325227321d52b9a523ea401ce6787a5d59f78229a0ff3a6f124e5d3445685",
+    "msvcp140_1.dll": "1c6522f4d005539109aa040f063659704bfda94a224142f50942573cfbcf7ec9",
+    "msvcp140_2.dll": "56318c983acc3914f8523be61f6b1f1c91e6c1ae4b6c531169882aa59baaec6b",
+    "vcomp140.dll": "294397f642d824a97de354aa625f993a97f34d729eca1bde56d5a897ae574888",
+    "vcruntime140.dll": "eb1ee979bf02324712346e5bdbfc59c785388bc50d18cc2688aae4b0734915a0",
+    "vcruntime140_1.dll": "a14b4a42a2c6df04d6d53a8340816023d953406f7f3d94996c7cab30c414ff63",
+}
 _OMNIVOICE_SHIPPED_GGML_PLUGINS = frozenset({
     "ggml-base.dll",
     "ggml.dll",
@@ -125,6 +169,8 @@ def _dir_stat_key(directory: Path) -> tuple:
                     if entry.is_file():
                         stat = entry.stat()
                         items.append((entry.name, stat.st_size, stat.st_mtime_ns))
+                    else:
+                        items.append((entry.name, None, None))
                 except OSError:
                     items.append((entry.name, None, None))
     except OSError:
@@ -176,16 +222,6 @@ def _is_sha256(value: object) -> bool:
         and len(value) == 64
         and all(char in "0123456789abcdefABCDEF" for char in value)
     )
-
-
-def _is_link_path(path: Path) -> bool:
-    try:
-        if path.is_symlink():
-            return True
-        is_junction = getattr(os.path, "isjunction", None)
-        return bool(is_junction(path)) if is_junction is not None else False
-    except OSError:
-        return True
 
 
 def _failed(engine: str, build: str, errors: list[str]) -> dict:
@@ -358,6 +394,56 @@ def _verify_exact_entries(directory: Path, allowed_names: frozenset[str], label:
         elif name.lower() not in allowed_lower:
             errors.append(f"{label}: unerwartete Datei: {name}")
     return errors
+
+
+def _verify_omnivoice_shared_tree(
+    directory: Path,
+    *,
+    shared_pins: Mapping[str, str],
+    hash_file,
+    label: str = "OmniVoice-Fast shared",
+) -> tuple[list[str], dict[str, str]]:
+    """Verify the exact pinned shared DLL set and every SHA-256 pin."""
+    errors = _verify_exact_entries(
+        directory, frozenset(OMNIVOICE_FAST_SHARED_FILES), label,
+    )
+    verified: dict[str, str] = {}
+    if _is_link_path(directory) or not directory.is_dir():
+        return errors, verified
+    try:
+        resolved_dir = directory.resolve()
+    except (OSError, ValueError):
+        resolved_dir = directory
+    for name in OMNIVOICE_FAST_SHARED_FILES:
+        expected = shared_pins.get(name.lower(), "")
+        if not _is_sha256(expected):
+            errors.append(f"{label}: {name}: kein gültiger SHA-256-Pin")
+            continue
+        path = directory / name
+        if _is_link_path(path) or not path.is_file():
+            errors.append(f"{label}: {name}: Datei fehlt oder ist ein Link")
+            continue
+        try:
+            resolved = path.resolve()
+            same_parent = (
+                os.path.normcase(str(resolved.parent))
+                == os.path.normcase(str(resolved_dir))
+            )
+        except (OSError, ValueError):
+            same_parent = False
+        if not same_parent:
+            errors.append(f"{label}: {name}: Datei liegt außerhalb des Shared-Ordners")
+            continue
+        try:
+            digest = hash_file(path).lower()
+        except (OSError, ValueError):
+            errors.append(f"{label}: {name}: Datei nicht lesbar")
+            continue
+        if digest != expected:
+            errors.append(f"{label}: {name}: Build-Hash weicht ab")
+        else:
+            verified[name] = digest
+    return errors, verified
 
 
 def _verify_pinned_manifest_tree(
@@ -548,6 +634,23 @@ def _omnivoice_fast_identity(model: dict, *, fresh: bool = False) -> dict:
         for name in OMNIVOICE_FAST_RUNTIME_FILES:
             if not _is_sha256(pins.get(name.lower(), "")):
                 errors.append(f"OmniVoice-Fast: kein geprüfter SHA-256-Pin für {name}")
+    raw_shared_pins = OMNIVOICE_FAST_SHARED_SHA256
+    shared_pins: dict[str, str] = {}
+    if not isinstance(raw_shared_pins, Mapping):
+        errors.append("OmniVoice-Fast: OMNIVOICE_FAST_SHARED_SHA256 ist kein Objekt")
+    else:
+        for key, value in raw_shared_pins.items():
+            if isinstance(value, str):
+                shared_pins[str(key).strip().lower()] = value.strip().lower()
+        expected_shared = {name.lower() for name in OMNIVOICE_FAST_SHARED_FILES}
+        if set(shared_pins) != expected_shared:
+            errors.append(
+                "OmniVoice-Fast: OMNIVOICE_FAST_SHARED_SHA256 muss genau die 18 "
+                "Shared-DLLs unter bin/omnivoice/shared abbilden"
+            )
+        for name in OMNIVOICE_FAST_SHARED_FILES:
+            if not _is_sha256(shared_pins.get(name.lower(), "")):
+                errors.append(f"OmniVoice-Fast: kein geprüfter SHA-256-Pin für shared/{name}")
     manifest_pin = str(OMNIVOICE_FAST_MANIFEST_SHA256 or "").strip().lower()
     if not _is_sha256(manifest_pin):
         errors.append("OmniVoice-Fast: kein geprüfter SHA-256-Pin für checksums.sha256")
@@ -574,6 +677,7 @@ def _omnivoice_fast_identity(model: dict, *, fresh: bool = False) -> dict:
         str(OMNIVOICE_CUDA_PLUGIN_SHA256 or "").strip().lower(),
         build_label, manifest_pin,
         tuple(sorted(pins.items())),
+        tuple(sorted(shared_pins.items())),
     )
     if not fresh:
         with _hash_lock:
@@ -605,6 +709,10 @@ def _omnivoice_fast_identity(model: dict, *, fresh: bool = False) -> dict:
         check_omnivoice_directory(support_dir)
     except (ValueError, OSError) as exc:
         errors.append(f"OmniVoice-Unterstützungsordner: {exc}")
+    shared_errors, shared_hashes = _verify_omnivoice_shared_tree(
+        support_dir, shared_pins=shared_pins, hash_file=hash_file,
+    )
+    errors.extend(shared_errors)
     if errors:
         return _failed("omnivoice", build_label, errors)
     cuda_plugin = None
@@ -622,6 +730,7 @@ def _omnivoice_fast_identity(model: dict, *, fresh: bool = False) -> dict:
         "binary_sha256": fast_hashes.get(OMNIVOICE_FAST_EXE_NAMES[0], ""),
         "server_sha256": fast_hashes.get(OMNIVOICE_FAST_EXE_NAMES[1], ""),
         "runtime_sha256": dict(sorted(fast_hashes.items())),
+        "shared_sha256": dict(sorted(shared_hashes.items())),
         "manifest_sha256": manifest_pin,
         "support_dir": str(support_dir),
         "cuda_plugin": cuda_plugin,

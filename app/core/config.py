@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
 from .paths import ACCESS_TOKEN_FILE, CONFIG_YAML_FILE
+
+# Same URL-safe alphabet as secrets.token_urlsafe(); keeps tokens safe in HTML
+# attributes and HTTP headers (ASCII only, no quotes, spaces or control chars).
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_MIN_TOKEN_LENGTH = 12
 
 DEFAULT_YAML_TEXT = """\
 # RealTTS Portable 1.4 - Konfiguration
@@ -71,13 +77,32 @@ def _parse_bool(value, default: bool) -> bool:
     return default
 
 
+def _is_valid_token(token) -> bool:
+    return (
+        isinstance(token, str)
+        and len(token) >= _MIN_TOKEN_LENGTH
+        and bool(_TOKEN_RE.fullmatch(token))
+    )
+
+
 def _resolve_token(configured: str, token_file: Path) -> str:
     if configured:
-        return configured
+        if _is_valid_token(configured):
+            return configured
+        logging.warning(
+            "Ungültiges Zugriffstoken in config.yaml (mindestens %d Zeichen, nur ASCII-Buchstaben, "
+            "Ziffern, '_' und '-' erlaubt) – es wird ignoriert.",
+            _MIN_TOKEN_LENGTH,
+        )
     try:
         existing = token_file.read_text(encoding="utf-8").strip()
-        if len(existing) >= 12:
-            return existing
+        if existing:
+            if _is_valid_token(existing):
+                return existing
+            logging.warning(
+                "Ungültiges Zugriffstoken in %s – es wird durch ein neues Token ersetzt.",
+                token_file.name,
+            )
     except (OSError, ValueError):
         pass
     token = secrets.token_urlsafe(24)
@@ -106,6 +131,10 @@ def load_config(path: Path = CONFIG_YAML_FILE, token_file: Path = ACCESS_TOKEN_F
             logging.warning("Standard-Konfiguration konnte nicht angelegt werden (%s).", exc)
     except OSError as exc:
         logging.warning("config.yaml konnte nicht gelesen werden (%s) – Standardwerte werden verwendet.", exc)
+    except ValueError as exc:
+        logging.warning(
+            "config.yaml ist nicht UTF-8-kodiert (%s) – Standardwerte werden verwendet.", exc,
+        )
 
     if text is not None:
         try:
@@ -132,7 +161,15 @@ def load_config(path: Path = CONFIG_YAML_FILE, token_file: Path = ACCESS_TOKEN_F
     except (TypeError, ValueError):
         logging.warning("Ungültiger Port in config.yaml (%r) – verwende 8765.", port_raw)
     open_browser = _parse_bool(raw.get("open-browser", True), True)
-    configured_token = str(raw.get("access-token", "") or "").strip()
+    raw_token = raw.get("access-token", "")
+    if isinstance(raw_token, str):
+        configured_token = raw_token.strip()
+    else:
+        configured_token = ""
+        if "access-token" in raw:
+            logging.warning(
+                "Ungültiges Zugriffstoken in config.yaml (Zeichenkette erwartet) – es wird ignoriert."
+            )
     token = _resolve_token(configured_token, token_file)
     return AppConfig(
         server_mode=server_mode,

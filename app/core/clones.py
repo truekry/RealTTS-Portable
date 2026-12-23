@@ -32,7 +32,7 @@ class CloneError(ValueError):
 
 
 def _load_registry() -> list[dict]:
-    return registry.load_entries(
+    entries = registry.load_entries(
         CLONES_FILE, "clones", error_cls=CloneError,
         accept=lambda e: bool(
             e.get("id") and e.get("file")
@@ -40,6 +40,9 @@ def _load_registry() -> list[dict]:
         ),
         label="Die Referenzstimmen-Liste",
     )
+    for entry in entries:
+        entry["speed"] = registry.safe_speed(entry.get("speed"))
+    return entries
 
 
 def _save_registry(entries: list[dict]) -> None:
@@ -183,7 +186,7 @@ def export_clone(clone_id: str) -> dict:
             "version": 1,
             "name": str(target.get("name", "")),
             "ref_text": str(target.get("ref_text", "")),
-            "speed": float(target.get("speed", 1.0)),
+            "speed": registry.safe_speed(target.get("speed")),
             "original_name": original,
             "duration_s": target.get("duration_s"),
             "sample_rate": target.get("sample_rate"),
@@ -264,6 +267,6 @@ def public_clone(entry: dict) -> dict:
         "duration_s": entry.get("duration_s"),
         "sample_rate": entry.get("sample_rate"),
         "channels": entry.get("channels"),
-        "speed": float(entry.get("speed", 1.0)),
+        "speed": registry.safe_speed(entry.get("speed")),
         "added": entry.get("added", ""),
     }

@@ -473,8 +473,8 @@ def main() -> int:
         print("\n[5] Qwen3-TTS 0.6B CustomVoice: Laden + Deutsch", flush=True)
         snap = activate(api, QWEN_06)
         check(snap is not None, "Qwen 0.6B aktiviert und geladen")
-        check(snap is not None and snap["active_model_info"]["languages"] and len(snap["active_model_info"]["voices"]) == 90,
-              "Qwen 0.6B: 10 Sprachen x 9 Stimmen")
+        check(snap is not None and snap["active_model_info"]["languages"] and len(snap["active_model_info"]["voices"]) == 9,
+              "Qwen 0.6B: 9 Stimmen der gewählten Sprache")
         select(api, "de", "vivian:de")
         metrics = speak_and_wait(api, "Qwen 0.6B DE kalt", QWEN_DE_TEXT)
         check(metrics is not None and metrics["audio_seconds"] > 3.0 and metrics["load_seconds"] == 0.0,

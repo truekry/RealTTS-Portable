@@ -9,16 +9,17 @@ Cache-Verzeichnisse und temporäre .pyc/.pyo/.part-Dateien) in einen neuen,
 leeren Zielordner und schreibt ``.realtts-commit`` aus dem aktuellen Git-HEAD
 hinein. Der Quell-/Release-Ordner wird nie verändert oder gelöscht.
 
-Optionale DLL-Bundles (bin/qwen/runtime, bin/omnivoice/cuda, bin/omnivoice/runtime)
-werden automatisch geprüft, sobald dort Dateien vorhanden sind, oder per
---with-qwen-cuda, --with-omnivoice-cuda bzw. --with-omnivoice-fast erzwungen.
-bin/qwen/runtime und bin/omnivoice/runtime sind die Standard-Laufzeiten,
+Optionale DLL-Bundles (bin/qwen/runtime, bin/omnivoice/cuda, bin/omnivoice/runtime,
+bin/omnivoice/shared) werden automatisch geprüft, sobald dort Dateien vorhanden
+sind, oder per --with-qwen-cuda, --with-omnivoice-cuda bzw. --with-omnivoice-fast
+erzwungen. bin/qwen/runtime und bin/omnivoice/runtime sind die Standard-Laufzeiten,
+bin/omnivoice/shared enthält die gemeinsamen OmniVoice-Fast-DLLs und
 bin/omnivoice/cuda ist das optionale CUDA-Plugin.
 Fehlende, unerwartete oder nicht gegen die festen SHA-256-Pins geprüfte Dateien
 verhindern den Paketbau. Die Pins kommen ausschließlich aus den einfachen
 Literal-Konstanten QWEN_CANDIDATE_SHA256, OMNIVOICE_CUDA_PLUGIN_SHA256,
-OMNIVOICE_FAST_BINARY_SHA256 und OMNIVOICE_FAST_MANIFEST_SHA256 in
-app/core/generation.py.
+OMNIVOICE_FAST_BINARY_SHA256, OMNIVOICE_FAST_MANIFEST_SHA256 und
+OMNIVOICE_FAST_SHARED_SHA256 in app/core/generation.py.
 """
 
 from __future__ import annotations
@@ -61,7 +62,8 @@ REQUIRED_FILES = (
 # Optionale, getrennt geprüfte DLL-Bundles (erwartete Dateiliste). Die
 # SHA-256-Pins werden nicht hier dupliziert, sondern bei Aktivierung als
 # einfache Literale aus app/core/generation.py gelesen (QWEN_CANDIDATE_SHA256,
-# OMNIVOICE_CUDA_PLUGIN_SHA256); kein Import oder Ausführen des Quellcodes.
+# OMNIVOICE_CUDA_PLUGIN_SHA256, OMNIVOICE_FAST_SHARED_SHA256); kein Import oder
+# Ausführen des Quellcodes.
 BUNDLE_SPECS = {
     "qwen_cuda": {
         "directory": "bin/qwen/runtime",
@@ -97,6 +99,31 @@ BUNDLE_SPECS = {
             "vcruntime140_1.dll",
             "vcomp140.dll",
             "checksums.sha256",
+        ),
+    },
+    "omnivoice_fast_shared": {
+        "directory": "bin/omnivoice/shared",
+        "label": "OmniVoice-Fast Shared-Laufzeit",
+        "pin_name": "OMNIVOICE_FAST_SHARED_SHA256",
+        "files": (
+            "ggml-base.dll",
+            "ggml-cpu-alderlake.dll",
+            "ggml-cpu-cannonlake.dll",
+            "ggml-cpu-cascadelake.dll",
+            "ggml-cpu-haswell.dll",
+            "ggml-cpu-icelake.dll",
+            "ggml-cpu-sandybridge.dll",
+            "ggml-cpu-skylakex.dll",
+            "ggml-cpu-sse42.dll",
+            "ggml-cpu-x64.dll",
+            "ggml-vulkan.dll",
+            "ggml.dll",
+            "msvcp140.dll",
+            "msvcp140_1.dll",
+            "msvcp140_2.dll",
+            "vcomp140.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
         ),
     },
 }
@@ -266,18 +293,21 @@ def _trusted_bundle_pins(source: Path, spec: dict) -> dict[str, str]:
             f"kein geprüfter SHA-256-Pin {pin_name} in {GENERATION_FILE} hinterlegt; Bundle blockiert."
         )
     raw = constants[pin_name]
-    if pin_name == "QWEN_CANDIDATE_SHA256":
-        if not isinstance(raw, dict) or set(raw) != expected_names:
+    if isinstance(raw, dict):
+        if {str(key).lower() for key in raw} != {name.lower() for name in expected_names}:
             raise PackageError(
                 f"kein geprüfter SHA-256-Pin: {pin_name} in {GENERATION_FILE} muss genau die "
                 f"Dateien {', '.join(sorted(expected_names))} abbilden."
             )
         pins: dict[str, str] = {}
-        for name in sorted(expected_names):
-            value = raw[name]
-            if not _is_sha256(value):
+        for key, value in raw.items():
+            name = next(
+                (expected for expected in expected_names if expected.lower() == str(key).lower()),
+                None,
+            )
+            if name is None or not _is_sha256(value):
                 raise PackageError(
-                    f"kein geprüfter SHA-256-Pin für {name} in {pin_name} ({GENERATION_FILE}); Bundle blockiert."
+                    f"kein geprüfter SHA-256-Pin für {key} in {pin_name} ({GENERATION_FILE}); Bundle blockiert."
                 )
             pins[name] = value.lower()
         return pins
@@ -288,7 +318,7 @@ def _trusted_bundle_pins(source: Path, spec: dict) -> dict[str, str]:
     return {next(iter(expected_names)): raw.lower()}
 
 
-def _validate_bundle(source: Path, tracked_all: list[str], key: str, spec: dict, forced: bool) -> None:
+def _validate_bundle(source: Path, tracked_all: list[str], key: str, spec: dict, forced: bool) -> bool:
     """Ein optionales DLL-Bundle bei Aktivierung vollständig und hashgeprüft verlangen."""
     directory_rel = str(spec["directory"]).strip("/")
     label = str(spec.get("label") or key)
@@ -327,7 +357,7 @@ def _validate_bundle(source: Path, tracked_all: list[str], key: str, spec: dict,
     tracked_in_bundle = [rel for rel in tracked_all if rel == directory_rel or rel.startswith(prefix)]
     active = forced or bool(tracked_in_bundle) or bool(disk_files) or bool(disk_dirs)
     if not active:
-        return
+        return False
 
     if disk_dirs:
         raise PackageError(
@@ -400,6 +430,7 @@ def _validate_bundle(source: Path, tracked_all: list[str], key: str, spec: dict,
                 raise PackageError(
                     f"{label}: Manifest {manifest_rel} stimmt nicht mit dem Pin für {name} überein."
                 )
+    return True
 
 
 def _validate_bundles(
@@ -414,8 +445,20 @@ def _validate_bundles(
         "omnivoice_cuda": bool(with_omnivoice_cuda),
         "omnivoice_fast": bool(with_omnivoice_fast),
     }
+    fast_active = False
     for key, spec in BUNDLE_SPECS.items():
-        _validate_bundle(source, tracked_all, key, spec, forced.get(key, False))
+        if key == "omnivoice_fast_shared":
+            continue
+        active = _validate_bundle(source, tracked_all, key, spec, forced.get(key, False))
+        if key == "omnivoice_fast":
+            fast_active = active
+    # Der Shared-Ordner gehört zur Fast-Laufzeit und wird mit ihr oder bei
+    # eigenen Dateien im Shared-Ordner gegen dieselben Pins geprüft.
+    _validate_bundle(
+        source, tracked_all, "omnivoice_fast_shared",
+        BUNDLE_SPECS["omnivoice_fast_shared"],
+        bool(with_omnivoice_fast) or fast_active,
+    )
 
 
 def build_package(

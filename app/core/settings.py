@@ -55,6 +55,8 @@ class Settings:
             value = raw.get(key, deepcopy(default))
             if isinstance(default, dict):
                 self._data[key] = value if isinstance(value, dict) else deepcopy(default)
+            elif key == "active_model":
+                self._data[key] = value if isinstance(value, str) or value is None else None
             elif key in ("volume", "speed"):
                 low, high = (0.0, 1.0) if key == "volume" else (0.5, 2.0)
                 try:
@@ -119,7 +121,8 @@ class Settings:
     def selected_voice(self, model_id: str) -> str | None:
         return self.get("voice_by_model").get(model_id)
 
-    def remember_selection(self, model_id: str, voice_id: str | None, instruct: str | None = None) -> None:
+    def remember_selection(self, model_id: str, voice_id: str | None, instruct: str | None = None,
+                           *, save: bool = True) -> bool:
         voices = dict(self.get("voice_by_model"))
         changed = False
         if voice_id and voices.get(model_id) != voice_id:
@@ -130,7 +133,9 @@ class Settings:
             instructs[model_id] = instruct
             changed = True
         if not changed:
-            return
+            return False
         self._data["voice_by_model"] = voices
         self._data["instruct_by_model"] = instructs
-        self.save()
+        if save:
+            self.save()
+        return True

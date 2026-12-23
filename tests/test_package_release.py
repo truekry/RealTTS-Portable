@@ -122,15 +122,39 @@ class PackageReleaseTests(unittest.TestCase):
             self._commit_paths("add optional DLL bundles", *paths)
         return paths
 
-    def _write_generation_pins(self, qwen: dict[str, str] | None = None, omni: str = "") -> str:
+    def _write_generation_pins(
+        self,
+        qwen: dict[str, str] | None = None,
+        omni: str = "",
+        shared: dict[str, str] | None = None,
+    ) -> str:
         rel = "app/core/generation.py"
-        _write(
-            self.repo / rel,
+        text = (
             "# test fixture\n"
             f"QWEN_CANDIDATE_SHA256 = {repr(qwen or {})}\n"
-            f"OMNIVOICE_CUDA_PLUGIN_SHA256 = {repr(omni)}\n",
+            f"OMNIVOICE_CUDA_PLUGIN_SHA256 = {repr(omni)}\n"
         )
+        if shared is not None:
+            text += f"OMNIVOICE_FAST_SHARED_SHA256 = {repr(shared)}\n"
+        _write(self.repo / rel, text)
         return rel
+
+    @staticmethod
+    def _shared_bundle_data() -> dict[str, bytes]:
+        names = package_release.BUNDLE_SPECS["omnivoice_fast_shared"]["files"]
+        return {name: ("shared-" + name + "\n").encode("utf-8") for name in names}
+
+    def _add_shared_bundle(self, *, commit: bool = True) -> tuple[list[str], dict[str, str]]:
+        data = self._shared_bundle_data()
+        paths: list[str] = []
+        for name, payload in data.items():
+            rel = f"bin/omnivoice/shared/{name}"
+            self._write_bytes(rel, payload)
+            paths.append(rel)
+        if commit:
+            self._commit_paths("add shared DLL bundle", *paths)
+        pins = {name: _sha256_bytes(payload) for name, payload in data.items()}
+        return paths, pins
 
     def test_package_contains_only_tracked_files_and_python(self) -> None:
         dest = self.base / "out" / "RealTTS-Portable"
@@ -273,6 +297,61 @@ class PackageReleaseTests(unittest.TestCase):
             self.assertTrue((dest / rel).is_file(), rel)
             self.assertEqual((dest / rel).read_bytes(), (self.repo / rel).read_bytes(), rel)
             self.assertIn(f"RealTTS-Portable/{rel}", names)
+
+    def test_complete_shared_bundle_is_packaged(self) -> None:
+        rels, shared_pins = self._add_shared_bundle()
+        generation = self._write_generation_pins(shared=shared_pins)
+        self._commit_paths("verified shared pins", generation)
+        dest = self.base / "out" / "RealTTS-Portable"
+        package_release.build_package(self.repo, dest, make_zip=True)
+        with zipfile.ZipFile(dest.parent / (dest.name + ".zip")) as archive:
+            names = set(archive.namelist())
+        for rel in rels:
+            self.assertTrue((dest / rel).is_file(), rel)
+            self.assertIn(f"RealTTS-Portable/{rel}", names)
+
+    def test_shared_bundle_tamper_is_rejected(self) -> None:
+        _rels, shared_pins = self._add_shared_bundle(commit=False)
+        self._write_bytes("bin/omnivoice/shared/ggml-vulkan.dll", b"tampered-shared\n")
+        self._commit_paths(
+            "tampered shared dll",
+            *[f"bin/omnivoice/shared/{name}" for name in shared_pins],
+        )
+        generation = self._write_generation_pins(shared=shared_pins)
+        self._commit_paths("verified shared pins", generation)
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest)
+        self.assertIn("SHA-256-Prüfung fehlgeschlagen", str(ctx.exception))
+        self.assertIn("bin/omnivoice/shared/ggml-vulkan.dll", str(ctx.exception))
+        self.assertFalse(dest.exists())
+
+    def test_shared_bundle_extra_file_is_rejected(self) -> None:
+        rels, shared_pins = self._add_shared_bundle(commit=False)
+        extra = "bin/omnivoice/shared/extra.dll"
+        self._write_bytes(extra, b"extra\n")
+        self._commit_paths("extra shared file", *rels, extra)
+        generation = self._write_generation_pins(shared=shared_pins)
+        self._commit_paths("verified shared pins", generation)
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest)
+        self.assertIn("unerwartete Dateien", str(ctx.exception))
+        self.assertIn(extra, str(ctx.exception))
+        self.assertFalse(dest.exists())
+
+    def test_shared_bundle_missing_file_is_rejected(self) -> None:
+        rels, shared_pins = self._add_shared_bundle(commit=False)
+        missing = "bin/omnivoice/shared/ggml-base.dll"
+        self._commit_paths("shared without one file", *[rel for rel in rels if rel != missing])
+        generation = self._write_generation_pins(shared=shared_pins)
+        self._commit_paths("verified shared pins", generation)
+        dest = self.base / "out" / "RealTTS-Portable"
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release.build_package(self.repo, dest)
+        self.assertIn("unvollständig", str(ctx.exception))
+        self.assertIn(missing, str(ctx.exception))
+        self.assertFalse(dest.exists())
 
     def test_partial_qwen_bundle_is_rejected(self) -> None:
         self._write_bytes("bin/qwen/runtime/qwen.dll", QWEN_BUNDLE_FILES["qwen.dll"])

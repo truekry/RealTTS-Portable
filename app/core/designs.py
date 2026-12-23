@@ -28,11 +28,14 @@ class DesignError(ValueError):
 
 
 def _load_registry() -> list[dict]:
-    return registry.load_entries(
+    entries = registry.load_entries(
         DESIGNS_FILE, "designs", error_cls=DesignError,
         accept=lambda e: bool(e.get("id") and e.get("instruction")),
         label="Die Liste gespeicherter Stimmen",
     )
+    for entry in entries:
+        entry["speed"] = registry.safe_speed(entry.get("speed"))
+    return entries
 
 
 def _save_registry(entries: list[dict]) -> None:
@@ -116,7 +119,7 @@ def public_design(entry: dict) -> dict:
         "id": entry["id"],
         "name": entry.get("name", ""),
         "instruction": entry.get("instruction", ""),
-        "speed": float(entry.get("speed", 1.0)),
+        "speed": registry.safe_speed(entry.get("speed")),
         "engine": str(entry.get("engine") or "qwen"),
         "created": entry.get("created", ""),
     }

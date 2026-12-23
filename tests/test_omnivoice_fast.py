@@ -35,6 +35,8 @@ FAST_DLLS = (
     "vcomp140.dll",
 )
 FAST_FILES = (EXE_CLI, EXE_SERVER, *FAST_DLLS)
+SHARED_FILES = generation.OMNIVOICE_FAST_SHARED_FILES
+SHARED_DATA = {name: b"shared-" + name.encode("ascii") for name in SHARED_FILES}
 
 
 def _write_manifest(directory: Path, names: tuple[str, ...]) -> str:
@@ -53,8 +55,12 @@ def _layout(root: Path) -> dict:
     plugin_dir = root / "bin" / "omnivoice" / "cuda"
     for directory in (support_dir, runtime_dir, plugin_dir):
         directory.mkdir(parents=True, exist_ok=True)
-    (support_dir / "ggml-base.dll").write_bytes(b"shared-ggml-base")
-    (support_dir / "ggml-vulkan.dll").write_bytes(b"shared-ggml-vulkan")
+    for name, data in SHARED_DATA.items():
+        (support_dir / name).write_bytes(data)
+    shared_hashes = {
+        name: hashlib.sha256((support_dir / name).read_bytes()).hexdigest()
+        for name in SHARED_FILES
+    }
     (runtime_dir / EXE_CLI).write_bytes(b"fast-cli")
     (runtime_dir / EXE_SERVER).write_bytes(b"fast-server")
     for name in FAST_DLLS:
@@ -79,6 +85,7 @@ def _layout(root: Path) -> dict:
         "fast_server": runtime_dir / EXE_SERVER,
         "fast_hashes": fast_hashes,
         "fast_manifest_hash": _write_manifest(runtime_dir, FAST_FILES),
+        "shared_hashes": shared_hashes,
         "plugin": plugin,
         "plugin_hash": hashlib.sha256(plugin.read_bytes()).hexdigest(),
         "build": "fixture fast build",
@@ -111,6 +118,10 @@ def _patches(stack: contextlib.ExitStack, info: dict, *, fast_pins: bool = True)
     stack.enter_context(mock.patch.object(
         generation, "OMNIVOICE_FAST_MANIFEST_SHA256",
         info["fast_manifest_hash"] if fast_pins else "",
+    ))
+    stack.enter_context(mock.patch.object(
+        generation, "OMNIVOICE_FAST_SHARED_SHA256",
+        info["shared_hashes"] if fast_pins else {},
     ))
     stack.enter_context(mock.patch.object(
         generation, "OMNIVOICE_FAST_BUILD", info["build"] if fast_pins else "",
@@ -157,6 +168,8 @@ class OmniVoiceFastGenerationTests(unittest.TestCase):
             self.assertEqual(identity["build"], self.info["build"])
             self.assertEqual(Path(identity["binary"]).resolve(), self.info["fast_exe"].resolve())
             self.assertEqual(set(identity["runtime_sha256"]), set(FAST_FILES))
+            self.assertEqual(set(identity["shared_sha256"]), set(SHARED_FILES))
+            self.assertEqual(identity["shared_sha256"], self.info["shared_hashes"])
             self.assertEqual(identity["cuda_plugin"], {"verified": True, "sha256": self.info["plugin_hash"]})
 
             (self.info["runtime_dir"] / "extra.dll").write_bytes(b"foreign")
@@ -188,6 +201,57 @@ class OmniVoiceFastGenerationTests(unittest.TestCase):
             broken = generation.runtime_identity(self.model)
             self.assertFalse(broken["verified"], broken)
             self.assertTrue(any("Build-Hash weicht ab" in error for error in broken["errors"]))
+
+    def test_shared_vulkan_tamper_fails_closed(self) -> None:
+        with contextlib.ExitStack() as stack:
+            _patches(stack, self.info)
+            identity = generation.runtime_identity(self.model)
+            self.assertTrue(identity["verified"], identity)
+            shared_vulkan = self.info["support_dir"] / "ggml-vulkan.dll"
+            original = shared_vulkan.read_bytes()
+            stat = shared_vulkan.stat()
+            shared_vulkan.write_bytes(b"tampered-shared-vulkan")
+            broken = generation.runtime_identity(self.model)
+            self.assertFalse(broken["verified"], broken)
+            self.assertTrue(any("ggml-vulkan.dll" in error for error in broken["errors"]))
+            self.assertTrue(any("Build-Hash weicht ab" in error for error in broken["errors"]))
+            # Same size and restored mtime: a fresh check must still hash the bytes.
+            replacement = bytes([original[0] ^ 0xFF]) + original[1:]
+            shared_vulkan.write_bytes(replacement)
+            os.utime(shared_vulkan, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            fresh = generation.verify_omnivoice_runtime(
+                self.model, root=self.info["root"], fresh=True,
+            )
+            self.assertFalse(fresh["verified"], fresh)
+            self.assertTrue(any("ggml-vulkan.dll" in error for error in fresh["errors"]))
+
+    def test_shared_missing_extra_and_subdirectory_are_rejected(self) -> None:
+        with contextlib.ExitStack() as stack:
+            _patches(stack, self.info)
+            self.assertTrue(generation.runtime_identity(self.model)["verified"])
+            shared_base = self.info["support_dir"] / "ggml-base.dll"
+            original = shared_base.read_bytes()
+            shared_base.unlink()
+            missing = generation.runtime_identity(self.model)
+            self.assertFalse(missing["verified"], missing)
+            self.assertTrue(any("ggml-base.dll" in error for error in missing["errors"]))
+            shared_base.write_bytes(original)
+
+            extra = self.info["support_dir"] / "foreign.bin"
+            extra.write_bytes(b"extra")
+            with_extra = generation.runtime_identity(self.model)
+            self.assertFalse(with_extra["verified"], with_extra)
+            self.assertTrue(any("foreign.bin" in error for error in with_extra["errors"]))
+            extra.unlink()
+            self.assertTrue(generation.runtime_identity(self.model)["verified"])
+
+            subdir = self.info["support_dir"] / "nested"
+            subdir.mkdir()
+            with_subdir = generation.runtime_identity(self.model)
+            self.assertFalse(with_subdir["verified"], with_subdir)
+            self.assertTrue(any("Unterordner" in error for error in with_subdir["errors"]))
+            subdir.rmdir()
+            self.assertTrue(generation.runtime_identity(self.model)["verified"])
 
 
 class OmniVoiceFastAdapterTests(unittest.TestCase):
@@ -279,6 +343,26 @@ class OmniVoiceFastPackageTests(unittest.TestCase):
         ]
         return source, tracked
 
+    def _shared_source(self) -> tuple[Path, list[str], Path, dict[str, str]]:
+        tmp = tempfile.TemporaryDirectory(prefix="realtts-fast-shared-pkg-")
+        self.addCleanup(tmp.cleanup)
+        source = Path(tmp.name)
+        (source / "app" / "core").mkdir(parents=True)
+        shared_dir = source / "bin" / "omnivoice" / "shared"
+        shared_dir.mkdir(parents=True)
+        for name, data in SHARED_DATA.items():
+            (shared_dir / name).write_bytes(data)
+        shared_hashes = {
+            name: hashlib.sha256(data).hexdigest() for name, data in SHARED_DATA.items()
+        }
+        generation_text = (
+            "# test fixture\n"
+            f"OMNIVOICE_FAST_SHARED_SHA256 = {shared_hashes!r}\n"
+        )
+        (source / "app" / "core" / "generation.py").write_text(generation_text, encoding="utf-8")
+        tracked = [f"bin/omnivoice/shared/{name}" for name in SHARED_FILES]
+        return source, tracked, shared_dir, shared_hashes
+
     def test_absent_fast_bundle_is_allowed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-fast-pkg-absent-") as tmp:
             source = Path(tmp)
@@ -327,6 +411,79 @@ class OmniVoiceFastPackageTests(unittest.TestCase):
                 package_release.BUNDLE_SPECS["omnivoice_fast"], False,
             )
         self.assertIn("unvollständig", str(ctx.exception))
+
+    def test_complete_shared_bundle_passes_and_tamper_fails(self) -> None:
+        source, tracked, shared_dir, _hashes = self._shared_source()
+        spec = package_release.BUNDLE_SPECS["omnivoice_fast_shared"]
+        package_release._validate_bundle(
+            source, tracked, "omnivoice_fast_shared", spec, False,
+        )
+        (shared_dir / "ggml-vulkan.dll").write_bytes(b"tampered-shared-vulkan")
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release._validate_bundle(
+                source, tracked, "omnivoice_fast_shared", spec, False,
+            )
+        message = str(ctx.exception)
+        self.assertIn("SHA-256-Prüfung fehlgeschlagen", message)
+        self.assertIn("bin/omnivoice/shared/ggml-vulkan.dll", message)
+
+    def test_shared_bundle_missing_extra_and_pins_are_rejected(self) -> None:
+        spec = package_release.BUNDLE_SPECS["omnivoice_fast_shared"]
+
+        source, tracked, shared_dir, _hashes = self._shared_source()
+        (shared_dir / "ggml-base.dll").unlink()
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release._validate_bundle(
+                source, tracked, "omnivoice_fast_shared", spec, False,
+            )
+        self.assertIn("unvollständig", str(ctx.exception))
+        self.assertIn("bin/omnivoice/shared/ggml-base.dll", str(ctx.exception))
+
+        source2, tracked2, shared_dir2, _hashes2 = self._shared_source()
+        extra_rel = "bin/omnivoice/shared/extra.dll"
+        (shared_dir2 / "extra.dll").write_bytes(b"extra")
+        tracked2.append(extra_rel)
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release._validate_bundle(
+                source2, tracked2, "omnivoice_fast_shared", spec, False,
+            )
+        self.assertIn("unerwartete Dateien", str(ctx.exception))
+        self.assertIn(extra_rel, str(ctx.exception))
+
+        source3, tracked3, shared_dir3, _hashes3 = self._shared_source()
+        (shared_dir3 / "nested").mkdir()
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release._validate_bundle(
+                source3, tracked3, "omnivoice_fast_shared", spec, False,
+            )
+        self.assertIn("Unterordner", str(ctx.exception))
+
+        source4, tracked4, _shared_dir4, _hashes4 = self._shared_source()
+        (source4 / "app" / "core" / "generation.py").write_text(
+            "OMNIVOICE_FAST_SHARED_SHA256 = {}\n", encoding="utf-8",
+        )
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release._validate_bundle(
+                source4, tracked4, "omnivoice_fast_shared", spec, False,
+            )
+        message = str(ctx.exception)
+        self.assertIn("OMNIVOICE_FAST_SHARED_SHA256", message)
+        self.assertIn("muss genau die Dateien", message)
+
+    def test_shared_bundle_missing_when_fast_runtime_present_is_rejected(self) -> None:
+        source, tracked = self._source(pins=True)
+        shared_hashes = {
+            name: hashlib.sha256(data).hexdigest() for name, data in SHARED_DATA.items()
+        }
+        generation_path = source / "app" / "core" / "generation.py"
+        generation_text = generation_path.read_text(encoding="utf-8")
+        generation_text += f"OMNIVOICE_FAST_SHARED_SHA256 = {shared_hashes!r}\n"
+        generation_path.write_text(generation_text, encoding="utf-8")
+        with self.assertRaises(package_release.PackageError) as ctx:
+            package_release._validate_bundles(source, tracked)
+        message = str(ctx.exception)
+        self.assertIn("bin/omnivoice/shared", message)
+        self.assertIn("unvollständig", message)
 
 
 if __name__ == "__main__":

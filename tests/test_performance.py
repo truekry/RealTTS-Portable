@@ -35,7 +35,15 @@ def _write_omnivoice_tree(root: Path, *, manifest: bool = True) -> dict:
     fast_dir = root / "bin" / "omnivoice" / "runtime"
     support_dir.mkdir(parents=True, exist_ok=True)
     fast_dir.mkdir(parents=True, exist_ok=True)
-    (support_dir / "ggml-base.dll").write_bytes(b"shared-ggml")
+    shared_data = {
+        name: b"shared-" + name.encode("ascii")
+        for name in generation.OMNIVOICE_FAST_SHARED_FILES
+    }
+    for name, data in shared_data.items():
+        (support_dir / name).write_bytes(data)
+    shared_hashes = {
+        name: hashlib.sha256(data).hexdigest() for name, data in shared_data.items()
+    }
     file_data = {FAST_EXE_CLI: b"fast-cli", FAST_EXE_SERVER: b"fast-server"}
     file_data.update({name: b"vc-runtime-" + name.encode("ascii") for name in FAST_DLLS})
     for name, data in file_data.items():
@@ -55,6 +63,7 @@ def _write_omnivoice_tree(root: Path, *, manifest: bool = True) -> dict:
         "binary": fast_dir / FAST_EXE_CLI,
         "server": fast_dir / FAST_EXE_SERVER,
         "fast_hashes": fast_hashes,
+        "shared_hashes": shared_hashes,
         "manifest": manifest_path,
         "manifest_hash": manifest_hash,
         "build": "fixture fast build",
@@ -74,6 +83,9 @@ def _omni_patches(stack: contextlib.ExitStack, info: dict, *, plugin_hash: str) 
     ))
     stack.enter_context(mock.patch.object(
         generation, "OMNIVOICE_FAST_MANIFEST_SHA256", info["manifest_hash"],
+    ))
+    stack.enter_context(mock.patch.object(
+        generation, "OMNIVOICE_FAST_SHARED_SHA256", info["shared_hashes"],
     ))
     stack.enter_context(mock.patch.object(generation, "OMNIVOICE_FAST_BUILD", info["build"]))
     stack.enter_context(mock.patch.object(generation, "OMNIVOICE_CUDA_PLUGIN_SHA256", plugin_hash))
@@ -716,6 +728,10 @@ class GenerationTrustContractTests(unittest.TestCase):
                 with mock.patch.object(generation, "_sha256_file", side_effect=counting_hash):
                     self.assertEqual(generation.verified_omnivoice_cuda(root), plugin.resolve())
                 expected = {(info["fast_dir"] / name).resolve() for name in FAST_FILES}
+                expected.update({
+                    (info["support_dir"] / name).resolve()
+                    for name in generation.OMNIVOICE_FAST_SHARED_FILES
+                })
                 expected.add(info["manifest"].resolve())
                 expected.add(plugin.resolve())
                 self.assertEqual(set(hashed), expected)

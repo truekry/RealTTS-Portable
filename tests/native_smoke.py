@@ -241,8 +241,8 @@ def _seed_sequence(prefix: str, adapter, voice, text: str, gpu: GpuCollector,
         if engine == "omnivoice":
             _check(
                 checks,
-                f"{prefix}: default repeat equal",
-                default1["sha256"] == default2["sha256"],
+                f"{prefix}: default outputs differ (random seed per generation)",
+                default1["sha256"] != default2["sha256"],
                 f"{default1['sha256'][:12]} vs {default2['sha256'][:12]}",
             )
         else:
@@ -377,32 +377,6 @@ def _omnivoice_resident_runner(manager: ModelManager, text: str):
     return run
 
 
-def _omnivoice_cli_runner(manager: ModelManager, text: str):
-    model = manager.get(MODEL_IDS["omnivoice"])
-    def run(gpu: GpuCollector):
-        adapter = create_engine(model)
-        original_start = adapter._start_server
-        adapter._start_server = lambda *args, **kwargs: False  # force CLI path, keep model identity
-        try:
-            adapter.load(ROOT)
-            adapter._start_server = original_start
-            if adapter._server_active or adapter._server_port is not None:
-                raise RuntimeError("OmniVoice-CLI-Pfad wurde nicht isoliert.")
-            voice = _find_german_voice(adapter, "omnivoice")
-            runs, checks = _seed_sequence("omnivoice-cli", adapter, voice, text, gpu, "omnivoice")
-            meta = {
-                "backend": "CLI fallback",
-                "voice": voice.id,
-                "cli_generation": adapter._cli_generation,
-                "backend_status": adapter.backend_status(),
-            }
-            return runs, checks, meta
-        finally:
-            adapter._start_server = original_start
-            adapter.unload()
-    return run
-
-
 def _print_human(report: dict) -> None:
     print("RealTTS native smoke (unpaced sink, no audio files written)")
     print(f"text: {report['text']}")
@@ -492,9 +466,6 @@ def main(argv: list[str] | None = None) -> int:
         sections.append(_run_section(
             "omnivoice-resident", _omnivoice_resident_runner(manager, args.text), gpu
         ))
-        sections.append(_run_section(
-            "omnivoice-cli", _omnivoice_cli_runner(manager, args.text), gpu
-        ))
     finally:
         gpu.stop()
 
@@ -506,20 +477,6 @@ def main(argv: list[str] | None = None) -> int:
         settings_before == settings_after,
         "unchanged" if settings_before == settings_after else "changed during smoke run",
     )
-    by_name = {section["name"]: section for section in sections}
-    resident = by_name.get("omnivoice-resident", {}).get("runs") or []
-    cli = by_name.get("omnivoice-cli", {}).get("runs") or []
-    if resident and cli:
-        for index, label in ((0, "default"), (1, "seed0")):
-            if index < len(resident) and index < len(cli):
-                same = resident[index]["sha256"] == cli[index]["sha256"]
-                _check(
-                    summary_checks,
-                    f"omnivoice resident vs cli {label} hash",
-                    True,
-                    f"equal={same} ({resident[index]['sha256'][:12]} vs {cli[index]['sha256'][:12]})",
-                    required=False,
-                )
 
     all_checks = [check for section in sections for check in section["checks"]] + summary_checks
     failed_required = [c for c in all_checks if c["required"] and not c["passed"]]

@@ -68,6 +68,21 @@ class QwenLoadCancelTests(unittest.TestCase):
         self.assertIn("abgebrochen", str(ctx.exception).lower())
         self.assertIsNone(adapter._engine)
 
+    def test_missing_nvidia_gpu_raises_static_hint_without_details(self) -> None:
+        from core.hardware import NVIDIA_REQUIRED_MESSAGE, GpuInfo
+
+        adapter = QwenAdapter(_MODEL_WITH_FILES)
+        private = "PRIVATE-GPU-DETAIL D:\\secret\\token"
+        gpu = GpuInfo(False, error=private)
+        with mock.patch("core.hardware.detect_gpu", return_value=gpu):
+            with self.assertRaises(EngineError) as ctx:
+                adapter.load(ROOT)
+        text = str(ctx.exception)
+        self.assertEqual(text, NVIDIA_REQUIRED_MESSAGE)
+        self.assertIn("NVIDIA", text)
+        self.assertIn("Piper", text)
+        self.assertNotIn(private, text)
+
     def test_cancel_after_native_construction_shuts_down_engine(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-test-") as temp:
             root = Path(temp)

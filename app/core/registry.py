@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import Callable
@@ -31,6 +32,19 @@ def validate_speed(speed, *, error_cls: type[Exception],
     return round(max(MIN_SPEED, min(MAX_SPEED, value)), 2)
 
 
+def safe_speed(speed, *, default: float = 1.0) -> float:
+    """Clamp a stored speed; non-numeric/boolean/non-finite values use the default."""
+    if isinstance(speed, bool):
+        return default
+    try:
+        value = float(speed)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value):
+        return default
+    return round(max(MIN_SPEED, min(MAX_SPEED, value)), 2)
+
+
 def load_entries(path: Path, key: str, *, error_cls: type[Exception], accept: Callable[[dict], bool],
                  label: str) -> list[dict]:
     """Load entries; return [] only when the file does not exist yet."""
@@ -38,7 +52,7 @@ def load_entries(path: Path, key: str, *, error_cls: type[Exception], accept: Ca
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return []
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise error_cls(f"{label} konnte nicht gelesen werden: {exc}") from exc
     try:
         raw = json.loads(text)

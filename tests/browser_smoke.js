@@ -177,8 +177,22 @@ function zeroRunStats(pcm) {
   return { frames, runs, maxRun: runs.length ? Math.max(...runs) : 0 };
 }
 
-function instrumentationSource() {
+function instrumentationSource(token = "") {
   return `(() => {
+  const SMOKE_TOKEN = ${JSON.stringify(String(token || ""))};
+  const redactUrl = (raw) => String(raw || "").replace(/([?&]token=)[^&#]*/gi, "$1REDACTED");
+  const mediaInfo = (raw) => {
+    const out = { src: redactUrl(raw), path: "", id: "", download: "", hasToken: false, tokenMatch: false };
+    try {
+      const parsed = new URL(String(raw || ""), location.href);
+      out.path = parsed.pathname;
+      out.id = parsed.searchParams.get("id") || "";
+      out.download = parsed.searchParams.get("download") || "";
+      out.hasToken = parsed.searchParams.has("token");
+      out.tokenMatch = !!SMOKE_TOKEN && parsed.searchParams.get("token") === SMOKE_TOKEN;
+    } catch (_) {}
+    return out;
+  };
   const rec = {
     errors: [], samples: [], buffers: [], contexts: [], transitions: [], apiLog: [],
     target: null, pauseInputs: {}, startedAt: performance.now(), maxSamples: 8000
@@ -273,10 +287,11 @@ function instrumentationSource() {
       const origPlay = proto.play;
       const wrapped = function () {
         try {
-          const src = this.currentSrc || this.src || '';
+          const rawSrc = this.currentSrc || this.src || '';
+          const src = redactUrl(rawSrc);
           if (!this.__smokeMediaHooked) {
             this.__smokeMediaHooked = true;
-            const label = () => this.currentSrc || this.src || '';
+            const label = () => redactUrl(this.currentSrc || this.src || '');
             let lastDuration = null;
             let lastCurrentTime = 0;
             const updateTiming = () => {
@@ -304,14 +319,14 @@ function instrumentationSource() {
               media.events.push({ type: 'error', src: label(), t: performance.now(), code: err ? err.code : 0, message: err ? (err.message || '') : '' });
             });
           }
-          media.plays.push({ src, t: performance.now(), isBlob: /^blob:/.test(src), tag: this.tagName || '', playbackRate: Number(this.playbackRate) });
+          media.plays.push({ ...mediaInfo(rawSrc), t: performance.now(), isBlob: /^blob:/.test(rawSrc), tag: this.tagName || '', playbackRate: Number(this.playbackRate) });
         } catch (e) { rec.errors.push('media play hook: ' + e); }
         const out = origPlay.apply(this, arguments);
         if (out && typeof out.catch === 'function') {
           return out.catch((err) => {
             try {
               media.events.push({
-                type: 'play-rejected', src: this.currentSrc || this.src || '', t: performance.now(),
+                type: 'play-rejected', src: redactUrl(this.currentSrc || this.src || ''), t: performance.now(),
                 name: err && err.name || '', message: err && err.message || String(err),
               });
             } catch (_) {}
@@ -336,9 +351,9 @@ function instrumentationSource() {
       armed: false, path: '', method: 'POST', held: false, response: null,
       resolveHeld: null, resolved: false, status: 0
     };
-    const INTERESTING_POST = ['/api/speak', '/api/prepare', '/api/replay', '/api/stop',
-      '/api/chapter-compatible', '/api/cancel-chapter', '/api/delete-chapter', '/api/models/delete',
-      '/api/models/activate', '/api/models/verify'];
+    const INTERESTING_POST = ['/api/speak', '/api/prepare', '/api/stop',
+      '/api/pronunciation/add', '/api/pronunciation/delete', '/api/pronunciation/import', '/api/pronunciation/export',
+      '/api/models/delete', '/api/models/activate', '/api/models/verify'];
     function headerValue(headers, name) {
       if (!headers) return '';
       try {
@@ -378,11 +393,12 @@ function instrumentationSource() {
       try { const parsed = new URL(url, location.href); pathname = parsed.pathname; search = parsed.search; } catch (_) {}
       const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
       const interesting = (method === 'POST' && INTERESTING_POST.includes(pathname))
-        || (method === 'GET' && (pathname === '/api/chapters' || pathname === '/api/files' || pathname === '/api/files/audio'));
+        || (method === 'GET' && (pathname === '/api/chapters' || pathname === '/api/files' || pathname === '/api/files/audio'
+          || pathname === '/api/pronunciation'));
       let logEntry = null;
       if (interesting) {
         logEntry = {
-          t: Math.round(performance.now()), method, path: pathname, search,
+          t: Math.round(performance.now()), method, path: pathname, search: redactUrl(search),
           body: parseBody(init && init.body),
           session: headerValue(init && init.headers, 'X-Chapter-Session'),
           token: !!headerValue(init && init.headers, 'X-App-Token'),
@@ -738,7 +754,7 @@ async function main() {
     await cdp.send("Runtime.enable", {}, sessionId);
     await cdp.send("Log.enable", {}, sessionId);
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false }, sessionId);
-    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: instrumentationSource() }, sessionId);
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: instrumentationSource(TOKEN) }, sessionId);
 
     const evalIn = async (sid, expression) => {
       const res = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sid);
@@ -845,7 +861,7 @@ async function main() {
       await cdp.send("Runtime.enable", {}, sid);
       await cdp.send("Log.enable", {}, sid);
       await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false }, sid);
-      await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: instrumentationSource() }, sid);
+      await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: instrumentationSource(TOKEN) }, sid);
       await cdp.send("Page.navigate", { url: BASE + "/" }, sid);
       await pollUntil(
         () => evalIn(sid, pageReadyProbe),
@@ -967,14 +983,21 @@ async function main() {
             if (typeof rg.resolveHeld === 'function') { try { rg.resolveHeld(); } catch (_) {} }
             rg.armed = false; rg.held = false; rg.resolveHeld = null;
           }
+          const banner = document.getElementById('errorBanner');
+          if (banner && !banner.hidden) {
+            const dismiss = document.getElementById('dismissError');
+            if (dismiss) dismiss.click();
+          }
           return true;
         })()`).catch(() => {});
+        await pollUntil(() => readInfo(), (i) => i.errorText === "", 3000, "reset: local error dismissed").catch(() => {});
         const st = await apiState();
         if (st.state !== "idle") {
           await apiPost("/api/stop", {});
         }
         await pollUntil(async () => ({ info: await readInfo(), state: await apiState() }),
-          (v) => v.state.state === "idle" && v.info.audio === "idle" && v.info.stopDisabled === true,
+          (v) => v.state.state === "idle" && v.info.audio === "idle" && v.info.stopDisabled === true
+            && v.info.errorText === "",
           6000, "reset to idle");
       } catch (err) {
         console.log("[browser-smoke] reset warning: " + ((err && err.message) || err));
@@ -1202,7 +1225,8 @@ async function main() {
     const waitFileAudioFinished = async (mark, timeout = 20000) => {
       const started = await pollUntil(
         async () => ({ media: await mediaSince(mark), info: await readInfo() }),
-        (v) => v.media.plays.some((p) => p.isBlob) || v.media.events.some((e) => e.type === "error" || e.type === "play-rejected")
+        (v) => v.media.plays.some((p) => p.path === "/api/files/audio" && p.id && p.hasToken)
+          || v.media.events.some((e) => e.type === "error" || e.type === "play-rejected")
           || v.info.errorText !== "",
         8000, "file audio play start",
       );
@@ -1214,6 +1238,17 @@ async function main() {
         (v) => v.media.events.some((e) => e.type === "ended") && v.info.errorText === "",
         timeout, "file audio ended",
       );
+    };
+
+    const expectNativeFilePlay = (plays, fileId, label = "file playback") => {
+      const play = plays.find((p) => p.path === "/api/files/audio");
+      expect(play, `${label} did not use a direct /api/files/audio media URL: ` + JSON.stringify(plays));
+      expect(play.isBlob === false, `${label} used a blob URL instead of /api/files/audio: ` + JSON.stringify(play));
+      expect(play.id === String(fileId), `${label} media URL file id wrong: ` + JSON.stringify(play));
+      expect(play.hasToken === true && play.tokenMatch === true,
+        `${label} media URL token query missing or wrong: ` + JSON.stringify({ path: play.path, id: play.id, hasToken: play.hasToken, tokenMatch: play.tokenMatch }));
+      expect(play.download === "", `${label} play URL must not request download=1: ` + JSON.stringify(play));
+      return play;
     };
 
     const fetchGateState = async () => await evalPage(`(() => {
@@ -1317,6 +1352,7 @@ async function main() {
           librarySummary: !!read.querySelector('#librarySummary'),
           activeSelect: !!read.querySelector('#activeModelSelect'),
           tabOrder: Array.from(document.querySelectorAll('.tab-bar .tab-btn')).map((b) => b.id),
+          tabLabels: Object.fromEntries(Array.from(document.querySelectorAll('.tab-bar .tab-btn')).map((b) => [b.id, (b.textContent || '').replace(/\\s+/g, ' ').trim()])),
           readLabel: btnText('tabBtnRead'),
           modelsLabel: btnText('tabBtnModels'),
           modelsPanel: !!document.getElementById('tab-models'),
@@ -1325,7 +1361,17 @@ async function main() {
       expect(!readCheck.sidebar && !readCheck.modelList && !readCheck.modelSearch && !readCheck.librarySummary,
         "Read tab still contains model library: " + JSON.stringify(readCheck));
       expect(readCheck.activeSelect && readCheck.modelsPanel, "activeModelSelect/#tab-models missing");
-      expectEqual(readCheck.tabOrder.slice(0, 3), ["tabBtnRead", "tabBtnModels", "tabBtnVoices"], "tab order");
+      expectEqual(readCheck.tabOrder,
+        ["tabBtnRead", "tabBtnModels", "tabBtnVoices", "tabBtnPronunciation", "tabBtnFiles", "tabBtnSettings"],
+        "six main tabs order");
+      expectEqual(readCheck.tabLabels, {
+        tabBtnRead: "Read",
+        tabBtnModels: "Model Library",
+        tabBtnVoices: "Clone & Design",
+        tabBtnPronunciation: "Pronunciation Dictionary",
+        tabBtnFiles: "Files",
+        tabBtnSettings: "Settings",
+      }, "six main tab labels");
       expect(readCheck.readLabel === "Read" && readCheck.modelsLabel === "Model Library",
         "tab labels wrong: " + JSON.stringify({ read: readCheck.readLabel, models: readCheck.modelsLabel }));
 
@@ -1431,6 +1477,110 @@ async function main() {
         await pollUntil(() => readInfo(), (i) => i.errorText === "", 3000, "error banner dismissed after verify");
       }
       return { detail: `tabs=${readCheck.tabOrder.slice(0, 3).join(",")}; chips=${chips.map((c) => c.text).join("/")}; cpu=fake; gpu=empty; infoDialog=size/languages/features/license; verifyNote="${verified.ui.note.slice(0, 60)}"; repair=${verified.ui.repairHidden ? "hidden" : "visible"}` };
+    });
+
+    // ---- Clone & Design tab (non-cloning fake model) ----------------------------------
+    await runScenario("clone_design_tab_ui", "Clone & Design tab renders clone/design sections with capability note for fake model", async () => {
+      await ensureReadTab();
+      await clickSelector("#tabBtnVoices", { requireEnabled: false });
+      await sleep(180);
+      const ui = await evalPage(`(() => {
+        const panel = document.getElementById('tab-voices');
+        const txt = (id) => { const el = document.getElementById(id); return el ? (el.textContent || '').replace(/\\s+/g, ' ').trim() : ''; };
+        const inputs = Array.from(document.querySelectorAll('#cloneForm input'));
+        return {
+          visible: !!(panel && !panel.hidden),
+          cloneHeading: (document.querySelector('#cloneField h2') || {}).textContent || '',
+          designHeading: (document.querySelector('#designStudio h2') || {}).textContent || '',
+          cloneNote: txt('cloneNote'),
+          cloneList: txt('cloneList'),
+          uploadDisabled: !!document.getElementById('cloneUploadBtn').disabled,
+          importDisabled: !!document.getElementById('cloneImportBtn').disabled,
+          inputsDisabled: inputs.length >= 3 && inputs.every((el) => el.disabled),
+          omniHidden: !!document.getElementById('omniBuilder').hidden,
+          proseHidden: !!document.getElementById('designProse').hidden,
+          profilesHidden: !!document.getElementById('savedProfiles').hidden,
+          designNote: txt('designModelNote'),
+          errors: window.__smoke.errors.slice(),
+        };
+      })()`);
+      expect(ui.visible, "Clone & Design panel not visible: " + JSON.stringify(ui));
+      expect(/Voice cloning/.test(ui.cloneHeading) && /Voice design/.test(ui.designHeading),
+        "Clone & Design headings missing: " + JSON.stringify(ui));
+      expect(/voice-cloning model/i.test(ui.cloneNote), "clone capability note missing: " + JSON.stringify(ui.cloneNote));
+      expect(/No reference voice yet/.test(ui.cloneList), "clone empty state missing: " + JSON.stringify(ui.cloneList));
+      expect(ui.uploadDisabled && ui.importDisabled && ui.inputsDisabled,
+        "clone controls must be disabled for non-cloning model: " + JSON.stringify(ui));
+      expect(ui.omniHidden && ui.proseHidden && ui.profilesHidden,
+        "voice design builders must stay hidden for non-design model: " + JSON.stringify(ui));
+      expect(/OmniVoice|VoiceDesign/.test(ui.designNote), "voice design capability note missing: " + JSON.stringify(ui.designNote));
+      expect(ui.errors.length === 0, "page errors on Clone & Design tab: " + JSON.stringify(ui.errors));
+      return { detail: `headings="Voice cloning"/"Voice design"; cloneNote="${ui.cloneNote.slice(0, 48)}"; cloneControls=disabled; designBuilders=hidden; designNote="${ui.designNote.slice(0, 52)}"` };
+    });
+
+    // ---- Pronunciation Dictionary: lazy load + add + delete -----------------------------
+    await runScenario("pronunciation_dictionary_lazy", "Pronunciation Dictionary loads lazily on tab open and adds/deletes entries", async () => {
+      await ensureReadTab();
+      const before = await apiState();
+      expect(!Object.prototype.hasOwnProperty.call(before, "pronunciation"),
+        "state snapshot must not embed the pronunciation dictionary: " + Object.keys(before).join(","));
+      const mark = await marks();
+      await clickSelector("#tabBtnPronunciation", { requireEnabled: false });
+      const loaded = await pollUntil(() => evalPage(`(() => {
+        const list = document.getElementById('pronList');
+        const imp = document.getElementById('pronImportBtn');
+        return { text: list ? (list.textContent || '') : '', importDisabled: imp ? !!imp.disabled : null };
+      })()`), (v) => /No pronunciation entries yet\./.test(v.text) && v.importDisabled === false,
+        6000, "pronunciation lazy load");
+      let calls = await apiSince(mark);
+      const lazyGet = calls.find((c) => c.path === "/api/pronunciation" && c.method === "GET");
+      expect(lazyGet && lazyGet.token, "lazy GET /api/pronunciation missing token header: " + JSON.stringify(calls.map((c) => [c.method, c.path, c.token])));
+
+      await evalPage(`(() => {
+        const set = (id, value) => {
+          const el = document.getElementById(id);
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setter.call(el, String(value));
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+        set('pronWord', 'SQL');
+        set('pronReplacement', 'Sequel');
+        const c = document.getElementById('pronCase');
+        c.checked = true;
+        c.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`);
+      await clickSelector("#pronAddBtn", { requireEnabled: true });
+      await pollUntil(async () => ({
+        ui: await evalPage(`(() => {
+          const item = document.querySelector('#pronList .pron-item');
+          return { text: item ? (item.textContent || '') : '', hint: (document.getElementById('pronHint') || {}).textContent || '' };
+        })()`),
+        calls: await apiSince(mark),
+      }), (v) => /SQL/.test(v.ui.text) && /Sequel/.test(v.ui.text)
+        && v.calls.some((c) => c.path === "/api/pronunciation/add" && c.method === "POST" && c.token),
+        6000, "pronunciation entry added");
+      await sleep(120);
+      const addedText = (await evalPage("(document.querySelector('#pronList .pron-item') || {}).textContent || ''")).replace(/\s+/g, " ").trim();
+      expect(/SQL/.test(addedText) && /Sequel/.test(addedText), "added pronunciation entry missing: " + JSON.stringify(addedText));
+
+      await evalPage("(() => { window.__smokeConfirmText = ''; window.__smokeOrigConfirm = window.confirm; window.confirm = (msg) => { window.__smokeConfirmText = String(msg || ''); return true; }; return true; })()");
+      try {
+        await clickSelector("#pronList .pron-item button[title=\"Delete entry\"]", { requireEnabled: true });
+        await pollUntil(async () => ({
+          text: await evalPage("(document.getElementById('pronList') || {}).textContent || ''"),
+          calls: await apiSince(mark),
+        }), (v) => /No pronunciation entries yet\./.test(v.text)
+          && v.calls.some((c) => c.path === "/api/pronunciation/delete" && c.method === "POST" && c.token),
+          6000, "pronunciation entry deleted");
+      } finally {
+        const confirmText = await evalPage("(() => { const t = window.__smokeConfirmText || ''; if (window.__smokeOrigConfirm) { window.confirm = window.__smokeOrigConfirm; delete window.__smokeOrigConfirm; } delete window.__smokeConfirmText; return t; })()");
+        expect(/SQL/.test(confirmText), "pronunciation delete confirm missing word: " + JSON.stringify(confirmText));
+      }
+      calls = await apiSince(mark);
+      expect(!calls.some((c) => c.path === "/api/pronunciation" && c.method === "POST"), "unexpected POST /api/pronunciation");
+      return { detail: `snapshotHasPronunciation=false; lazyGetToken=true; added="SQL -> Sequel"; deleted=true; dictionaryCalls=${calls.filter((c) => c.path.startsWith("/api/pronunciation")).length}` };
     });
 
     // ---- Play "Echo. Echo." -----------------------------------------------------------
@@ -1624,8 +1774,8 @@ async function main() {
       expect(prepCalls.some((c) => c.path === "/api/files" && c.method === "GET" && c.token),
         "prepare did not refresh /api/files with token header: " + JSON.stringify(prepCalls.map((c) => c.path)));
       expect(/Kapitel eins/.test(prep.file.title || ""), "prepared file title missing text: " + JSON.stringify(prep.file.title));
-      expect(/^\d{4}_\d{2}_\d{2}_\d{4}\.wav$/.test(prep.file.filename || ""),
-        "prepared file filename does not match YYYY_MM_DD_SSSS.wav: " + JSON.stringify(prep.file.filename));
+      expect(/^\d{4}_\d{2}_\d{2}_\d{4,}(?:-\d+)?\.wav$/.test(prep.file.filename || ""),
+        "prepared file filename does not match YYYY_MM_DD_<seed>.wav: " + JSON.stringify(prep.file.filename));
       const replayEngineMark = engineMark();
       const mediaStart = await mediaMark();
       await playFileViaFilesTab(prep.fileId);
@@ -1637,15 +1787,14 @@ async function main() {
       const plays = finished.media.plays;
       const events = finished.media.events;
       const audioGet = (await apiSince(mark)).find((c) => c.path === "/api/files/audio");
-      expect(plays.some((p) => p.isBlob), "file play did not use a blob URL: " + JSON.stringify(plays));
-      expect(events.some((e) => e.type === "ended"), "file audio did not end: " + JSON.stringify(events));
+      expectNativeFilePlay(plays, prep.fileId, "prepare_replay");
+      expect(events.some((e) => e.type === "playing") && events.some((e) => e.type === "ended"),
+        "file audio did not play/end: " + JSON.stringify(events));
       expect(!events.some((e) => e.type === "error" || e.type === "play-rejected"), "file audio error events: " + JSON.stringify(events));
       expect(finished.info.errorText === "", "file playback showed error banner: " + JSON.stringify(finished.info.errorText));
-      expect(audioGet && /[?&]id=/.test(audioGet.search || "") && !/token/i.test(audioGet.search || ""),
-        "file audio request wrong: " + JSON.stringify(audioGet));
+      expect(!audioGet, "file playback used fetch instead of direct media URL: " + JSON.stringify(audioGet));
       expect(replayTexts.length === 0, "file playback called the engine: " + JSON.stringify(replayTexts));
-      expect(finished.media.revokedUrls.some((r) => r.url === plays[0].src), "file object URL was not revoked after playback");
-      return { detail: `preparedFile=${prep.fileId}; prepareSegments=${JSON.stringify(prepTexts)}; filePlayEngineCalls=0; mediaPlays=${plays.length}; mediaEnded=true; blobRevoked=true; errorBanner=none` };
+      return { detail: `preparedFile=${prep.fileId}; prepareSegments=${JSON.stringify(prepTexts)}; filePlayEngineCalls=0; mediaPlays=${plays.length}; directMediaUrl=true; mediaEnded=true; errorBanner=none` };
     });
 
     // ---- Configured reading pauses (live) ----------------------------------------------
@@ -1695,13 +1844,14 @@ async function main() {
       const replayLoads = replayEvents.filter((e) => e.type === "load").length;
       const calls = await apiSince(mark);
       const ended = finished.media.events.find((e) => e.type === "ended") || {};
+      expectNativeFilePlay(finished.media.plays, prep.fileId, "replay_changed_pauses");
       expect(replayTexts.length === 0 && replayLoads === 0, `file playback touched engine: synthesize=${JSON.stringify(replayTexts)} loads=${replayLoads}`);
       expect(!finished.media.events.some((e) => e.type === "error" || e.type === "play-rejected"), "file audio error events: " + JSON.stringify(finished.media.events));
       expect(finished.info.errorText === "", "changed-pauses file playback error banner: " + JSON.stringify(finished.info.errorText));
       expect(!calls.some((c) => c.path === "/api/replay"), "file playback called /api/replay");
       expect(Number.isFinite(Number(ended.duration)) && Math.abs(Number(ended.duration) - 2.4) < 0.15,
         `file audio duration=${ended.duration}, expected ~2.4 s from two stored segments`);
-      return { detail: `preparedFile=${prep.fileId}; prepareSegments=${JSON.stringify(prep.prepareTexts)}; filePlayEngineCalls=0; audioDuration=${Number(ended.duration).toFixed(2)}s; errorBanner=none` };
+      return { detail: `preparedFile=${prep.fileId}; prepareSegments=${JSON.stringify(prep.prepareTexts)}; filePlayEngineCalls=0; directMediaUrl=true; audioDuration=${Number(ended.duration).toFixed(2)}s; errorBanner=none` };
     });
 
     // ---- Cross-feature: Prepare with speed 2.0 + paragraph pause ----------------------
@@ -1731,6 +1881,7 @@ async function main() {
       const replayEvents = eventsSince(replayEngineMark);
       const replayTexts = replayEvents.filter((e) => e.type === "synthesize").map((e) => e.text);
       const replayLoads = replayEvents.filter((e) => e.type === "load").length;
+      expectNativeFilePlay(finished.media.plays, prep.fileId, "prepare_speed_pauses_file");
       expect(replayTexts.length === 0 && replayLoads === 0,
         `file playback touched engine: synthesize=${JSON.stringify(replayTexts)} loads=${replayLoads}`);
       expect(!finished.media.events.some((e) => e.type === "error" || e.type === "play-rejected"),
@@ -1743,7 +1894,7 @@ async function main() {
         "Files player changed playbackRate: " + JSON.stringify(finished.media.plays));
       await setSpeed(1.0);
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
-      return { detail: `preparedFile=${prep.fileId}; speed=2.0; paragraph=200ms; wavDuration=${wavDuration.toFixed(2)}s; pauseRuns=${JSON.stringify(stats.runs)}; filePlayEngineCalls=0; playbackRate=1; errorBanner=none` };
+      return { detail: `preparedFile=${prep.fileId}; speed=2.0; paragraph=200ms; wavDuration=${wavDuration.toFixed(2)}s; pauseRuns=${JSON.stringify(stats.runs)}; filePlayEngineCalls=0; directMediaUrl=true; playbackRate=1; errorBanner=none` };
     });
 
     // ---- Cross-feature: Play from second sentence after emoji synthesizes fresh suffix --
@@ -1823,14 +1974,15 @@ async function main() {
       const replayLoads = replayEvents.filter((e) => e.type === "load").length;
       const editorAfterFile = await evalPage("document.getElementById('textInput').value");
       expect(replayTexts.length === 0 && replayLoads === 0, `prepared file playback touched engine: synthesize=${JSON.stringify(replayTexts)} loads=${replayLoads}`);
-      expect(finished.media.plays.some((p) => p.isBlob) && finished.media.events.some((e) => e.type === "ended"),
+      expectNativeFilePlay(finished.media.plays, prep.fileId, "start_mid_sentence_fresh");
+      expect(finished.media.events.some((e) => e.type === "ended"),
         "prepared file did not play and end: " + JSON.stringify(finished.media));
       expect(!finished.media.events.some((e) => e.type === "error" || e.type === "play-rejected"),
         "prepared file audio errors: " + JSON.stringify(finished.media.events));
       expect(finished.info.errorText === "", "prepared file playback error banner: " + JSON.stringify(finished.info.errorText));
       expect(editorAfterFile === text, "editor text changed during file playback: " + JSON.stringify(editorAfterFile));
       expect(finished.info.hl === null, "unexpected editor highlight during file playback: " + JSON.stringify(finished.info.hl));
-      return { detail: `preparedFile=${prep.fileId}; freshSuffix=${JSON.stringify(freshTexts)} highlights=${freshEps.map((e) => `${e.start}-${e.end}`).join(" -> ")} audio=${audio.nonzeroSeconds.toFixed(2)}s; filePlayEngineCalls=0 mediaEnded=true errorBanner=none` };
+      return { detail: `preparedFile=${prep.fileId}; freshSuffix=${JSON.stringify(freshTexts)} highlights=${freshEps.map((e) => `${e.start}-${e.end}`).join(" -> ")} audio=${audio.nonzeroSeconds.toFixed(2)}s; filePlayEngineCalls=0 directMediaUrl=true mediaEnded=true errorBanner=none` };
     });
 
     // ---- Cross-feature: Stop + immediate restart with delayed old audio/next ----------
@@ -1986,41 +2138,47 @@ async function main() {
       return { detail: `oldRequest=${oldSpeak.body.request_id}; stopScoped=${stopOld.body.request_id === oldSpeak.body.request_id}; staleStopNoop=${JSON.stringify(staleStop.payload)}; restartedSegments=${JSON.stringify(texts)}; audio=${audio.nonzeroSeconds.toFixed(2)}s; highlights=${episodes.map((e) => `${e.start}-${e.end}`).join(" -> ")}` };
     });
 
-    // ---- Regression 11/20: leaving Files tab before delayed audio fetch --------------
-    await runScenario("stale_replay_stop", "Leaving Files tab before a delayed audio fetch ignores the stale file playback", async () => {
+    // ---- Regression 11/20: leaving Files tab before delayed stop / audio start ------
+    await runScenario("stale_replay_stop", "Leaving Files tab before a delayed stop request ignores the stale file playback", async () => {
       await ensureReadTab();
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       const text = "Replay alt. Replay zwei.";
       await setEditorText(text, 0, 0);
       await waitSpeakEnabled();
       const prep = await prepareChapterViaButton();
+      await setEditorText(text, 0, 0);
+      await waitSpeakEnabled();
+      await clickSelector(SELECTORS.speakBtn, { requireEnabled: true });
+      await pollUntil(async () => {
+        const info = await readInfo();
+        return { audio: info.audio, hl: info.hl, errorText: info.errorText };
+      }, (v) => v.audio === "playing" && v.hl !== null && v.errorText === "", 8000, "read playback active before Files play");
       await clickSelector("#tabBtnFiles", { requireEnabled: false });
       await waitFilesRow(prep.fileId);
       await sleep(100);
-      const mediaStart = await mediaMark();
       const mark = await marks();
-      expect(await holdResponse("/api/files/audio", "GET"), "audio response hold unavailable");
+      const mediaStart = await mediaMark();
+      expect(await holdResponse("/api/stop", "POST"), "stop response hold unavailable");
       await clickFileAction(prep.fileId, "play");
       await pollUntil(async () => ({ gate: await responseGateState(), calls: await apiSince(mark) }),
-        (v) => v.gate.held && v.gate.status >= 200, 8000, "delayed file audio response held");
+        (v) => v.gate.held && v.gate.status >= 200
+          && v.calls.some((c) => c.path === "/api/stop" && c.method === "POST"), 8000, "delayed file-play stop response held");
       const calls = await apiSince(mark);
-      const audioGet = calls.find((c) => c.path === "/api/files/audio");
-      expect(audioGet && audioGet.method === "GET" && audioGet.token
-        && new RegExp("[?&]id=" + encodeURIComponent(prep.fileId) + "(?:&|$)").test(audioGet.search || "")
-        && !/token/i.test(audioGet.search || "") && !/download=1/.test(audioGet.search || ""),
-        "file audio request invalid: " + JSON.stringify(audioGet));
+      expect(!calls.some((c) => c.path === "/api/files/audio"),
+        "file playback used fetch for audio instead of direct media URL: " + JSON.stringify(calls));
       await clickSelector("#tabBtnRead", { requireEnabled: false });
       await sleep(120);
       const releaseMark = await mediaMark();
-      expect(await releaseResponseHold(), "could not release held file audio response");
+      expect(await releaseResponseHold(), "could not release held stop response");
       await sleep(650);
-      const mediaAfter = await mediaSince(releaseMark);
+      const mediaAfter = await mediaSince(mediaStart);
+      const mediaReleased = await mediaSince(releaseMark);
       const infoAfter = await pollUntil(async () => ({ info: await readInfo(), state: await apiState() }),
-        (v) => v.state.state === "idle" && v.info.errorText === "", 3000, "idle after stale file audio");
-      expect(mediaAfter.plays.length === 0, "stale file audio started playback after leaving Files tab: " + JSON.stringify(mediaAfter.plays));
-      expect(mediaAfter.blobUrls.length === 0, "stale file audio created an object URL after leaving Files tab: " + JSON.stringify(mediaAfter.blobUrls));
-      expect(infoAfter.info.errorText === "", "stale file audio showed error banner: " + JSON.stringify(infoAfter.info.errorText));
-      return { detail: `file=${prep.fileId}; audioGetSearch="${audioGet.search}"; staleFileResponseIgnored=true; mediaPlaysAfterLeave=0; blobUrlsAfterLeave=0` };
+        (v) => v.state.state === "idle" && v.info.errorText === "", 4000, "idle after stale file playback");
+      expect(mediaAfter.plays.length === 0 && mediaReleased.plays.length === 0,
+        "stale file playback created/played audio after leaving Files tab: " + JSON.stringify({ mediaAfter: mediaAfter.plays, mediaReleased: mediaReleased.plays }));
+      expect(infoAfter.info.errorText === "", "stale file playback showed error banner: " + JSON.stringify(infoAfter.info.errorText));
+      return { detail: `file=${prep.fileId}; delayedStopHeld=true; leftFilesTab=true; mediaPlaysAfterLeave=0; errorBanner=none` };
     });
 
     // ---- Regression 11/12: unrelated tab pagehide + manual global stop ------------------
@@ -2194,7 +2352,7 @@ async function main() {
         () => evalPage(`Array.from(document.querySelectorAll('#fileList .file-item')).map((el) => ({ id: el.dataset.id || '', title: ((el.querySelector('.file-title') || {}).textContent || '') }))`),
         (rows) => rows.length === filesAfter.length
           && rows.map((r) => r.id).sort().join(",") === filesAfter.join(",")
-          && rows.every((r) => /^\d{4}_\d{2}_\d{2}_\d{4}\.wav$/.test(r.title)),
+          && rows.every((r) => /^\d{4}_\d{2}_\d{2}_\d{4,}(?:-\d+)?\.wav$/.test(r.title)),
         5000, "files tab after reload excludes cancelled prepare");
       expect(reloadMs < 5000, `reload during prepare took ${reloadMs} ms; orphan prepare not cancelled promptly`);
       return { detail: `heartbeatPrepare=${prepareCall.body.request_id}; heartbeatChaptersGETs=${heartbeatChapters}; reloadCancel=${cancelCall.body.request_id}; reloadIdleMs=${reloadMs}; filesAfterReload=${filesAfter.length} (no cancelled file); uiFiles=${uiFiles.length}` };
@@ -2221,12 +2379,13 @@ async function main() {
       expect(!calls.some((c) => c.path === "/api/replay"), "file playback called /api/replay");
       expect(!fileFinished.media.events.some((e) => e.type === "error" || e.type === "play-rejected"),
         "file playback audio errors: " + JSON.stringify(fileFinished.media.events));
-      expect(fileFinished.media.plays.some((p) => p.isBlob) && fileFinished.media.events.some((e) => e.type === "ended"),
-        "file playback did not play/end: " + JSON.stringify(fileFinished.media));
+      expectNativeFilePlay(fileFinished.media.plays, fileId, "prepared_chapter_manual_replay_only");
+      expect(fileFinished.media.events.some((e) => e.type === "ended"),
+        "file playback did not end: " + JSON.stringify(fileFinished.media));
       expect(fileFinished.info.errorText === "", "file playback error banner: " + JSON.stringify(fileFinished.info.errorText));
       expectEqual(synthTextsSince(em), [], "file playback called the engine");
-      expect(!calls.some((c) => c.path === "/api/files/audio" && /download=1/.test(c.search || "")),
-        "file playback requested download=1");
+      expect(!calls.some((c) => c.path === "/api/files/audio"),
+        "file playback used fetch instead of direct media URL: " + JSON.stringify(calls.filter((c) => c.path === "/api/files/audio")));
 
       // Read aloud still synthesizes live instead of replaying a prepared file.
       await ensureReadTab();
@@ -2243,11 +2402,11 @@ async function main() {
       expectEqual(synthTextsSince(em), ["Kompatibel eins.", "Kompatibel zwei."], "live Read aloud segments");
       const audio = audioSummary(await buffersSince(mark.buffers));
       expect(Math.abs(audio.nonzeroSeconds - 2.4) < 0.05, `live Read aloud audio=${audio.nonzeroSeconds.toFixed(3)}, expected ~2.4`);
-      return { detail: `preparedFile=${fileId}; filePlayEngineCalls=0; fileAudioEnded=true; readAloudLiveSegments=2; compatibilityCalls=0` };
+      return { detail: `preparedFile=${fileId}; filePlayEngineCalls=0; directMediaUrl=true; fileAudioEnded=true; readAloudLiveSegments=2; compatibilityCalls=0` };
     });
 
-    // ---- Real Blob WAV playback under CSP ---------------------------------------------
-    await runScenario("files_play_real_wav", "Files tab plays a real prepared WAV blob under CSP without errors", async () => {
+    // ---- Real prepared WAV playback under CSP -----------------------------------------
+    await runScenario("files_play_real_wav", "Files tab plays a real prepared WAV via direct media URL under CSP without errors", async () => {
       await ensureReadTab();
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       const text = "Datei eins. Datei zwei.";
@@ -2264,7 +2423,7 @@ async function main() {
       const events = finished.media.events;
       const audioGet = (await apiSince(mark)).find((c) => c.path === "/api/files/audio");
       const ended = events.find((e) => e.type === "ended") || {};
-      expect(plays.some((p) => p.isBlob), "real WAV did not play via blob URL: " + JSON.stringify(plays));
+      expectNativeFilePlay(plays, prep.fileId, "files_play_real_wav");
       expect(events.some((e) => e.type === "playing") && events.some((e) => e.type === "ended"),
         "real WAV did not emit playing/ended: " + JSON.stringify(events));
       expect(!events.some((e) => e.type === "error" || e.type === "play-rejected"),
@@ -2272,14 +2431,9 @@ async function main() {
       expect(finished.info.errorText === "", "real WAV playback showed error banner: " + JSON.stringify(finished.info.errorText));
       expect(Number.isFinite(Number(ended.duration)) && Number(ended.duration) > 1.0,
         "real WAV duration invalid: " + JSON.stringify(ended));
-      expect(audioGet && audioGet.token && !/token/i.test(audioGet.search || ""),
-        "real WAV fetch missing header token or leaked token into URL: " + JSON.stringify(audioGet));
-      expect(audioGet && new RegExp("[?&]id=" + encodeURIComponent(prep.fileId) + "(?:&|$)").test(audioGet.search || "")
-        && !/download=1/.test(audioGet.search || ""),
-        "real WAV fetch URL wrong: " + JSON.stringify(audioGet));
-      expect(finished.media.revokedUrls.some((r) => r.url === plays[0].src), "real WAV object URL was not revoked after ended");
+      expect(!audioGet, "real WAV playback used fetch instead of direct media URL: " + JSON.stringify(audioGet));
       expectEqual(synthTextsSince(em), [], "real WAV playback called the engine");
-      return { detail: `file=${prep.fileId}; title="${prep.file.title}"; blobPlay=true; playing/ended observed; duration=${Number(ended.duration).toFixed(2)}s; errorBanner=none; blobRevoked=true; search="${audioGet.search}"` };
+      return { detail: `file=${prep.fileId}; title="${prep.file.title}"; directMediaUrl=true; playing/ended observed; duration=${Number(ended.duration).toFixed(2)}s; errorBanner=none` };
     });
 
     // ---- Files tab (mocked API) -------------------------------------------------------
@@ -2294,7 +2448,21 @@ async function main() {
         "legacy playback mode controls still present: " + JSON.stringify(noModeUi));
 
       const mockSetup = await evalPage(`(() => {
-        window.__filesMock = { files: [{ id: 'f1', filename: '2026_01_02_0042.wav', title: 'Mein Kapitel', preview: 'Vorschau text', created_at: '2026-01-02T03:04:05Z', duration_seconds: 12.5, size_bytes: 2048 }], calls: [], confirmText: '' };
+        const SMOKE_TOKEN = ${JSON.stringify(TOKEN)};
+        const mediaRecord = (raw) => {
+          const out = { path: '', id: '', download: '', hasToken: false, tokenMatch: false, isBlob: /^blob:/.test(String(raw || '')), search: '' };
+          try {
+            const parsed = new URL(String(raw || ''), location.href);
+            out.path = parsed.pathname;
+            out.id = parsed.searchParams.get('id') || '';
+            out.download = parsed.searchParams.get('download') || '';
+            out.hasToken = parsed.searchParams.has('token');
+            out.tokenMatch = parsed.searchParams.get('token') === SMOKE_TOKEN;
+            out.search = parsed.search.replace(/([?&]token=)[^&]*/i, '$1REDACTED');
+          } catch (_) {}
+          return out;
+        };
+        window.__filesMock = { files: [{ id: 'f1', filename: '2026_01_02_0042.wav', title: 'Mein Kapitel', preview: 'Vorschau text', created_at: '2026-01-02T03:04:05Z', duration_seconds: 12.5, size_bytes: 2048 }], calls: [], confirmText: '', played: null };
         window.__smokeOrigFilesFetch = window.fetch;
         window.fetch = function (input, init) {
           const raw = typeof input === 'string' ? input : (input && input.url) || '';
@@ -2309,7 +2477,7 @@ async function main() {
           }
           if (url.pathname === '/api/files/audio' && method === 'GET') {
             window.__filesMock.calls.push({ path: url.pathname, search: url.search, token: !!token });
-            return Promise.resolve(new Response(new Blob(['RIFF'], { type: 'audio/wav' }), { status: 200, headers: { 'Content-Type': 'audio/wav' } }));
+            return Promise.resolve(new Response('unexpected fetch', { status: 500 }));
           }
           if (url.pathname === '/api/files/delete' && method === 'POST') {
             let body = null;
@@ -2323,22 +2491,31 @@ async function main() {
         window.__origAudioCtor = window.Audio;
         window.Audio = class {
           constructor(src) {
-            this.src = src;
+            this._src = src || '';
             this.volume = 1;
             this.paused = true;
             this.currentTime = 0;
             this.duration = 12.5;
             this.ended = false;
           }
+          get src() { return this._src; }
+          set src(value) { this._src = String(value || ''); }
           addEventListener() {}
           removeEventListener() {}
-          removeAttribute(name) { if (name === 'src') this.src = ''; }
+          removeAttribute(name) { if (name === 'src') this._src = ''; }
           load() {}
-          play() { this.paused = false; window.__filePlayed = this.src; return Promise.resolve(); }
+          play() { this.paused = false; window.__filesMock.played = mediaRecord(this._src); return Promise.resolve(); }
           pause() { this.paused = true; }
         };
         window.__origAnchorClick = HTMLAnchorElement.prototype.click;
-        HTMLAnchorElement.prototype.click = function () { window.__downloadInfo = { download: this.download, href: this.href }; };
+        HTMLAnchorElement.prototype.click = function () {
+          const rec = mediaRecord(this.href);
+          window.__downloadInfo = {
+            download: this.download, rel: this.rel || '',
+            path: rec.path, id: rec.id, downloadParam: rec.download,
+            hasToken: rec.hasToken, tokenMatch: rec.tokenMatch, isBlob: rec.isBlob, search: rec.search,
+          };
+        };
         window.__origConfirm = window.confirm;
         window.confirm = (msg) => { window.__filesMock.confirmText = String(msg || ''); return true; };
         return true;
@@ -2369,13 +2546,15 @@ async function main() {
         await dispatchClick(await evalPage("window.__smoke.targetRect()"));
       };
       await clickFileButton("Play");
-      await pollUntil(async () => await evalPage("({ played: window.__filePlayed || '', calls: window.__filesMock.calls.slice() })"),
-        (v) => /^blob:/.test(v.played) && v.calls.some((c) => c.path === "/api/files/audio" && /[?&]id=f1(?:&|$)/.test(c.search) && !/download=1/.test(c.search)),
-        4000, "file play fetch + blob");
+      await pollUntil(async () => await evalPage("({ played: window.__filesMock.played || null, calls: window.__filesMock.calls.slice() })"),
+        (v) => v.played && v.played.path === "/api/files/audio" && v.played.id === "f1" && v.played.download === ""
+          && v.played.hasToken && v.played.tokenMatch && !v.played.isBlob && !v.calls.some((c) => c.path === "/api/files/audio"),
+        4000, "file play direct media URL");
       await clickFileButton("Download");
       await pollUntil(async () => await evalPage("({ info: window.__downloadInfo || null, calls: window.__filesMock.calls.slice() })"),
-        (v) => v.info && v.info.download === "2026_01_02_0042.wav" && /^blob:/.test(v.info.href)
-          && v.calls.some((c) => c.path === "/api/files/audio" && /download=1/.test(c.search)), 4000, "file download fetch + anchor");
+        (v) => v.info && v.info.download === "2026_01_02_0042.wav" && v.info.path === "/api/files/audio"
+          && v.info.id === "f1" && v.info.downloadParam === "1" && v.info.hasToken && v.info.tokenMatch && !v.info.isBlob
+          && v.info.rel.includes("noopener") && !v.calls.some((c) => c.path === "/api/files/audio"), 4000, "file download direct anchor URL");
       await clickFileButton("Delete");
       await pollUntil(async () => await evalPage(`({
         empty: (document.querySelector('#fileList') || {}).textContent || '',
@@ -2384,32 +2563,59 @@ async function main() {
       5000, "file delete + reload");
       const fileResult = await evalPage(`(() => {
         const calls = window.__filesMock.calls.slice();
+        const played = window.__filesMock.played || null;
+        const download = window.__downloadInfo || null;
         const info = { calls: calls.length, allToken: calls.every((c) => c.token === true),
-          noTokenInUrl: calls.every((c) => !/token/i.test(c.search || '')),
-          confirmText: window.__filesMock.confirmText, played: /^blob:/.test(window.__filePlayed || ''),
-          download: (window.__downloadInfo || {}).download || '',
+          noTokenInFetchUrl: calls.every((c) => !/token/i.test(c.search || '')),
+          noAudioFetch: calls.every((c) => c.path !== "/api/files/audio"),
+          confirmText: window.__filesMock.confirmText,
+          playedDirect: !!(played && played.path === "/api/files/audio" && played.tokenMatch && !played.isBlob),
+          download: (download || {}).download || '',
+          downloadPath: (download || {}).path || '', downloadId: (download || {}).id || '',
+          downloadParam: (download || {}).downloadParam || '', downloadHasToken: !!((download || {}).hasToken && (download || {}).tokenMatch),
+          downloadBlob: !!((download || {}).isBlob),
           toast: (document.getElementById('toast') || {}).textContent || '' };
         window.fetch = window.__smokeOrigFilesFetch; delete window.__smokeOrigFilesFetch;
         window.Audio = window.__origAudioCtor; delete window.__origAudioCtor;
         HTMLAnchorElement.prototype.click = window.__origAnchorClick; delete window.__origAnchorClick;
         window.confirm = window.__origConfirm; delete window.__origConfirm;
-        delete window.__filesMock; delete window.__filePlayed; delete window.__downloadInfo;
+        delete window.__filesMock; delete window.__downloadInfo;
         return info;
       })()`);
       expect(fileResult.allToken, "files API calls missing X-App-Token header");
-      expect(fileResult.noTokenInUrl, "files API URL contained a token");
+      expect(fileResult.noTokenInFetchUrl, "files fetch URL contained a token");
+      expect(fileResult.noAudioFetch, "files play/download used fetch instead of direct media/anchor URL");
+      expect(fileResult.playedDirect, "files Play did not use a direct /api/files/audio URL with token query: " + JSON.stringify(fileResult));
+      expect(fileResult.download === "2026_01_02_0042.wav" && fileResult.downloadPath === "/api/files/audio"
+        && fileResult.downloadId === "f1" && fileResult.downloadParam === "1"
+        && fileResult.downloadHasToken && !fileResult.downloadBlob,
+        "file download anchor URL/attributes wrong (redacted check): " + JSON.stringify({ ...fileResult, calls: undefined }));
       expect(/2026_01_02_0042\.wav/.test(fileResult.confirmText), "file delete confirmation missing filename: " + JSON.stringify(fileResult.confirmText));
       expect(/deleted/.test(fileResult.toast), "file delete toast missing: " + JSON.stringify(fileResult.toast));
-      return { detail: `modeControls=none; files calls=${fileResult.calls} tokenHeader=${fileResult.allToken}; played=${fileResult.played}; download="${fileResult.download}"; confirm="${fileResult.confirmText}"; toast="${fileResult.toast}"` };
+      return { detail: `modeControls=none; files calls=${fileResult.calls} tokenHeader=${fileResult.allToken}; playedDirect=${fileResult.playedDirect}; downloadDirect=${fileResult.downloadParam === "1" && fileResult.downloadHasToken}; confirm="${fileResult.confirmText}"; toast="${fileResult.toast}"` };
     });
 
     // ---- Files player controls (mocked audio) -----------------------------------------
     await runScenario("files_player_controls_mock", "Files player bar offers seek, pause/resume, stop and volume with mocked audio", async () => {
       await ensureReadTab();
       const setup = await evalPage(`(() => {
+        const SMOKE_TOKEN = ${JSON.stringify(TOKEN)};
+        const mediaRecord = (raw) => {
+          const out = { path: '', id: '', download: '', hasToken: false, tokenMatch: false, isBlob: /^blob:/.test(String(raw || '')), search: '' };
+          try {
+            const parsed = new URL(String(raw || ''), location.href);
+            out.path = parsed.pathname;
+            out.id = parsed.searchParams.get('id') || '';
+            out.download = parsed.searchParams.get('download') || '';
+            out.hasToken = parsed.searchParams.has('token');
+            out.tokenMatch = parsed.searchParams.get('token') === SMOKE_TOKEN;
+            out.search = parsed.search.replace(/([?&]token=)[^&]*/i, '$1REDACTED');
+          } catch (_) {}
+          return out;
+        };
         window.__playerMock = {
           files: [{ id: 'p1', filename: '2026_01_02_0042.wav', title: 'Kapitel', created_at: '2026-01-02T03:04:05Z', duration_seconds: 12.5, size_bytes: 2048 }],
-          plays: 0, pauses: 0, revoked: [], sources: [], current: null,
+          plays: 0, pauses: 0, audioFetches: 0, sources: [], current: null,
         };
         window.__smokeOrigPlayerFetch = window.fetch;
         window.fetch = function (input, init) {
@@ -2421,33 +2627,47 @@ async function main() {
             return Promise.resolve(new Response(JSON.stringify({ ok: true, files: window.__playerMock.files }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
           }
           if (url.pathname === '/api/files/audio' && method === 'GET') {
-            return Promise.resolve(new Response(new Blob(['RIFF'], { type: 'audio/wav' }), { status: 200, headers: { 'Content-Type': 'audio/wav' } }));
+            window.__playerMock.audioFetches += 1;
+            return Promise.resolve(new Response('unexpected fetch', { status: 500 }));
           }
           return window.__smokeOrigPlayerFetch.apply(this, arguments);
         };
         window.__origPlayerAudioCtor = window.Audio;
         window.Audio = class {
           constructor(src) {
-            this.src = src;
+            this._src = '';
+            this.media = null;
             this.volume = 1;
             this.paused = true;
             this.currentTime = 0;
             this.duration = 12.5;
             this.ended = false;
-            window.__playerMock.sources.push(src);
             window.__playerMock.current = this;
+            if (src) this.src = src;
+          }
+          get src() { return this._src; }
+          set src(value) {
+            this._src = String(value || '');
+            if (this._src && !this.media) {
+              this.media = mediaRecord(this._src);
+              window.__playerMock.sources.push(this.media);
+            }
           }
           addEventListener() {}
           removeEventListener() {}
-          removeAttribute(name) { if (name === 'src') this.src = ''; }
+          removeAttribute(name) { if (name === 'src') this._src = ''; }
           load() {}
-          play() { this.paused = false; window.__playerMock.plays += 1; return Promise.resolve(); }
-          pause() { this.paused = true; window.__playerMock.pauses += 1; }
-        };
-        window.__origPlayerRevoke = URL.revokeObjectURL;
-        URL.revokeObjectURL = function (url) {
-          try { window.__playerMock.revoked.push(url); } catch (_) {}
-          return window.__origPlayerRevoke.call(this, url);
+          play() {
+            this.paused = false;
+            window.__playerMock.plays += 1;
+            if (typeof this.onplay === 'function') this.onplay({ type: 'play' });
+            return Promise.resolve();
+          }
+          pause() {
+            this.paused = true;
+            window.__playerMock.pauses += 1;
+            if (typeof this.onpause === 'function') this.onpause({ type: 'pause' });
+          }
         };
         return true;
       })()`);
@@ -2469,9 +2689,9 @@ async function main() {
           cur: text('fileTimeCurrent'), total: text('fileTimeTotal'),
           volumeValue: text('fileVolumeValue'), volume: value('fileVolume'), volumeDisabled: disabled('fileVolume'),
           groupLabel: attr('filePlayer', 'aria-label'),
-          audio: cur ? { volume: cur.volume, paused: cur.paused, currentTime: cur.currentTime, src: cur.src } : null,
-          plays: mock.plays || 0, pauses: mock.pauses || 0,
-          revoked: (mock.revoked || []).slice(), sources: (mock.sources || []).slice(),
+          audio: cur ? { volume: cur.volume, paused: cur.paused, currentTime: cur.currentTime, source: cur.media || null } : null,
+          plays: mock.plays || 0, pauses: mock.pauses || 0, audioFetches: mock.audioFetches || 0,
+          sources: (mock.sources || []).slice(),
         };
       })()`);
       try {
@@ -2493,6 +2713,11 @@ async function main() {
         expect(active.pauseText === "Pause" && active.stopText === "Stop", "active player buttons wrong: " + JSON.stringify(active));
         expect(active.audio && Math.abs(active.audio.volume - 1) < 0.001, "default file volume must be 1.0: " + JSON.stringify(active));
         expect(active.total === "0:12" && active.seekMax === "12.5", "duration display/max wrong: " + JSON.stringify(active));
+        expect(active.audioFetches === 0, "player used fetch for file audio: " + JSON.stringify(active));
+        expect(active.sources.length === 1 && active.sources[0].path === "/api/files/audio"
+          && active.sources[0].id === "p1" && active.sources[0].download === ""
+          && active.sources[0].hasToken && active.sources[0].tokenMatch && !active.sources[0].isBlob,
+          "player audio source is not direct /api/files/audio URL with token query: " + JSON.stringify(active.sources));
 
         const seekApplied = await evalPage(`(() => {
           const input = document.getElementById('fileSeek');
@@ -2553,15 +2778,15 @@ async function main() {
         await clickSelector("#fileStopBtn", { requireEnabled: true });
         const stopped = await pollUntil(playerState,
           (v) => v.title === "No file playing" && v.pauseDisabled === true && v.stopDisabled === true
-            && v.seekDisabled === true && v.revoked.length >= 1,
+            && v.seekDisabled === true && v.sources.length >= 1 && v.pauses === 2,
           4000, "player stopped");
         expect(stopped.cur === "0:00" && stopped.total === "0:00" && stopped.seekValue === "0",
           "stopped player times/seek wrong: " + JSON.stringify(stopped));
         expect(stopped.volume === "40" && stopped.volumeValue === "40 %",
           "volume must persist after stop: " + JSON.stringify(stopped));
-        expect(stopped.sources.length >= 1 && stopped.revoked.includes(stopped.sources[0]),
-          "blob URL was not revoked on stop: " + JSON.stringify(stopped));
-        expect(stopped.pauses === 2, "stop must pause audio: " + JSON.stringify(stopped));
+        expect(stopped.sources.length >= 1 && stopped.sources[0].path === "/api/files/audio"
+          && stopped.sources[0].tokenMatch && !stopped.sources[0].isBlob,
+          "player source was not a direct tokenised /api/files/audio URL: " + JSON.stringify(stopped.sources));
 
         await clickFileAction("p1", "play");
         const replay = await pollUntil(playerState,
@@ -2569,22 +2794,119 @@ async function main() {
           5000, "player replay with retained volume");
         expect(Math.abs(replay.audio.volume - 0.4) < 0.001,
           "volume must persist for a new playback: " + JSON.stringify(replay));
-        expect(/^blob:/.test(replay.audio.src || ""), "replay source must be a blob URL: " + JSON.stringify(replay));
+        expect(replay.audio.source && replay.audio.source.path === "/api/files/audio"
+          && replay.audio.source.id === "p1" && replay.audio.source.tokenMatch && !replay.audio.source.isBlob,
+          "replay source must be a direct tokenised /api/files/audio URL: " + JSON.stringify(replay.audio.source));
+        expect(replay.audioFetches === 0, "player replay used fetch for file audio: " + JSON.stringify(replay));
         await clickSelector("#fileStopBtn", { requireEnabled: true });
         await pollUntil(playerState, (v) => v.title === "No file playing" && v.pauseDisabled === true,
           4000, "player stop after replay");
-        return { detail: `initial=disabled seek/pause/stop volume=100%; seek=5s; focused timeupdate=7.25s; volume=40% (audio.volume=${volumeApplied.volume}); pause/resume=ok; stop=idle+revoked; volume kept across stop/replay` };
+        return { detail: `initial=disabled seek/pause/stop volume=100%; seek=5s; focused timeupdate=7.25s; volume=40% (audio.volume=${volumeApplied.volume}); pause/resume=ok; stop=idle; directMediaUrl=true; audioFetches=0; volume kept across stop/replay` };
       } finally {
         await evalPage(`(() => {
           const stop = document.getElementById('fileStopBtn');
           if (stop && !stop.disabled) stop.click();
           if (window.__smokeOrigPlayerFetch) { window.fetch = window.__smokeOrigPlayerFetch; delete window.__smokeOrigPlayerFetch; }
           if (window.__origPlayerAudioCtor) { window.Audio = window.__origPlayerAudioCtor; delete window.__origPlayerAudioCtor; }
-          if (window.__origPlayerRevoke) { URL.revokeObjectURL = window.__origPlayerRevoke; delete window.__origPlayerRevoke; }
           delete window.__playerMock;
           return true;
         })()`).catch(() => {});
       }
+    });
+
+    // ---- Settings controls + theme toggle ---------------------------------------------
+    await runScenario("settings_controls_and_theme", "Settings pause example/reset, buffer toggle and theme toggle persist and update UI", async () => {
+      await ensureReadTab();
+      await clickSelector("#tabBtnSettings", { requireEnabled: false });
+      await sleep(160);
+      const initial = await evalPage(`(() => {
+        const themeBtn = document.getElementById('themeToggle');
+        return {
+          theme: document.documentElement.dataset.theme || '',
+          themeLabel: themeBtn ? (themeBtn.getAttribute('aria-label') || '') : '',
+          lang: (document.getElementById('uiLangSelect') || {}).value || '',
+          prebuffer: !!(document.getElementById('prebufferToggle') || {}).checked,
+          bufferDisabled: !!(document.getElementById('bufferSlider') || {}).disabled,
+          bufferValue: ((document.getElementById('bufferValue') || {}).textContent || '').trim(),
+          sentence: (document.getElementById('pauseSentence') || {}).value || '',
+          line: (document.getElementById('pauseLine') || {}).value || '',
+          paragraph: (document.getElementById('pauseParagraph') || {}).value || '',
+          summary: ((document.getElementById('pauseSummary') || {}).textContent || '').trim(),
+        };
+      })()`);
+      expect(initial.theme === "light" || initial.theme === "dark", "theme attribute missing: " + JSON.stringify(initial));
+      expect(initial.lang === "en", "default UI language must be en before German scenario: " + JSON.stringify(initial));
+      expect(initial.prebuffer === true && initial.bufferDisabled === false && initial.bufferValue === "4 s",
+        "default buffer settings wrong: " + JSON.stringify(initial));
+      expect(initial.sentence === "0" && initial.line === "0" && initial.paragraph === "0" && /0/.test(initial.summary),
+        "default pauses wrong: " + JSON.stringify(initial));
+
+      await clickSelector("#pauseExampleBtn", { requireEnabled: true });
+      const example = await evalPage(`(() => ({
+        sentence: (document.getElementById('pauseSentence') || {}).value || '',
+        line: (document.getElementById('pauseLine') || {}).value || '',
+        paragraph: (document.getElementById('pauseParagraph') || {}).value || '',
+        summary: ((document.getElementById('pauseSummary') || {}).textContent || '').trim(),
+        stored: localStorage.getItem('realtts-pauses-v1') || '',
+      }))()`);
+      expect(example.sentence === "0" && example.line === "100" && example.paragraph === "200" && /100/.test(example.summary),
+        "pause example did not apply line 100/paragraph 200: " + JSON.stringify(example));
+      await clickSelector("#pauseResetBtn", { requireEnabled: true });
+      const reset = await evalPage(`(() => ({
+        sentence: (document.getElementById('pauseSentence') || {}).value || '',
+        line: (document.getElementById('pauseLine') || {}).value || '',
+        paragraph: (document.getElementById('pauseParagraph') || {}).value || '',
+      }))()`);
+      expect(reset.sentence === "0" && reset.line === "0" && reset.paragraph === "0",
+        "pause reset did not restore zeros: " + JSON.stringify(reset));
+
+      await clickSelector("#prebufferToggle", { requireEnabled: false });
+      const off = await pollUntil(() => evalPage(`(() => ({
+        checked: !!(document.getElementById('prebufferToggle') || {}).checked,
+        disabled: !!(document.getElementById('bufferSlider') || {}).disabled,
+        stored: localStorage.getItem('realtts-prebuffer') || '',
+        toast: ((document.getElementById('toast') || {}).textContent || '').trim(),
+      }))()`), (v) => v.checked === false && v.disabled === true && v.stored === "0", 4000, "prebuffer toggled off");
+      expect(/disabled/i.test(off.toast), "prebuffer off toast missing: " + JSON.stringify(off.toast));
+      await clickSelector("#prebufferToggle", { requireEnabled: false });
+      const on = await pollUntil(() => evalPage(`(() => ({
+        checked: !!(document.getElementById('prebufferToggle') || {}).checked,
+        disabled: !!(document.getElementById('bufferSlider') || {}).disabled,
+        stored: localStorage.getItem('realtts-prebuffer') || '',
+      }))()`), (v) => v.checked === true && v.disabled === false && v.stored === "1", 4000, "prebuffer toggled on");
+      expect(on.disabled === false, "buffer slider must be enabled after prebuffer on");
+      const bufferSet = await evalPage(`(() => {
+        const el = document.getElementById('bufferSlider');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(el, '8');
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return { value: el.value, label: ((document.getElementById('bufferValue') || {}).textContent || '').trim(), stored: localStorage.getItem('realtts-buffer-seconds') || '' };
+      })()`);
+      expect(bufferSet.value === "8" && bufferSet.label === "8 s" && bufferSet.stored === "8",
+        "buffer size change not applied: " + JSON.stringify(bufferSet));
+      await evalPage(`(() => {
+        const el = document.getElementById('bufferSlider');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(el, '4');
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return el.value;
+      })()`);
+
+      await clickSelector("#themeToggle", { requireEnabled: false });
+      const toggled = await evalPage(`(() => {
+        const btn = document.getElementById('themeToggle');
+        return { theme: document.documentElement.dataset.theme || '', stored: localStorage.getItem('realtts-theme') || '', label: btn ? (btn.getAttribute('aria-label') || '') : '' };
+      })()`);
+      expect(toggled.theme !== initial.theme && (toggled.theme === "light" || toggled.theme === "dark")
+        && toggled.stored === toggled.theme && toggled.label !== initial.themeLabel,
+        "theme toggle did not switch/persist: " + JSON.stringify({ initial, toggled }));
+      await clickSelector("#themeToggle", { requireEnabled: false });
+      const restored = await evalPage(`(() => ({ theme: document.documentElement.dataset.theme || '', stored: localStorage.getItem('realtts-theme') || '' }))()`);
+      expect(restored.theme === initial.theme && restored.stored === initial.theme,
+        "theme toggle did not restore: " + JSON.stringify({ initial, restored }));
+      return { detail: `pausesExample=0/100/200; pausesReset=0/0/0; prebufferToggle=on/off persisted; buffer=8s persisted; theme=${initial.theme}->${toggled.theme}->${restored.theme}` };
     });
 
     // ---- German localization ----------------------------------------------------------

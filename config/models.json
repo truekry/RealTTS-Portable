@@ -1076,8 +1076,8 @@
       "revision": "017094167b5c9ed565a5076ac9b3b93c5ecf5c73",
       "requires": {
         "gpu": false,
-        "notes": "Höchste Präzision (source faithful), empfohlen ab 4 GB VRAM. Download ca. 1,60 GB. Vulkan-fähige GPU empfohlen (NVIDIA/AMD/Intel), CPU-Ausweichweg vorhanden.",
-        "notes_en": "Highest precision (source-faithful), recommended from 4 GB VRAM. Download approx. 1.60 GB. Vulkan-capable GPU recommended (NVIDIA/AMD/Intel), CPU fallback available."
+        "notes": "Höchste Präzision (source faithful), empfohlen ab 4 GB VRAM. Download ca. 1,60 GB. Vulkan-fähige GPU empfohlen (NVIDIA/AMD/Intel), CPU nur manuell über REALTTS_OMNIVOICE_BACKEND=cpu (kein automatischer CPU-Fallback).",
+        "notes_en": "Highest precision (source-faithful), recommended from 4 GB VRAM. Download approx. 1.60 GB. Vulkan-capable GPU recommended (NVIDIA/AMD/Intel), CPU only manually via REALTTS_OMNIVOICE_BACKEND=cpu (no automatic CPU fallback)."
       },
       "capabilities": {
         "streaming": "chunked",
@@ -1270,8 +1270,8 @@
       "revision": "017094167b5c9ed565a5076ac9b3b93c5ecf5c73",
       "requires": {
         "gpu": false,
-        "notes": "Empfohlener Standard (guter Kompromiss aus Qualität und Größe), ca. 945 MB Download, ca. 0,95 GB VRAM. Vulkan-fähige GPU empfohlen (NVIDIA/AMD/Intel), CPU-Ausweichweg vorhanden. Referenzstimmen benötigen ein Transkript (WAV/FLAC/OGG, 1–60 s).",
-        "notes_en": "Recommended default (good balance of quality and size), approx. 945 MB download, approx. 0.95 GB VRAM. Vulkan-capable GPU recommended (NVIDIA/AMD/Intel), CPU fallback available. Reference voices require a transcript (WAV/FLAC/OGG, 1-60 s)."
+        "notes": "Empfohlener Standard (guter Kompromiss aus Qualität und Größe), ca. 945 MB Download, ca. 0,95 GB VRAM. Vulkan-fähige GPU empfohlen (NVIDIA/AMD/Intel), CPU nur manuell über REALTTS_OMNIVOICE_BACKEND=cpu (kein automatischer CPU-Fallback). Referenzstimmen benötigen ein Transkript (WAV/FLAC/OGG, 1–60 s).",
+        "notes_en": "Recommended default (good balance of quality and size), approx. 945 MB download, approx. 0.95 GB VRAM. Vulkan-capable GPU recommended (NVIDIA/AMD/Intel), CPU only manually via REALTTS_OMNIVOICE_BACKEND=cpu (no automatic CPU fallback). Reference voices require a transcript (WAV/FLAC/OGG, 1-60 s)."
       },
       "capabilities": {
         "streaming": "chunked",
@@ -1464,8 +1464,8 @@
       "revision": "017094167b5c9ed565a5076ac9b3b93c5ecf5c73",
       "requires": {
         "gpu": false,
-        "notes": "Kleinste Variante für wenig VRAM, ca. 659 MB Download, ca. 0,66 GB VRAM. Geringere Genauigkeit als Q8_0/BF16. Vulkan-fähige GPU empfohlen, CPU-Ausweichweg vorhanden.",
-        "notes_en": "Smallest variant for low VRAM, approx. 659 MB download, approx. 0.66 GB VRAM. Lower accuracy than Q8_0/BF16. Vulkan-capable GPU recommended, CPU fallback available."
+        "notes": "Kleinste Variante für wenig VRAM, ca. 659 MB Download, ca. 0,66 GB VRAM. Geringere Genauigkeit als Q8_0/BF16. Vulkan-fähige GPU empfohlen, CPU nur manuell über REALTTS_OMNIVOICE_BACKEND=cpu (kein automatischer CPU-Fallback).",
+        "notes_en": "Smallest variant for low VRAM, approx. 659 MB download, approx. 0.66 GB VRAM. Lower accuracy than Q8_0/BF16. Vulkan-capable GPU recommended, CPU only manually via REALTTS_OMNIVOICE_BACKEND=cpu (no automatic CPU fallback)."
       },
       "capabilities": {
         "streaming": "chunked",

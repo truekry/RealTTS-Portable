@@ -15,6 +15,9 @@ _PARAGRAPH_BREAK = re.compile(r"\n(?:[^\S\n]*\n)+")
 _CLOSING_MARKS = "»«\"“”')]"
 PAUSE_KEYS = ("sentence", "line", "paragraph")
 PAUSE_MAX_MS = 10_000
+# Longest paragraph span sent to one synthesis request before splitting at sentence/clause
+# boundaries (~1-2 minutes of speech; keeps one WAV response bounded in memory).
+MAX_PARAGRAPH_CHARS = 1000
 
 
 def validate_pauses(value: Mapping[str, object]) -> Mapping[str, int]:
@@ -137,19 +140,89 @@ def _paragraph_span(normalized: str, start: int, end: int) -> tuple[str, int, in
     return " ".join(stripped.split()), offset, start + len(raw.rstrip())
 
 
-def split_paragraph_spans(text: str) -> list[tuple[str, int, int]]:
-    """Split normalized text at blank lines into whole paragraphs with (text, start, end) offsets."""
+def _collapsed_with_positions(raw: str, base: int) -> tuple[str, list[int]]:
+    """Collapse all whitespace like _paragraph_span and keep each char's index in normalized text."""
+    chars: list[str] = []
+    positions: list[int] = []
+    previous_end: int | None = None
+    for match in re.finditer(r"\S+", raw):
+        if previous_end is not None:
+            chars.append(" ")
+            positions.append(base + previous_end)
+        token = match.group(0)
+        chars.extend(token)
+        positions.extend(range(base + match.start(), base + match.end()))
+        previous_end = match.end()
+    return "".join(chars), positions
+
+
+def _split_long_paragraph(normalized: str, start: int, end: int,
+                          max_chars: int) -> list[tuple[str, int, int]]:
+    """Split one paragraph span at sentence/clause boundaries to at most max_chars of spoken text."""
+    raw = normalized[start:end]
+    stripped = raw.strip()
+    if not stripped:
+        return []
+    offset = start + (len(raw) - len(raw.lstrip()))
+    end_trimmed = start + len(raw.rstrip())
+    clean, positions = _collapsed_with_positions(normalized[offset:end_trimmed], offset)
+    if len(clean) <= max_chars:
+        return [(clean, offset, end_trimmed)]
+
+    pieces: list[tuple[int, int]] = []
+    sentence_cursor = 0
+    for sentence in _split_paragraph(clean):
+        sidx = clean.find(sentence, sentence_cursor)
+        if sidx < 0:
+            sidx = sentence_cursor
+        sentence_cursor = sidx + len(sentence)
+        piece_cursor = 0
+        for piece in _split_long(sentence, max_chars):
+            pidx = sentence.find(piece, piece_cursor)
+            if pidx < 0:
+                pidx = piece_cursor
+            piece_cursor = pidx + len(piece)
+            piece_start = sidx + pidx
+            pieces.append((piece_start, piece_start + len(piece)))
+
+    groups: list[tuple[int, int]] = []
+    for piece_start, piece_end in pieces:
+        if groups and piece_end - groups[-1][0] <= max_chars:
+            groups[-1] = (groups[-1][0], piece_end)
+        else:
+            groups.append((piece_start, piece_end))
+    return [
+        (clean[group_start:group_end], positions[group_start], positions[group_end - 1] + 1)
+        for group_start, group_end in groups
+    ]
+
+
+def split_paragraph_spans(text: str, *, max_chars: int | None = None) -> list[tuple[str, int, int]]:
+    """Split normalized text at blank lines into whole paragraphs with (text, start, end) offsets.
+
+    With ``max_chars`` set, paragraphs longer than that are split at sentence/clause
+    boundaries into several spans with the same normalized-text offsets and spoken text.
+    """
+    if max_chars is not None and (isinstance(max_chars, bool) or not isinstance(max_chars, int)
+                                  or max_chars <= 0):
+        raise ValueError("max_chars muss eine positive Ganzzahl sein.")
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     spans: list[tuple[str, int, int]] = []
     cursor = 0
     for match in _PARAGRAPH_BREAK.finditer(normalized):
-        span = _paragraph_span(normalized, cursor, match.start())
+        if max_chars is None:
+            span = _paragraph_span(normalized, cursor, match.start())
+            if span is not None:
+                spans.append(span)
+        else:
+            spans.extend(_split_long_paragraph(normalized, cursor, match.start(), max_chars))
+        cursor = match.end()
+    if max_chars is None:
+        span = _paragraph_span(normalized, cursor, len(normalized))
         if span is not None:
             spans.append(span)
-        cursor = match.end()
-    span = _paragraph_span(normalized, cursor, len(normalized))
-    if span is not None:
-        spans.append(span)
+    else:
+        spans.extend(_split_long_paragraph(normalized, cursor, len(normalized), max_chars))
     return spans
 
 
@@ -217,12 +290,15 @@ def _period_boundary(text: str, start: int, end: int, gap: str) -> bool:
     pos = end - 1
     while pos >= start and text[pos] in _CLOSING_MARKS:
         pos -= 1
-    if pos < start or text[pos] != ".":
+    if pos < start or text[pos] not in ".!?…":
         return False
-    # The trailing punctuation run must be exactly one period (not "..", "?!", "…", ...).
-    if pos > start and text[pos - 1] in ".!?…":
-        return False
-    return not _is_period_abbreviation(text, pos, end)
+    run_start = pos
+    while run_start > start and text[run_start - 1] in ".!?…":
+        run_start -= 1
+    # Abbreviations, decimals and dates only end with a single period to check.
+    if run_start == pos and text[pos] == ".":
+        return not _is_period_abbreviation(text, run_start, end)
+    return True
 
 
 def boundary_after(text: str, spans: Sequence[tuple[str, int, int]], index: int) -> str:

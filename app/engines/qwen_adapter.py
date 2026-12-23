@@ -99,11 +99,11 @@ class QwenAdapter(TTSEngine):
             return
         if cancel is not None and cancel.is_set():
             raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
-        from core.hardware import detect_gpu
+        from core.hardware import NVIDIA_REQUIRED_MESSAGE, detect_gpu
 
         gpu = detect_gpu()
         if not gpu.available:
-            raise EngineError("Qwen3-TTS kann nicht geladen werden: " + gpu.error)
+            raise EngineError(NVIDIA_REQUIRED_MESSAGE)
 
         files = {f.get("role"): f for f in self.model.get("files", [])}
         talker = files.get("talker")

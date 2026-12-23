@@ -9,7 +9,9 @@ from contextlib import contextmanager
 import copy
 from datetime import datetime
 import io
+import json
 import math
+import os
 import queue
 import sys
 import tempfile
@@ -18,6 +20,7 @@ import time
 import unittest
 import wave
 from pathlib import Path
+import numpy as np
 from types import SimpleNamespace
 from unittest import mock
 
@@ -25,13 +28,18 @@ APP_DIR = Path(__file__).resolve().parents[1] / "app"
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from core import audio, chapter_store as real_chapter_store, playback, segmentation  # noqa: E402
+from core import audio, chapter_store as real_chapter_store, playback, prepared_files, segmentation  # noqa: E402
 from core.playback import PlaybackCallbacks, PlaybackController  # noqa: E402
 from engines.base import AudioChunk, Voice  # noqa: E402
 
 
 def pcm_bytes(value: int, frames: int) -> bytes:
     return value.to_bytes(2, "little", signed=True) * frames
+
+
+def prepared_audio(store, file_id: str) -> bytes | None:
+    info = store.resolve_audio(file_id)
+    return None if info is None else info["path"].read_bytes()
 
 
 class FakePerformance:
@@ -66,54 +74,18 @@ class FakePerformance:
         return [(name, fields) for name, fields in self.records if name.startswith(prefix)]
 
 
-class FakeHandle:
-    def __init__(self, store: "FakeChapterStore", chapter: dict, segment_index: int) -> None:
-        self.store = store
-        self.chapter = chapter
-        self.segment_index = segment_index
-        self.spans = copy.deepcopy(chapter["spans"][segment_index:])
-        self.boundaries = list(chapter["boundaries"][segment_index:])
-        self.closed = False
-
-    def chunks(self, i: int):
-        if self.closed:
-            raise ValueError("closed")
-        if isinstance(i, bool) or not isinstance(i, int) or i < 0:
-            raise ValueError("bad index")
-        absolute = self.segment_index + i
-        if absolute >= len(self.chapter["segments"]):
-            raise ValueError("index out of range")
-        return iter(list(self.chapter["segments"][absolute]))
-
-    def close(self) -> None:
-        if self.closed:
-            return
-        self.closed = True
-        self.store.pins[self.chapter["chapter_id"]] = max(
-            0, self.store.pins.get(self.chapter["chapter_id"], 0) - 1
-        )
-
-
 _OMITTED = object()
 
 
 class FakeChapterStore:
     def __init__(self) -> None:
         self.chapters: dict[str, dict] = {}
-        self.pins: dict[str, int] = {}
         self.created: list[tuple] = []
         self.begin_calls: list[tuple] = []
         self.finish_calls: list[str] = []
         self.finish_backends: list[tuple] = []
         self.fail_calls: list[tuple[str, str]] = []
         self.cancel_calls: list[tuple] = []
-        self.delete_calls: list[tuple] = []
-        self.open_calls: list[tuple] = []
-        self.open_cancel_calls: list[object] = []
-        self.compatible_calls: list[tuple] = []
-        self.compatible_backends: list[tuple] = []
-        self.on_open_replay = None
-        self.handles: list[FakeHandle] = []
         self.shutdown_called = False
         self._counter = 0
 
@@ -196,48 +168,6 @@ class FakeChapterStore:
         chapter["state"] = "cancelled"
         chapter["segments"] = []
         self.cancel_calls.append((owner, chapter_id))
-
-    def delete(self, owner, chapter_id) -> None:
-        chapter = self.chapters.get(chapter_id)
-        if chapter is None or chapter["owner"] != owner or chapter["deleted"]:
-            raise ValueError("not found")
-        chapter["deleted"] = True
-        chapter["state"] = "deleted"
-        self.chapters.pop(chapter_id, None)
-        self.delete_calls.append((owner, chapter_id))
-
-    def open_replay(self, owner, chapter_id, segment_index, *, cancel=None) -> FakeHandle:
-        chapter = self.chapters.get(chapter_id)
-        if chapter is None or chapter["deleted"] or chapter["owner"] != owner:
-            raise ValueError("not found")
-        if chapter["state"] != "ready":
-            raise ValueError("not ready")
-        if isinstance(segment_index, bool) or not isinstance(segment_index, int) or segment_index < 0:
-            raise ValueError("bad index")
-        if segment_index >= len(chapter["segments"]):
-            raise ValueError("index out of range")
-        self.open_cancel_calls.append(cancel)
-        if self.on_open_replay is not None:
-            self.on_open_replay(cancel)
-        self.pins[chapter_id] = self.pins.get(chapter_id, 0) + 1
-        handle = FakeHandle(self, chapter, segment_index)
-        self.handles.append(handle)
-        self.open_calls.append((owner, chapter_id, segment_index))
-        return handle
-
-    def compatible(self, owner, chapter_id, model, voice_id, backend=_OMITTED) -> bool:
-        self.compatible_calls.append((owner, chapter_id, copy.deepcopy(model), voice_id))
-        self.compatible_backends.append(
-            (owner, chapter_id, backend) if backend is not _OMITTED
-            else (owner, chapter_id, _OMITTED)
-        )
-        chapter = self.chapters.get(chapter_id)
-        if backend is not _OMITTED:
-            if backend in ("unknown", None):
-                return False
-            if chapter is None or chapter.get("backend") != backend:
-                return False
-        return bool(chapter is not None and chapter["owner"] == owner and not chapter["deleted"])
 
     def shutdown(self) -> None:
         self.shutdown_called = True
@@ -481,12 +411,13 @@ class PlaybackFeatureTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
+        self.pronunciation_file = root / "pronunciation.json"
         self.events: dict = {}
         self.performance = FakePerformance()
         self.store = FakeChapterStore()
         self.identity_calls: list[tuple] = []
         fake_store_module = SimpleNamespace(
-            ChapterStore=lambda: self.store,
+            ChapterStore=lambda **kwargs: self.store,
             take_identity=lambda *args: (self.identity_calls.append(args) or {"version": 1, "marker": "fake"}),
         )
         self.factory = FakeEngineFactory()
@@ -499,7 +430,7 @@ class PlaybackFeatureTests(unittest.TestCase):
             mock.patch("core.paths.CACHE_DIR", root / "cache"),
             mock.patch.object(playback, "performance", self.performance),
             self._chapter_patch,
-            mock.patch.object(playback.pronunciation, "list_entries", return_value=[]),
+            mock.patch.object(playback.pronunciation, "PRONUNCIATION_FILE", self.pronunciation_file),
         ]
         for patch in self._patches:
             patch.start()
@@ -523,6 +454,27 @@ class PlaybackFeatureTests(unittest.TestCase):
         controller = PlaybackController([dict(model or self.MODEL)], callbacks)
         self._controllers.append(controller)
         return controller
+
+    def _use_real_chapter_store(self, root_name: str, **store_kwargs):
+        holder: list[real_chapter_store.ChapterStore] = []
+
+        def make_store(**kwargs):
+            store = real_chapter_store.ChapterStore(
+                root=Path(self._tmp.name) / root_name, **store_kwargs, **kwargs,
+            )
+            holder.append(store)
+            return store
+
+        real_module = SimpleNamespace(
+            ChapterStore=make_store, take_identity=real_chapter_store.take_identity,
+        )
+        old_patch = self._chapter_patch
+        old_patch.stop()
+        patch = mock.patch.object(playback, "chapter_store", real_module)
+        patch.start()
+        self._chapter_patch = patch
+        self._patches = [patch if item is old_patch else item for item in self._patches]
+        return holder
 
     def _engine(self) -> FakeEngine:
         self.assertGreaterEqual(len(self.factory.instances), 1)
@@ -617,8 +569,6 @@ class PlaybackFeatureTests(unittest.TestCase):
                     controller.prepare("owner", {}, "fake", "Hallo.", "fake:de", speed=bad_speed)
         with self.assertRaises(ValueError):
             controller.prepare("owner", {}, "fake", "Hallo.", "fake:de", pauses_ms={"sentence": -1})
-        with self.assertRaises(ValueError):
-            controller.replay("owner", "missing", 0, 1.0, None, "u1")
 
     # -- live playback: pauses, diagnostics, original zero-pause path -----------------
     def test_zero_pauses_use_original_processing_path(self) -> None:
@@ -642,6 +592,69 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertEqual(len(segment_events), 2)
         self.assertTrue(all("active_seconds" in fields for _n, fields in segment_events))
         self.assertTrue(any(name == "playback.utterance" for name, _ in self.performance.records))
+
+    def test_live_speech_without_engine_audio_reports_error(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=0, base_fill=0x0081)
+        uid = controller.speak(
+            "fake", "Hallo. Welt.", "fake:de", 1.0, pauses_ms={"sentence": 100},
+        )
+        self._drain(controller, uid)
+        self._wait_done(controller)
+        self.assertEqual(controller.state(), "idle")
+        self.assertIn("Synthese lieferte keine Audiodaten.", self.events.get("errors", []))
+        self.assertNotIn("Fertig vorgelesen.", self.events.get("status", []))
+        result = controller.audio_next(uid, 0, 0.05)
+        self.assertTrue(result.get("done") or result.get("stale"))
+
+    def test_live_empty_audio_chunks_report_missing_audio_error(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=0, chunks_per_call=2, base_fill=0x0082)
+        uid = controller.speak(
+            "fake", "Hallo. Welt.", "fake:de", 1.0, pauses_ms={"sentence": 100},
+        )
+        self._drain(controller, uid)
+        self._wait_done(controller)
+        self.assertEqual(controller.state(), "idle")
+        self.assertIn("Synthese lieferte keine Audiodaten.", self.events.get("errors", []))
+        self.assertNotIn("Fertig vorgelesen.", self.events.get("status", []))
+        metrics = self.events["metrics"][-1]
+        self.assertEqual(metrics["speech_seconds"], 0.0)
+        self.assertGreater(metrics["silence_seconds"], 0.0)
+
+    def test_live_cancel_before_audio_does_not_report_missing_audio_error(self) -> None:
+        controller = self._controller()
+        entered = threading.Event()
+        gate = threading.Event()
+        self.factory.config.update(
+            chunk_frames=480, chunks_per_call=1, base_fill=0x0083,
+            chunk_gates={0: {"entered": entered, "gate": gate}},
+        )
+        uid = controller.speak("fake", "Hallo.", "fake:de", 1.0)
+        self.assertTrue(entered.wait(3.0), "engine never reached chunk gate")
+        controller.stop()
+        self._wait_done(controller)
+        self.assertEqual(controller.state(), "idle")
+        self.assertEqual(self.events.get("errors", []), [])
+        self.assertIn("Wiedergabe gestoppt.", self.events.get("status", []))
+        self.assertNotIn("Fertig vorgelesen.", self.events.get("status", []))
+        self.assertTrue(self.events["metrics"][-1]["cancelled"])
+        result = controller.audio_next(uid, 0, 0.05)
+        self.assertTrue(result.get("done") or result.get("stale"))
+
+    def test_live_audio_with_pauses_still_reports_success(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=1200, chunks_per_call=1, base_fill=0x0084)
+        uid = controller.speak(
+            "fake", "Hallo. Welt.", "fake:de", 1.0, pauses_ms={"sentence": 100},
+        )
+        chunks = self._drain(controller, uid)
+        self._wait_done(controller)
+        self.assertEqual(controller.state(), "idle")
+        self.assertEqual(self.events.get("errors", []), [])
+        self.assertIn("Fertig vorgelesen.", self.events.get("status", []))
+        self.assertEqual(self._silence_lengths(chunks), [4800])
+        self.assertGreater(self.events["metrics"][-1]["speech_seconds"], 0.0)
 
     def test_acceptance_fixture_inserts_exact_silence_frames(self) -> None:
         text = "Dr. Meyer kommt. Dann geht er.\nNeue Zeile.\n  \nLetzter Absatz."
@@ -756,8 +769,8 @@ class PlaybackFeatureTests(unittest.TestCase):
         self._wait_done(controller)
         self.assertFalse(engine.calls[2]["has_generation"])
 
-    # -- chapter preparation + replay -------------------------------------------------
-    def test_prepare_stores_raw_chunks_and_replay_reuses_without_generation(self) -> None:
+    # -- chapter preparation ---------------------------------------------------------
+    def test_prepare_stores_raw_chunks_and_writes_stored_wav(self) -> None:
         controller = self._controller()
         self.factory.config.update(sample_rate=16000, chunk_frames=1600, chunks_per_call=2, base_fill=0x0099)
         text = "Eins. Zwei. Drei.\n\nVier. Fünf."
@@ -800,7 +813,7 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertEqual(entry["filename"], f"{datetime.now().strftime('%Y_%m_%d')}_0005.wav")
         self.assertEqual(entry["sample_rate"], audio.OUTPUT_RATE)
         self.assertAlmostEqual(entry["duration_seconds"], 0.4, places=6)
-        wav = controller.prepared_files.get_audio(entry["id"])
+        wav = prepared_audio(controller.prepared_files, entry["id"])
         self.assertIsNotNone(wav)
         self.assertEqual(entry["size_bytes"], len(wav))
         expected_wav_pcm = b"".join(
@@ -813,54 +826,6 @@ class PlaybackFeatureTests(unittest.TestCase):
             self.assertEqual(reader.getnframes(), 9600)
             self.assertEqual(reader.readframes(reader.getnframes()), expected_wav_pcm)
 
-        loads_before = engine.loads
-        calls_before = len(engine.calls)
-        engines_before = len(self.factory.instances)
-        uid = controller.replay("owner-a", chapter_id, 1, 1.0,
-                                {"sentence": 100, "line": 0, "paragraph": 0}, "rep-1")
-        chunks = self._drain(controller, uid)
-        self._wait_done(controller)
-        self.assertEqual(engine.loads, loads_before)
-        self.assertEqual(len(engine.calls), calls_before)
-        self.assertEqual(len(self.factory.instances), engines_before)
-        self.assertEqual(self.store.open_calls[-1], ("owner-a", chapter_id, 1))
-        self.assertTrue(self.store.handles[-1].closed)
-        self.assertEqual(self.store.pins.get(chapter_id, 0), 0)
-        speech = self._speech_chunks(chunks)
-        metas = [c["meta"] for c in speech]
-        spans = segmentation.split_paragraph_spans(text)
-        self.assertEqual([m["index"] for m in metas], [1, 1])
-        self.assertTrue(all((m["text"], m["start"], m["end"]) == spans[1] for m in metas))
-        # Whole-text offsets: the replayed subset is not rebased to zero.
-        self.assertGreater(metas[0]["start"], 0)
-        self.assertEqual(self._silence_lengths(chunks), [])  # starting segment omits prior pause
-        resampled = [
-            audio.resample_pcm16(pcm, rate, audio.OUTPUT_RATE)
-            for pcm, rate in engine.calls[1]["yielded"]
-        ]
-        raw_speech = b"".join(resampled)
-        self.assertEqual(b"".join(c["pcm"] for c in speech), raw_speech)
-        self.assertEqual(self.events["metrics"][-1]["mode"], "replay")
-
-        # Changing only the pause policy requires zero generation calls again.
-        self.events.clear()
-        uid2 = controller.replay("owner-a", chapter_id, 0, 1.0, {"paragraph": 100}, "rep-2")
-        chunks2 = self._drain(controller, uid2)
-        self._wait_done(controller)
-        self.assertEqual(len(engine.calls), calls_before)
-        self.assertEqual(self._silence_lengths(chunks2), [4800])
-        self.assertEqual([c["meta"]["index"] for c in self._speech_chunks(chunks2)], [0, 0, 1, 1])
-
-        with self.assertRaises(ValueError):
-            controller.replay("owner-a", chapter_id, 9, 1.0, None, "bad-1")
-        with self.assertRaises(ValueError):
-            controller.replay("owner-b", chapter_id, 0, 1.0, None, "bad-2")
-        with self.assertRaises(ValueError):
-            controller.replay("owner-a", chapter_id, 0, float("nan"), None, "bad-3")
-        with self.assertRaises(ValueError):
-            controller.replay("owner-a", chapter_id, 0, 1.0, {"sentence": -5}, "bad-4")
-        self.assertEqual(len(engine.calls), calls_before)
-
     def test_prepare_applies_speed_to_stored_wav_and_keeps_raw_chapters(self) -> None:
         text = "Eins. Zwei.\n\nDrei. Vier."
         results: dict[float, tuple] = {}
@@ -872,7 +837,7 @@ class PlaybackFeatureTests(unittest.TestCase):
             chapter_id = controller.prepare("owner-sp", {}, "fake", text, "fake:de", speed=speed)
             chapter = self._wait_chapter("owner-sp", chapter_id, "ready")
             entry = controller.prepared_files.list()[0]
-            with wave.open(io.BytesIO(controller.prepared_files.get_audio(entry["id"])), "rb") as reader:
+            with wave.open(io.BytesIO(prepared_audio(controller.prepared_files, entry["id"])), "rb") as reader:
                 pcm = reader.readframes(reader.getnframes())
             results[speed] = (chapter, pcm, entry, self._engine())
         chapter1, pcm1, entry1, engine1 = results[1.0]
@@ -881,7 +846,7 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertLess(len(pcm2), len(pcm1))
         self.assertNotEqual(pcm2, pcm1)
         self.assertLess(entry2["duration_seconds"], entry1["duration_seconds"])
-        # Raw chapter audio stays identical for replay (speed is not baked into chapters).
+        # Raw chapter audio stays identical for any speed (speed is only in the stored WAV).
         self.assertEqual(chapter1["segments"], chapter2["segments"])
         self.assertEqual(
             chapter1["segments"][0], engine1.calls[0]["yielded"],
@@ -889,14 +854,6 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertEqual(
             chapter2["segments"][0], engine2.calls[0]["yielded"],
         )
-        # Replaying the speed=2.0 chapter at 1.0 uses the full raw audio, not the shortened WAV.
-        controller = self._controllers[-1]
-        raw_speech = b"".join(pcm for call in engine2.calls for pcm, _rate in call["yielded"])
-        uid = controller.replay("owner-sp", chapter2["chapter_id"], 0, 1.0, None, "rep-raw")
-        chunks = self._drain(controller, uid)
-        self._wait_done(controller)
-        self.assertEqual(self._silence_lengths(chunks), [])
-        self.assertEqual(b"".join(c["pcm"] for c in self._speech_chunks(chunks)), raw_speech)
 
     def test_prepare_inserts_exact_paragraph_pause_into_stored_wav(self) -> None:
         controller = self._controller()
@@ -914,7 +871,7 @@ class PlaybackFeatureTests(unittest.TestCase):
         raw2 = b"".join(pcm for pcm, _rate in engine.calls[1]["yielded"])
         self.assertEqual(len(raw1), 4800 * 2)
         entry = controller.prepared_files.list()[0]
-        with wave.open(io.BytesIO(controller.prepared_files.get_audio(entry["id"])), "rb") as reader:
+        with wave.open(io.BytesIO(prepared_audio(controller.prepared_files, entry["id"])), "rb") as reader:
             self.assertEqual(reader.getframerate(), audio.OUTPUT_RATE)
             self.assertEqual(reader.getnframes(), 4800 + 4800 + 4800)
             self.assertEqual(
@@ -943,6 +900,147 @@ class PlaybackFeatureTests(unittest.TestCase):
             segmentation.split_paragraph_spans(text),
         )
         self.assertEqual(len(controller.prepared_files.list()), 1)
+
+    def test_prepare_splits_long_paragraph_before_synthesis(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(
+            sample_rate=24000, chunk_frames=480, chunks_per_call=2, base_fill=0x00E6,
+        )
+        sentence = "Dies ist ein einzelner Satz mit mehreren Wörtern. "
+        text = (sentence * 60).strip()
+        self.assertGreater(len(text), segmentation.MAX_PARAGRAPH_CHARS * 2)
+        self.assertEqual(len(segmentation.split_paragraph_spans(text)), 1)
+        split_spans = segmentation.split_paragraph_spans(
+            text, max_chars=segmentation.MAX_PARAGRAPH_CHARS,
+        )
+        self.assertGreater(len(split_spans), 1)
+        self.assertTrue(all(len(span[0]) <= segmentation.MAX_PARAGRAPH_CHARS for span in split_spans))
+        self.assertEqual(" ".join(span[0] for span in split_spans), " ".join(text.split()))
+        self.assertEqual(split_spans[0][1], 0)
+        self.assertEqual(split_spans[-1][2], len(text))
+
+        chapter_id = controller.prepare("owner-long", {}, "fake", text, "fake:de")
+        chapter = self._wait_chapter("owner-long", chapter_id, "ready")
+        engine = self._engine()
+        self.assertGreater(len(engine.calls), 1)
+        self.assertEqual(len(engine.calls), len(chapter["spans"]))
+        self.assertEqual([call["text"] for call in engine.calls],
+                         [span[0] for span in chapter["spans"]])
+        self.assertEqual(chapter["spans"], split_spans)
+        self.assertEqual(chapter["boundaries"], segmentation.boundaries(text, split_spans))
+        self.assertEqual(chapter["boundaries"][-1], "")
+        for index, call in enumerate(engine.calls):
+            self.assertEqual(chapter["segments"][index], call["yielded"])
+        entry = controller.prepared_files.list()[0]
+        wav = prepared_audio(controller.prepared_files, entry["id"])
+        self.assertIsNotNone(wav)
+        self.assertEqual(entry["size_bytes"], len(wav))
+        expected = b"".join(
+            audio.resample_pcm16(pcm, rate, audio.OUTPUT_RATE)
+            for call in engine.calls for pcm, rate in call["yielded"]
+        )
+        with wave.open(io.BytesIO(wav), "rb") as reader:
+            self.assertEqual(reader.getframerate(), audio.OUTPUT_RATE)
+            self.assertEqual(reader.readframes(reader.getnframes()), expected)
+
+    def test_prepare_streams_chunks_before_synthesis_finishes(self) -> None:
+        holder = self._use_real_chapter_store("real-stream-incremental")
+        gate = threading.Event()
+        entered = threading.Event()
+        self.addCleanup(gate.set)
+
+        class GatedSecondParagraphEngine(FakeEngine):
+            def synthesize_stream(self, text, voice, cancel, instruct="", **kwargs):
+                if text == "Zwei.":
+                    entered.set()
+                    while not gate.is_set():
+                        if cancel.is_set():
+                            return
+                        gate.wait(0.01)
+                yield from super().synthesize_stream(text, voice, cancel, instruct, **kwargs)
+
+        controller = self._controller()
+        self.factory.config.update(
+            sample_rate=24000, chunk_frames=2400, chunks_per_call=1, base_fill=0x00E7,
+        )
+        cache_dir = Path(self._tmp.name) / "cache" / "prepared_files"
+        with mock.patch.object(
+            playback, "create_engine",
+            side_effect=lambda model: GatedSecondParagraphEngine(self.factory, model),
+        ):
+            chapter_id = controller.prepare(
+                "owner-stream", {}, "fake", "Eins.\n\nZwei.", "fake:de",
+            )
+            try:
+                self.assertTrue(entered.wait(4.0), "engine never reached second paragraph")
+                store = holder[-1]
+                listed = store.list("owner-stream")
+                self.assertEqual(len(listed), 1)
+                self.assertEqual(listed[0]["state"], "rendering")
+                self.assertEqual(listed[0]["segments"], 1)
+                self.assertEqual(listed[0]["bytes"], 2400 * 2)
+                self.assertEqual(store._chapters[chapter_id].pending, 1)
+                self.assertEqual(list(store._root.rglob("*.pcm")), [])
+                self.assertEqual(list(store._root.rglob("*.tmp")), [])
+                self.assertEqual(list(store._root.rglob("manifest.json")), [])
+                prepared_tmp = list(cache_dir.glob(".pending-*.tmp"))
+                self.assertEqual(len(prepared_tmp), 1)
+                # Segment-boundary flush makes the first paragraph visible mid-render.
+                self.assertEqual(prepared_tmp[0].stat().st_size, 44 + 2400 * 2)
+            finally:
+                gate.set()
+        self._wait_for(
+            lambda: any(c["chapter_id"] == chapter_id and c["state"] == "ready"
+                        for c in holder[-1].list("owner-stream")),
+            5.0, "chapter ready",
+        )
+        self._wait_for(lambda: chapter_id not in controller._prepare_jobs, 3.0, "prepare cleanup")
+        self.assertEqual(list(holder[-1]._root.rglob("*.pcm")), [])
+        self.assertEqual(list(holder[-1]._root.rglob("*.tmp")), [])
+        self.assertEqual(list(holder[-1]._root.rglob("manifest.json")), [])
+        self.assertEqual(list(cache_dir.glob(".pending-*")), [])
+        files = controller.prepared_files.list()
+        self.assertEqual(len(files), 1)
+        wav = prepared_audio(controller.prepared_files, files[0]["id"])
+        self.assertIsNotNone(wav)
+        self.assertEqual(len(wav), 44 + 2 * 2400 * 2)
+
+    def test_prepare_streaming_limit_mid_paragraph_cleans_up_and_closes_adapter(self) -> None:
+        holder = self._use_real_chapter_store("real-stream-limit")
+        closed = threading.Event()
+
+        class TrackingEngine(FakeEngine):
+            def synthesize_stream(self, text, voice, cancel, instruct="", **kwargs):
+                try:
+                    yield from super().synthesize_stream(text, voice, cancel, instruct, **kwargs)
+                finally:
+                    closed.set()
+
+        controller = self._controller()
+        self.factory.config.update(
+            sample_rate=24000, chunk_frames=2400, chunks_per_call=3, base_fill=0x00E8,
+        )
+        cache_dir = Path(self._tmp.name) / "cache" / "prepared_files"
+        with mock.patch.object(
+            playback, "create_engine",
+            side_effect=lambda model: TrackingEngine(self.factory, model),
+        ), mock.patch.object(prepared_files, "MAX_PREPARED_AUDIO_BYTES", 6000):
+            chapter_id = controller.prepare("owner-limit", {}, "fake", "Eins. Zwei.", "fake:de")
+            self._wait_for(
+                lambda: any(c["chapter_id"] == chapter_id and c["state"] == "failed"
+                            for c in holder[-1].list("owner-limit")),
+                5.0, "chapter failed",
+            )
+            self._wait_for(lambda: chapter_id not in controller._prepare_jobs, 3.0, "prepare cleanup")
+            failed = next(c for c in holder[-1].list("owner-limit")
+                          if c["chapter_id"] == chapter_id)
+            self.assertEqual(failed["error"], prepared_files.AUDIO_TOO_LONG_MESSAGE)
+        self.assertTrue(closed.wait(3.0), "adapter iterator was not closed")
+        self.assertEqual(list(holder[-1]._root.rglob("*.tmp")), [])
+        self.assertEqual(list(holder[-1]._root.rglob("seg-*.pcm")), [])
+        self.assertEqual(list(cache_dir.glob("*.wav")), [])
+        self.assertEqual(list(cache_dir.glob(".pending-*")), [])
+        self.assertEqual(controller.prepared_files.list(), [])
 
     def test_prepare_without_seed_uses_random_seed_for_seed_model_and_filename(self) -> None:
         controller = self._controller()
@@ -975,7 +1073,38 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertEqual(self.identity_calls[0][6], None)
         files = controller.prepared_files.list()
         self.assertEqual(len(files), 1)
-        self.assertEqual(files[0]["filename"], f"{datetime.now().strftime('%Y_%m_%d')}_1234.wav")
+        self.assertEqual(files[0]["filename"], f"{datetime.now().strftime('%Y_%m_%d')}_123456.wav")
+
+    def test_prepare_same_seed_prefix_and_repeated_seed_get_distinct_filenames(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x00E5)
+        first = controller.prepare(
+            "owner-n", {}, "fake", "Erster.", "fake:de", generation={"seed": 1234000000},
+        )
+        self._wait_chapter("owner-n", first, "ready")
+        second = controller.prepare(
+            "owner-n", {}, "fake", "Zweiter.", "fake:de", generation={"seed": 1234999999},
+        )
+        self._wait_chapter("owner-n", second, "ready")
+        third = controller.prepare(
+            "owner-n", {}, "fake", "Dritter.", "fake:de", generation={"seed": 1234000000},
+        )
+        self._wait_chapter("owner-n", third, "ready")
+        today = datetime.now().strftime("%Y_%m_%d")
+        files = controller.prepared_files.list()
+        self.assertEqual(
+            [entry["filename"] for entry in files],
+            [
+                f"{today}_1234000000-2.wav",
+                f"{today}_1234999999.wav",
+                f"{today}_1234000000.wav",
+            ],
+        )
+        self.assertEqual(len({entry["filename"] for entry in files}), 3)
+        for entry in files:
+            audio = prepared_audio(controller.prepared_files, entry["id"])
+            self.assertIsNotNone(audio)
+            self.assertEqual(len(audio), entry["size_bytes"])
 
     def test_prepared_file_survives_controller_shutdown_and_new_store_instance(self) -> None:
         controller = self._controller()
@@ -985,15 +1114,15 @@ class PlaybackFeatureTests(unittest.TestCase):
         files = controller.prepared_files.list()
         self.assertEqual(len(files), 1)
         file_id = files[0]["id"]
-        audio = controller.prepared_files.get_audio(file_id)
+        audio = prepared_audio(controller.prepared_files, file_id)
         self.assertIsNotNone(audio)
         controller.shutdown()
         self._controllers.remove(controller)
         reopened = playback.prepared_files.PreparedFileStore()
         self.assertEqual(reopened.list(), files)
-        self.assertEqual(reopened.get_audio(file_id), audio)
+        self.assertEqual(prepared_audio(reopened, file_id), audio)
 
-    def test_prepare_cancel_delete_and_failure(self) -> None:
+    def test_prepare_cancel_and_failure(self) -> None:
         controller = self._controller()
         cancel_waiting = threading.Event()
         self.factory.config.update(
@@ -1011,44 +1140,144 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertEqual(self.store.fail_calls, [])
         self.assertEqual(controller.prepared_files.list(), [])
 
-        # Ready chapter can be deleted; a failed preparation reports sanitized failure text.
+        # A ready preparation keeps its chapter and prepared file.
         self._engine().config = {"chunk_frames": 480, "chunks_per_call": 1, "base_fill": 0x00AB}
         ready_id = controller.prepare("owner", {}, "fake", "Eins.", "fake:de")
         self._wait_chapter("owner", ready_id, "ready")
+        self._wait_for(lambda: ready_id not in controller._prepare_jobs, 3.0, "prepare cleanup")
         self.assertEqual(len(controller.prepared_files.list()), 1)
-        controller.chapters.delete("owner", ready_id)
-        self.assertNotIn(ready_id, self.store.chapters)
         remaining = controller.chapters.list("owner")
-        self.assertEqual([entry["chapter_id"] for entry in remaining], [chapter_id])
-        self.assertEqual(remaining[0]["state"], "cancelled")
-        with self.assertRaises(ValueError):
-            controller.chapters.delete("other", ready_id)
+        self.assertEqual({entry["chapter_id"] for entry in remaining}, {chapter_id, ready_id})
 
         self._engine().config = {"raise_stream": RuntimeError("kaputt\nmit text")}
         fail_id = controller.prepare("owner", {}, "fake", "Geheimer Buchtext.", "fake:de")
         failed = self._wait_chapter("owner", fail_id, "failed")
+        self._wait_for(lambda: fail_id not in controller._prepare_jobs, 3.0, "prepare cleanup")
         self.assertEqual(failed["error"], "kaputt mit text")
         self.assertNotIn("Geheimer", failed["error"])
         self.assertEqual(self.store.finish_calls, [ready_id])
         self.assertEqual(len(controller.prepared_files.list()), 1)
 
-    def test_prepare_real_chapter_store_roundtrip(self) -> None:
-        real_store_holder: list[real_chapter_store.ChapterStore] = []
+    def test_prepare_prepared_file_save_failure_marks_chapter_failed(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x00AD)
+        with mock.patch.object(
+            controller.prepared_files, "open_writer", side_effect=OSError("disk full"),
+        ):
+            chapter_id = controller.prepare("owner", {}, "fake", "Eins.", "fake:de")
+            chapter = self._wait_chapter("owner", chapter_id, "failed")
+        self._wait_for(lambda: chapter_id not in controller._prepare_jobs, 3.0, "prepare cleanup")
+        self.assertEqual(chapter["state"], "failed")
+        self.assertTrue(chapter["error"])
+        self.assertIn("gespeichert", chapter["error"])
+        self.assertNotIn("disk full", chapter["error"])
+        self.assertEqual(self.store.finish_calls, [])
+        self.assertEqual(self.store.fail_calls, [(chapter_id, chapter["error"])])
+        self.assertEqual(controller.prepared_files.list(), [])
+        cache_dir = Path(self._tmp.name) / "cache" / "prepared_files"
+        self.assertEqual(list(cache_dir.glob("*.wav")), [])
+        self.assertEqual(list(cache_dir.glob(".pending-*")), [])
 
-        def make_store():
-            store = real_chapter_store.ChapterStore(root=Path(self._tmp.name) / "real-store")
-            real_store_holder.append(store)
-            return store
+    def test_prepare_prepared_file_write_failure_removes_temp_and_fails(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x00B2)
+        with mock.patch.object(
+            prepared_files.PreparedAudioWriter, "write_chunk", side_effect=OSError("disk full"),
+        ):
+            chapter_id = controller.prepare("owner", {}, "fake", "Eins.", "fake:de")
+            chapter = self._wait_chapter("owner", chapter_id, "failed")
+        self._wait_for(lambda: chapter_id not in controller._prepare_jobs, 3.0, "prepare cleanup")
+        self.assertEqual(chapter["state"], "failed")
+        self.assertIn("gespeichert", chapter["error"])
+        self.assertNotIn("disk full", chapter["error"])
+        self.assertEqual(self.store.finish_calls, [])
+        self.assertEqual(controller.prepared_files.list(), [])
+        cache_dir = Path(self._tmp.name) / "cache" / "prepared_files"
+        self.assertEqual(list(cache_dir.glob("*.wav")), [])
+        self.assertEqual(list(cache_dir.glob(".pending-*")), [])
 
-        real_module = SimpleNamespace(
-            ChapterStore=make_store, take_identity=real_chapter_store.take_identity,
+    def test_prepare_rejects_oversized_text_before_queueing(self) -> None:
+        controller = self._controller()
+        huge = "A" * (prepared_files.MAX_PREPARED_TEXT_CHARS + 1)
+        with self.assertRaises(ValueError) as ctx:
+            controller.prepare("owner", {}, "fake", huge, "fake:de")
+        self.assertEqual(str(ctx.exception), prepared_files.TEXT_TOO_LONG_MESSAGE)
+        self.assertEqual(controller.prepared_files.list(), [])
+        self.assertEqual(self.store.created, [])
+        self.assertEqual(self.factory.instances, [])
+
+    def test_prepare_streaming_writer_enforces_audio_ceiling_and_cleans_temp(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(
+            sample_rate=24000, chunk_frames=2400, chunks_per_call=1, base_fill=0x00B3,
         )
-        old_patch = self._chapter_patch
-        old_patch.stop()
-        patch = mock.patch.object(playback, "chapter_store", real_module)
-        patch.start()
-        self._chapter_patch = patch
-        self._patches = [patch if item is old_patch else item for item in self._patches]
+        with mock.patch.object(prepared_files, "MAX_PREPARED_AUDIO_BYTES", 1000):
+            chapter_id = controller.prepare("owner", {}, "fake", "Eins.", "fake:de")
+            chapter = self._wait_chapter("owner", chapter_id, "failed")
+        self._wait_for(lambda: chapter_id not in controller._prepare_jobs, 3.0, "prepare cleanup")
+        self.assertEqual(chapter["state"], "failed")
+        self.assertEqual(chapter["error"], prepared_files.AUDIO_TOO_LONG_MESSAGE)
+        self.assertEqual(self.store.finish_calls, [])
+        self.assertEqual(controller.prepared_files.list(), [])
+        cache_dir = Path(self._tmp.name) / "cache" / "prepared_files"
+        self.assertEqual(list(cache_dir.glob("*.wav")), [])
+        self.assertEqual(list(cache_dir.glob(".pending-*")), [])
+
+    def test_prepare_corrupt_file_index_fails_chapter_and_preserves_index(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x00AF)
+        cache_dir = Path(self._tmp.name) / "cache" / "prepared_files"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        index_path = cache_dir / "index.json"
+        index_path.write_text("{kaputt", encoding="utf-8")
+        chapter_id = controller.prepare("owner", {}, "fake", "Eins.", "fake:de")
+        chapter = self._wait_chapter("owner", chapter_id, "failed")
+        self._wait_for(lambda: chapter_id not in controller._prepare_jobs, 3.0, "prepare cleanup")
+        self.assertEqual(chapter["state"], "failed")
+        self.assertIn("beschädigt", chapter["error"])
+        self.assertEqual(self.store.finish_calls, [])
+        self.assertEqual(index_path.read_text(encoding="utf-8"), "{kaputt")
+        self.assertTrue(list(cache_dir.glob("index.json.corrupt-*")))
+        self.assertEqual(list(cache_dir.glob("*.wav")), [])
+
+    def test_prepare_finish_failure_removes_saved_prepared_file(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x00B0)
+        with mock.patch.object(self.store, "finish", side_effect=RuntimeError("finish kaputt")):
+            chapter_id = controller.prepare("owner", {}, "fake", "Eins.", "fake:de")
+            chapter = self._wait_chapter("owner", chapter_id, "failed")
+        self._wait_for(lambda: chapter_id not in controller._prepare_jobs, 3.0, "prepare cleanup")
+        self.assertEqual(chapter["state"], "failed")
+        self.assertIn("finish kaputt", chapter["error"])
+        self.assertEqual(self.store.finish_calls, [])
+        self.assertEqual(controller.prepared_files.list(), [])
+        cache_dir = Path(self._tmp.name) / "cache" / "prepared_files"
+        self.assertEqual(list(cache_dir.glob("*.wav")), [])
+        self.assertEqual(json.loads((cache_dir / "index.json").read_text(encoding="utf-8"))["files"], [])
+
+    def test_prepare_cancel_during_save_removes_saved_prepared_file(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x00B1)
+        original_save = prepared_files.PreparedAudioWriter.save
+
+        def save_then_cancel(writer):
+            entry = original_save(writer)
+            controller.cancel_chapter("owner", next(iter(self.store.chapters)))
+            return entry
+
+        with mock.patch.object(prepared_files.PreparedAudioWriter, "save", save_then_cancel):
+            chapter_id = controller.prepare("owner", {}, "fake", "Eins.", "fake:de")
+            chapter = self._wait_chapter("owner", chapter_id, "cancelled")
+        self._wait_for(lambda: chapter_id not in controller._prepare_jobs, 3.0, "prepare cleanup")
+        self.assertEqual(chapter["state"], "cancelled")
+        self.assertEqual(self.store.finish_calls, [])
+        self.assertEqual(controller.prepared_files.list(), [])
+        cache_dir = Path(self._tmp.name) / "cache" / "prepared_files"
+        self.assertEqual(list(cache_dir.glob("*.wav")), [])
+        self.assertEqual(list(cache_dir.glob(".pending-*")), [])
+
+    def test_prepare_real_chapter_store_roundtrip(self) -> None:
+        real_store_holder = self._use_real_chapter_store("real-store")
         try:
             controller = self._controller()
             self.factory.config.update(sample_rate=24000, chunk_frames=2400, chunks_per_call=1, base_fill=0x00AC)
@@ -1059,15 +1288,152 @@ class PlaybackFeatureTests(unittest.TestCase):
                             for c in real_store_holder[-1].list("owner-r")),
                 5.0, "real chapter ready",
             )
-            calls_before = len(self._engine().calls)
-            uid = controller.replay("owner-r", chapter_id, 1, 1.0, {"sentence": 50}, "rr-1")
-            chunks = self._drain(controller, uid)
-            self._wait_done(controller)
-            self.assertEqual(len(self._engine().calls), calls_before)
-            speech = self._speech_chunks(chunks)
-            self.assertEqual(speech[0]["meta"]["index"], 1)
-            self.assertEqual(speech[0]["meta"]["text"], "Zweiter Satz.")
-            self.assertEqual(self._silence_lengths(chunks), [])
+            chapter = next(
+                c for c in real_store_holder[-1].list("owner-r") if c["chapter_id"] == chapter_id
+            )
+            self.assertEqual(chapter["state"], "ready")
+            self.assertEqual(chapter["segments"], 2)
+            self.assertEqual(len(controller.prepared_files.list()), 1)
+        finally:
+            for controller in self._controllers:
+                controller.shutdown()
+            self._controllers.clear()
+
+    def test_prepare_zero_audio_fails_chapter_without_raw_files(self) -> None:
+        holder = self._use_real_chapter_store("real-zero-audio")
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=0, base_fill=0x00A1)
+        chapter_id = controller.prepare("owner-zero", {}, "fake", "Eins.", "fake:de")
+        self._wait_for(
+            lambda: any(c["chapter_id"] == chapter_id and c["state"] == "failed"
+                        for c in holder[-1].list("owner-zero")),
+            5.0, "chapter failed",
+        )
+        self._wait_for(lambda: chapter_id not in controller._prepare_jobs, 3.0, "prepare cleanup")
+        failed = next(c for c in holder[-1].list("owner-zero") if c["chapter_id"] == chapter_id)
+        self.assertEqual(failed["state"], "failed")
+        self.assertIn("keine Audiodaten", failed["error"])
+        self.assertEqual(failed["segments"], 0)
+        self.assertEqual(failed["bytes"], 0)
+        self.assertEqual(list(holder[-1]._root.rglob("*.pcm")), [])
+        self.assertEqual(list(holder[-1]._root.rglob("*.tmp")), [])
+        self.assertEqual(controller.prepared_files.list(), [])
+        cache_dir = Path(self._tmp.name) / "cache" / "prepared_files"
+        self.assertEqual(list(cache_dir.glob("*.wav")), [])
+        self.assertEqual(list(cache_dir.glob(".pending-*")), [])
+
+    def test_speak_owner_binding_enforced_for_next_and_finished(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x00C1)
+        owner, other = "a" * 32, "b" * 32
+        uid = controller.speak(
+            "fake", "Hallo.", "fake:de", 1.0, utterance_id="u-owned", owner=owner,
+        )
+        self.assertEqual(uid, "u-owned")
+        self._wait_for(
+            lambda: controller._feed is not None and controller._feed.buffered_seconds() > 0,
+            3.0, "feed buffered",
+        )
+        denied = controller.audio_next("u-owned", 0, 0.05, owner=other)
+        self.assertTrue(denied.get("denied"))
+        self.assertNotIn("pcm", denied)
+        self.assertFalse(controller.audio_finished("u-owned", owner=other))
+        self.assertFalse(controller._feed.finished_event.is_set())
+        self.assertTrue(controller.audio_next("u-owned", 0, 0.05, owner=None).get("denied"))
+        self.assertFalse(controller.audio_finished("u-owned", owner=None))
+        chunk = controller.audio_next("u-owned", 0, 1.0, owner=owner)
+        self.assertNotIn("denied", chunk)
+        self.assertEqual(chunk.get("seq"), 1)
+        self.assertIn("pcm", chunk)
+        self.assertTrue(controller.audio_finished("u-owned", owner=owner))
+        self._wait_for(
+            lambda: controller.state() == "idle" and controller._feed is None,
+            4.0, "owned playback done",
+        )
+
+    def test_speak_owner_binding_applies_to_pending_utterance(self) -> None:
+        controller = self._controller()
+        gate = threading.Event()
+        entered = threading.Event()
+        self.addCleanup(gate.set)
+        self.factory.config.update(
+            chunk_frames=480, chunks_per_call=1, base_fill=0x00C2,
+            load_gate=gate, load_entered=entered,
+        )
+        controller.preload("fake")
+        self.assertTrue(entered.wait(3.0), "preload did not start")
+        owner, other = "a" * 32, "b" * 32
+        uid = controller.speak(
+            "fake", "Hallo.", "fake:de", 1.0, utterance_id="u-pending", owner=owner,
+        )
+        self.assertTrue(controller.audio_next(uid, 0, 0.05, owner=other).get("denied"))
+        self.assertTrue(controller.audio_next(uid, 0, 0.05, owner=None).get("denied"))
+        pending = controller.audio_next(uid, 0, 0.05, owner=owner)
+        self.assertTrue(pending.get("pending"))
+        self.assertFalse(pending.get("denied"))
+        gate.set()
+        self._wait_for(lambda: controller._feed is not None, 4.0, "feed created")
+        self.assertTrue(controller.audio_finished(uid, owner=owner))
+        self._wait_for(
+            lambda: controller.state() == "idle" and controller._feed is None,
+            4.0, "pending playback done",
+        )
+
+    def test_audio_owner_check_allows_legacy_unowned_speak(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x00C3)
+        uid = controller.speak("fake", "Hallo.", "fake:de", 1.0, utterance_id="u-legacy")
+        self._wait_for(
+            lambda: controller._feed is not None and controller._feed.buffered_seconds() > 0,
+            3.0, "legacy feed buffered",
+        )
+        self.assertEqual(controller._feed.owner, None)
+        chunk = controller.audio_next(uid, 0, 1.0, owner="a" * 32)
+        self.assertNotIn("denied", chunk)
+        self.assertEqual(chunk.get("seq"), 1)
+        self.assertTrue(controller.audio_finished(uid, owner="a" * 32))
+        self._wait_for(
+            lambda: controller.state() == "idle" and controller._feed is None,
+            4.0, "legacy playback done",
+        )
+
+    def test_prepare_real_chapter_store_keeps_ready_and_prunes_terminal(self) -> None:
+        holder = self._use_real_chapter_store("real-store-prune")
+        try:
+            controller = self._controller()
+            self.factory.config.update(sample_rate=24000, chunk_frames=2400, chunks_per_call=1, base_fill=0x00AE)
+
+            def wait_state(owner: str, chapter_id: str, state: str, message: str) -> None:
+                self._wait_for(
+                    lambda: any(c["chapter_id"] == chapter_id and c["state"] == state
+                                for c in holder[-1].list(owner)),
+                    5.0, message,
+                )
+
+            first = controller.prepare("owner-e", 0, "fake", "Eins.", "fake:de")
+            wait_state("owner-e", first, "ready", "first ready")
+            second = controller.prepare("owner-e", 0, "fake", "Zwei.", "fake:de")
+            wait_state("owner-e", second, "ready", "second ready")
+            self.assertEqual({c["chapter_id"] for c in holder[-1].list("owner-e")}, {first, second})
+
+            self._engine().config.update(raise_stream=RuntimeError("kaputt"))
+            failed_ids: list[str] = []
+            for index in range(real_chapter_store.MAX_TERMINAL_CHAPTERS + 2):
+                failing = controller.prepare("owner-e", 0, "fake", f"Fehler {index}.", "fake:de")
+                wait_state("owner-e", failing, "failed", f"failed {index}")
+                self._wait_for(lambda cid=failing: cid not in controller._prepare_jobs, 3.0, "prepare cleanup")
+                failed_ids.append(failing)
+            listed = holder[-1].list("owner-e")
+            by_id = {c["chapter_id"]: c for c in listed}
+            self.assertIn(first, by_id)
+            self.assertIn(second, by_id)
+            self.assertEqual(by_id[first]["state"], "ready")
+            self.assertEqual(by_id[second]["state"], "ready")
+            remaining_failed = [cid for cid in failed_ids if cid in by_id]
+            self.assertEqual(len(remaining_failed), real_chapter_store.MAX_TERMINAL_CHAPTERS)
+            self.assertTrue(set(remaining_failed).issubset(set(failed_ids)))
+            self.assertEqual(list(holder[-1]._root.rglob("*.pcm")), [])
+            self.assertEqual(list(holder[-1]._root.rglob("manifest.json")), [])
         finally:
             for controller in self._controllers:
                 controller.shutdown()
@@ -1112,31 +1478,6 @@ class PlaybackFeatureTests(unittest.TestCase):
         self._wait_chapter("owner", chapter_id, "ready")
         self.assertFalse(hasattr(self._engine(), "chapter_backend"))
         self.assertEqual(self.store.finish_backends[-1], (chapter_id, _OMITTED))
-
-    def test_chapters_view_compatible_forwards_backend_only_for_loaded_omnivoice(self) -> None:
-        chapter_id = self._ready_chapter(owner="owner")
-        self.store.chapters[chapter_id]["backend"] = "cuda"
-        controller = self._controller()
-        model = {"id": "fake", "name": "Fake", "engine": "omnivoice"}
-
-        controller._adapter = SimpleNamespace(engine_id="omnivoice", chapter_backend="cuda")
-        self.assertTrue(controller.chapters.compatible("owner", chapter_id, model, "fake:de"))
-        self.assertEqual(self.store.compatible_backends[-1], ("owner", chapter_id, "cuda"))
-
-        controller._adapter = SimpleNamespace(engine_id="omnivoice", chapter_backend="bogus")
-        self.assertFalse(controller.chapters.compatible("owner", chapter_id, model, "fake:de"))
-        self.assertEqual(self.store.compatible_backends[-1], ("owner", chapter_id, "unknown"))
-
-        controller._adapter = SimpleNamespace(chapter_backend="vulkan")
-        self.store.chapters[chapter_id]["backend"] = "vulkan"
-        self.assertTrue(controller.chapters.compatible("owner", chapter_id, model, "fake:de"))
-        self.assertEqual(self.store.compatible_backends[-1], ("owner", chapter_id, "vulkan"))
-
-        # A loaded adapter of another engine keeps the legacy call without backend.
-        controller._adapter = SimpleNamespace(engine_id="qwen", chapter_backend="cuda")
-        self.assertTrue(controller.chapters.compatible("owner", chapter_id, model, "fake:de"))
-        self.assertIs(self.store.compatible_backends[-1][2], _OMITTED)
-        controller._adapter = None
 
     def test_parallel_production_during_blocked_feed_wait_is_counted_once(self) -> None:
         gate = threading.Event()
@@ -1221,6 +1562,7 @@ class PlaybackFeatureTests(unittest.TestCase):
             entries[:] = [{"word": "Alpha", "replacement": "EINS", "case_sensitive": True}]
             count["n"] = 0
             self.events.clear()
+            self.pronunciation_file.write_text('{"entries": []}', encoding="utf-8")
             gate2 = threading.Event()
             entered2 = threading.Event()
             self.factory.config.update(load_gate=gate2, load_entered=entered2, base_fill=0x00B2)
@@ -1235,6 +1577,83 @@ class PlaybackFeatureTests(unittest.TestCase):
             engine2 = self._engine()
             self.assertEqual(engine2.calls[0]["text"], "EINS.")
             self.assertEqual(self.identity_calls[-1][5], ["EINS."])
+
+    def test_dictionary_cache_reused_until_file_stamp_changes(self) -> None:
+        path = self.pronunciation_file
+        path.write_text(json.dumps({"entries": [
+            {"id": "pron-1", "word": "Alpha", "replacement": "EINS", "case_sensitive": True},
+        ]}), encoding="utf-8")
+        original_compile = playback.pronunciation.compile_dictionary
+        with mock.patch.object(playback.pronunciation, "list_entries",
+                               wraps=playback.pronunciation.list_entries) as list_mock, \
+                mock.patch.object(playback.pronunciation, "compile_dictionary",
+                                  wraps=original_compile) as compile_mock:
+            first, _seconds = playback._snapshot_dictionary()
+            second, _seconds = playback._snapshot_dictionary()
+            self.assertIs(first, second)
+            self.assertEqual(first.apply("Alpha."), "EINS.")
+            self.assertEqual(compile_mock.call_count, 1)
+            self.assertEqual(list_mock.call_count, 1)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"entries": [
+                {"id": "pron-2", "word": "Alpha", "replacement": "ZWEI", "case_sensitive": True},
+                {"id": "pron-3", "word": "Beta", "replacement": "DREI", "case_sensitive": True},
+            ]}), encoding="utf-8")
+            os.replace(tmp, path)
+            third, _seconds = playback._snapshot_dictionary()
+            self.assertEqual(third.apply("Alpha. Beta."), "ZWEI. DREI.")
+            self.assertEqual(compile_mock.call_count, 2)
+            self.assertEqual(list_mock.call_count, 2)
+            stat = path.stat()
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+            fourth, _seconds = playback._snapshot_dictionary()
+            self.assertIsNot(third, fourth)
+            self.assertEqual(fourth.apply("Alpha."), "ZWEI.")
+            self.assertEqual(compile_mock.call_count, 3)
+            self.assertEqual(list_mock.call_count, 3)
+
+    def test_dictionary_cache_handles_corrupt_and_missing_registry(self) -> None:
+        path = self.pronunciation_file
+        empty_a, _seconds = playback._snapshot_dictionary()
+        self.assertEqual(empty_a.apply("Alpha."), "Alpha.")
+        path.write_text("{ kaputt", encoding="utf-8")
+        with self.assertLogs(level="WARNING") as logs:
+            empty_b, _seconds = playback._snapshot_dictionary()
+        self.assertEqual(empty_b.apply("Alpha."), "Alpha.")
+        self.assertIn("Aussprache-Wörterbuch nicht lesbar", "\n".join(logs.output))
+        with mock.patch.object(playback.pronunciation, "compile_dictionary",
+                               wraps=playback.pronunciation.compile_dictionary) as compile_mock:
+            empty_c, _seconds = playback._snapshot_dictionary()
+            self.assertIs(empty_b, empty_c)
+            self.assertEqual(compile_mock.call_count, 0)
+        path.write_text(json.dumps({"entries": [
+            {"id": "pron-fix", "word": "Alpha", "replacement": "EINS", "case_sensitive": True},
+        ]}), encoding="utf-8")
+        fixed, _seconds = playback._snapshot_dictionary()
+        self.assertEqual(fixed.apply("Alpha."), "EINS.")
+        path.unlink()
+        gone, _seconds = playback._snapshot_dictionary()
+        self.assertEqual(gone.apply("Alpha."), "Alpha.")
+
+    def test_dictionary_compile_not_respent_per_speak_and_prepare(self) -> None:
+        self.pronunciation_file.write_text(json.dumps({"entries": [
+            {"id": "pron-speak", "word": "Alpha", "replacement": "EINS", "case_sensitive": True},
+        ]}), encoding="utf-8")
+        original_compile = playback.pronunciation.compile_dictionary
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x00C7)
+        with mock.patch.object(playback.pronunciation, "compile_dictionary",
+                               wraps=original_compile) as compile_mock:
+            for _ in range(2):
+                self.events.clear()
+                uid = controller.speak("fake", "Alpha.", "fake:de", 1.0)
+                self._drain(controller, uid)
+                self._wait_done(controller)
+            chapter_id = controller.prepare("owner-cache", 0, "fake", "Alpha.", "fake:de")
+            self._wait_chapter("owner-cache", chapter_id, "ready")
+            self.assertEqual(compile_mock.call_count, 1)
+        calls = [call["text"] for call in self._engine().calls]
+        self.assertEqual(calls, ["EINS.", "EINS.", "EINS."])
 
     def test_direct_do_speak_with_manual_job_stays_compatible(self) -> None:
         controller = self._controller()
@@ -1331,36 +1750,6 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertTrue(failed["error"])
         self._wait_for(lambda: failing.state() == "idle", 3.0, "prepare error idle")
 
-    def test_live_and_replay_pcm_match_for_identical_deterministic_chunks(self) -> None:
-        text = "Eins.\n\nZwei.\n\nDrei."
-        pauses = {"sentence": 0, "line": 0, "paragraph": 100}
-        self.factory.config.update(
-            sample_rate=24000, chunk_frames=1200, chunks_per_call=2, base_fill=0x00C1,
-        )
-        live = self._controller()
-        uid = live.speak("fake", text, "fake:de", 1.0, pauses_ms=pauses)
-        live_chunks = self._drain(live, uid)
-        self._wait_done(live)
-        live_metrics = self.events["metrics"][-1]
-
-        self.events.clear()
-        prepare_controller = self._controller()
-        chapter_id = prepare_controller.prepare("owner-pcm", 0, "fake", text, "fake:de")
-        self._wait_chapter("owner-pcm", chapter_id, "ready")
-        replay_uid = prepare_controller.replay("owner-pcm", chapter_id, 0, 1.0, pauses, "replay-pcm")
-        replay_chunks = self._drain(prepare_controller, replay_uid)
-        self._wait_done(prepare_controller)
-        replay_metrics = self.events["metrics"][-1]
-
-        def stream(chunks):
-            return [(chunk["meta"], chunk["pcm"]) for chunk in chunks]
-
-        self.assertEqual(stream(live_chunks), stream(replay_chunks))
-        self.assertEqual(self._silence_lengths(live_chunks), [4800, 4800])
-        self.assertAlmostEqual(live_metrics["speech_seconds"], replay_metrics["speech_seconds"], places=3)
-        self.assertAlmostEqual(live_metrics["audio_seconds"], replay_metrics["audio_seconds"], places=3)
-
-
     def test_backend_exception_logs_redact_private_marker_but_ui_keeps_error(self) -> None:
         marker_speak = "PRIVATE_SPEAK_MARKER_4711"
         controller = self._controller()
@@ -1395,16 +1784,6 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertIn(marker_prepare, failed["error"])
 
     # -- audit regressions: findings 4, 5, 6, 18 and integration points --------------
-    def _ready_chapter(self, chapter_id: str = "ready-1", owner: str = "owner") -> str:
-        pcm = pcm_bytes(0x0022, 2400)
-        self.store.chapters[chapter_id] = {
-            "chapter_id": chapter_id, "owner": owner, "origin": 0, "state": "ready",
-            "identity": {"version": 1, "marker": "fake"},
-            "spans": [("Hallo.", 0, 6)], "boundaries": [""],
-            "segments": [[(pcm, 24000)]], "error": "", "deleted": False,
-        }
-        return chapter_id
-
     def test_paused_producer_with_abandoned_browser_ends_after_paused_grace(self):
         controller = self._controller()
         self.factory.config.update(
@@ -1504,79 +1883,6 @@ class PlaybackFeatureTests(unittest.TestCase):
         finally:
             gate.set()
 
-    def test_superseded_pending_replay_closes_handle_and_releases_pin(self):
-        chapter_id = self._ready_chapter()
-        gate = threading.Event()
-        entered = threading.Event()
-        self.factory.config.update(
-            chunk_frames=480, chunks_per_call=1, base_fill=0x64,
-            load_gate=gate, load_entered=entered,
-        )
-        controller = self._controller()
-        controller.preload("fake")
-        self.assertTrue(entered.wait(3.0), "preload did not start")
-        controller.replay("owner", chapter_id, 0, 1.0, None, "rep-old")
-        handle = self.store.handles[-1]
-        self.assertEqual(self.store.pins.get(chapter_id), 1)
-        uid = controller.speak("fake", "Neu.", "fake:de", 1.0, utterance_id="speak-new")
-        self.assertTrue(handle.closed)
-        self.assertEqual(self.store.pins.get(chapter_id, 0), 0)
-        self.assertTrue(controller.audio_next("rep-old", 0, 0.05).get("stale"))
-        gate.set()
-        chunks = self._drain(controller, uid)
-        self._wait_done(controller)
-        self.assertEqual([c["meta"]["text"] for c in self._speech_chunks(chunks)], ["Neu."])
-        self.assertEqual([call["text"] for call in self._engine().calls], ["Neu."])
-
-    def test_replay_cancel_during_and_after_verification(self):
-        chapter_id = self._ready_chapter()
-        controller = self._controller()
-        cancel_event = threading.Event()
-        self.store.on_open_replay = lambda passed: cancel_event.set()
-        with self.assertRaises(ValueError):
-            controller.replay("owner", chapter_id, 0, 1.0, None, "rep-cancel", cancel=cancel_event)
-        self.assertIs(self.store.open_cancel_calls[-1], cancel_event)
-        handle = self.store.handles[-1]
-        self.assertTrue(handle.closed)
-        self.assertEqual(self.store.pins.get(chapter_id, 0), 0)
-        self.assertIsNone(controller._pending_utterance)
-        self.assertEqual(controller._commands.qsize(), 0)
-        self.assertEqual(self.factory.instances, [])
-
-        opened = len(self.store.open_calls)
-        preset = threading.Event()
-        preset.set()
-        with self.assertRaises(ValueError):
-            controller.replay("owner", chapter_id, 0, 1.0, None, "rep-preset", cancel=preset)
-        self.assertEqual(len(self.store.open_calls), opened)
-
-        # Cancel racing in after verification but before the queued replay starts.
-        self.store.on_open_replay = None
-        gate = threading.Event()
-        entered = threading.Event()
-        self.factory.config.update(
-            chunk_frames=480, chunks_per_call=1, base_fill=0x65,
-            load_gate=gate, load_entered=entered,
-        )
-        controller2 = self._controller()
-        controller2.preload("fake")
-        self.assertTrue(entered.wait(3.0), "preload did not start")
-        race_cancel = threading.Event()
-        uid = controller2.replay("owner", chapter_id, 0, 1.0, None, "rep-race", cancel=race_cancel)
-        race_handle = self.store.handles[-1]
-        race_cancel.set()
-        gate.set()
-        self._wait_for(
-            lambda: race_handle.closed and controller2._pending_utterance is None
-            and controller2.state() == "idle",
-            3.0, "cancelled replay cleanup",
-        )
-        self.assertNotIn("playing", self.events.get("states", []))
-        self.assertEqual(self.store.pins.get(chapter_id, 0), 0)
-        self.assertEqual(self._engine().calls, [])
-        result = controller2.audio_next(uid, 0, 0.05)
-        self.assertTrue(result.get("stale") or result.get("done"))
-
     def test_pause_inside_blocked_adapter_call_excluded_from_metrics(self):
         for gate_index in (0, 1):
             with self.subTest(gate_index=gate_index):
@@ -1634,6 +1940,19 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertEqual(len(calls[0][1]), 3)
         self.assertEqual(self._silence_lengths(chunks), [4800, 9600])
 
+    def test_live_sentence_pauses_after_exclamation_and_question(self) -> None:
+        controller = self._controller()
+        self.factory.config.update(chunk_frames=1200, chunks_per_call=1, base_fill=0x0046)
+        text = "Hallo! Wie geht es? Gut."
+        with mock.patch.object(segmentation, "boundaries", side_effect=AssertionError("no precompute")):
+            uid = controller.speak(
+                "fake", text, "fake:de", 1.0, pauses_ms={"sentence": 100},
+            )
+            chunks = self._drain(controller, uid)
+            self._wait_done(controller)
+        self.assertEqual(len(self._engine().calls), 3)
+        self.assertEqual(self._silence_lengths(chunks), [4800, 4800])
+
     def test_prepare_keeps_boundaries_scan_and_identity_call(self):
         controller = self._controller()
         self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x45)
@@ -1651,15 +1970,6 @@ class PlaybackFeatureTests(unittest.TestCase):
         self.assertEqual(len(chapter["spans"]), 2)
         self.assertEqual(chapter["boundaries"], ["paragraph", ""])
         self.assertEqual(len(self.identity_calls), 1)
-
-    def test_chapters_view_compatible_forwards_to_store(self):
-        chapter_id = self._ready_chapter(owner="owner")
-        controller = self._controller()
-        model = {"id": "fake", "name": "Fake", "engine": "omnivoice"}
-        self.assertTrue(controller.chapters.compatible("owner", chapter_id, model, "fake:de"))
-        stored = self.store.compatible_calls[-1]
-        self.assertEqual((stored[0], stored[1], stored[3]), ("owner", chapter_id, "fake:de"))
-        self.assertEqual(stored[2], model)
 
     def test_prepare_emits_single_idle_after_cancel_cleanup(self):
         cancel_waiting = threading.Event()
@@ -1793,6 +2103,124 @@ class PlaybackFeatureTests(unittest.TestCase):
         controller.shutdown()
         self.assertLess(time.monotonic() - started, 2.0)
         self.assertFalse(controller._thread.is_alive())
+
+
+class WsolaVectorizationTests(unittest.TestCase):
+    @staticmethod
+    def _reference_best_candidate(stretcher, lo: int, hi: int, nominal: int) -> int:
+        """The original per-candidate Python loop, kept as the semantic reference."""
+        if stretcher._tail is None or hi <= lo:
+            return min(max(nominal, lo), hi)
+        target = stretcher._tail
+        hop = stretcher.hop
+        target_norm = float(np.sqrt(np.dot(target, target))) + 1e-9
+        search = float(max(1, stretcher.search))
+        best_candidate = min(max(nominal, lo), hi)
+        best_score = -np.inf
+        for candidate in range(lo, hi + 1):
+            segment = stretcher._buf[candidate: candidate + hop]
+            denom = float(np.sqrt(np.dot(segment, segment))) * target_norm + 1e-9
+            correlation = float(np.dot(segment, target)) / denom
+            distance = (candidate - nominal) / search
+            score = correlation - 0.15 * distance * distance
+            if score > best_score:
+                best_score = score
+                best_candidate = candidate
+        return best_candidate
+
+    @staticmethod
+    def _run(pcm: bytes, speed: float, step: int = 9600) -> bytes:
+        stretcher = audio.StreamingTimeStretcher(24000, speed)
+        pieces = [stretcher.feed(pcm[pos: pos + step]) for pos in range(0, len(pcm), step)]
+        pieces.append(stretcher.flush())
+        return b"".join(pieces)
+
+    @staticmethod
+    def _pcm(seconds: float, freq: float = 330.0, noise: float = 0.1, seed: int = 7) -> bytes:
+        t = np.arange(int(round(seconds * 24000))) / 24000.0
+        samples = 0.3 * np.sin(2 * np.pi * freq * t)
+        if noise:
+            samples = samples + noise * np.random.default_rng(seed).standard_normal(t.size)
+        return np.clip(np.rint(samples * 32768), -32768, 32767).astype("<i2").tobytes()
+
+    def test_best_candidate_matches_reference_loop(self) -> None:
+        rng = np.random.default_rng(1234)
+        buffers = [
+            rng.standard_normal(4000).astype(np.float32),
+            (0.4 * np.sin(2 * np.pi * 330 * np.arange(4000) / 24000.0)).astype(np.float32),
+            np.zeros(4000, dtype=np.float32),
+            np.ones(4000, dtype=np.float32),
+        ]
+        for search in (192, 32, 0):
+            for buffer in buffers:
+                stretcher = audio.StreamingTimeStretcher(24000, 1.1)
+                stretcher._buf = buffer.copy()
+                stretcher.search = search
+                stretcher._tail = buffer[300:300 + stretcher.hop].copy()
+                for nominal in (500, 777, 1500, 2000):
+                    lo = max(0, nominal - 192)
+                    hi = min(len(buffer) - stretcher.frame, nominal + 192)
+                    expected = self._reference_best_candidate(stretcher, lo, hi, nominal)
+                    actual = stretcher._best_candidate(lo, hi, nominal)
+                    self.assertEqual(
+                        actual, expected,
+                        msg=f"search={search} nominal={nominal} buffer={buffer[:4].tolist()}",
+                    )
+
+    def test_best_candidate_edge_cases_and_nominal_preference(self) -> None:
+        stretcher = audio.StreamingTimeStretcher(24000, 1.1)
+        stretcher._buf = np.ones(4000, dtype=np.float32)
+        stretcher._tail = None
+        self.assertEqual(stretcher._best_candidate(100, 500, 999), 500)
+        self.assertEqual(stretcher._best_candidate(100, 500, 10), 100)
+        stretcher._tail = np.ones(stretcher.hop, dtype=np.float32)
+        self.assertEqual(stretcher._best_candidate(100, 100, 10), 100)
+        self.assertEqual(stretcher._best_candidate(500, 100, 300), 100)
+        # Equal matches everywhere: the candidate nearest the nominal position must win.
+        self.assertEqual(stretcher._best_candidate(100, 500, 300), 300)
+        self.assertEqual(stretcher._best_candidate(100, 500, 900), 500)
+
+    def test_streaming_chunk_boundaries_and_quality(self) -> None:
+        pcm = self._pcm(1.5, noise=0.0, seed=7)
+        outputs = [self._run(pcm, 1.5, step) for step in (200, 4096, 48000)]
+        self.assertTrue(all(out == outputs[0] for out in outputs))
+        samples = np.frombuffer(outputs[0], dtype="<i2").astype(np.float32)
+        self.assertAlmostEqual(len(samples) / 24000.0, 1.5 / 1.5, delta=0.06)
+        crossings = np.sum((samples[:-1] <= 0) & (samples[1:] > 0))
+        self.assertAlmostEqual(crossings / (len(samples) / 24000.0), 330.0, delta=12.0)
+
+        empty = audio.StreamingTimeStretcher(24000, 1.5)
+        self.assertEqual(empty.feed(b""), b"")
+        self.assertIsInstance(empty.flush(), bytes)
+        self.assertEqual(empty.flush(), b"")
+        tiny = audio.StreamingTimeStretcher(24000, 1.5)
+        self.assertIsInstance(tiny.feed(pcm[:200]), bytes)
+        self.assertIsInstance(tiny.flush(), bytes)
+
+    def test_vectorized_wsola_is_much_faster_than_legacy_loop(self) -> None:
+        pcm = self._pcm(10.0, freq=330.0, noise=0.0, seed=11)
+        original = audio.StreamingTimeStretcher._best_candidate
+        audio.StreamingTimeStretcher._best_candidate = self._reference_best_candidate
+        try:
+            started = time.perf_counter()
+            legacy_out = self._run(pcm, 1.1)
+            legacy_seconds = time.perf_counter() - started
+        finally:
+            audio.StreamingTimeStretcher._best_candidate = original
+        started = time.perf_counter()
+        new_out = self._run(pcm, 1.1)
+        new_seconds = time.perf_counter() - started
+
+        self.assertEqual(len(new_out), len(legacy_out))
+        # Generous margin: the loop takes ~20x longer on the reference machine.
+        self.assertLess(new_seconds, legacy_seconds * 0.6,
+                        f"new={new_seconds:.4f}s legacy={legacy_seconds:.4f}s")
+        new_samples = np.frombuffer(new_out, dtype="<i2").astype(np.float32)
+        legacy_samples = np.frombuffer(legacy_out, dtype="<i2").astype(np.float32)
+        self.assertLess(float(np.mean(np.abs(new_samples - legacy_samples))) / 32768.0, 0.01)
+        self.assertAlmostEqual(len(new_out) / 2 / 24000.0, 10.0 / 1.1, delta=0.06)
+        crossings = np.sum((new_samples[:-1] <= 0) & (new_samples[1:] > 0))
+        self.assertAlmostEqual(crossings / (len(new_samples) / 24000.0), 330.0, delta=12.0)
 
 
 if __name__ == "__main__":
