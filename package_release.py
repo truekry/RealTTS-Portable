@@ -12,6 +12,8 @@ hinein. Der Quell-/Release-Ordner wird nie verändert oder gelöscht.
 Optionale DLL-Bundles (bin/qwen-cuda, bin/omnivoice-cuda, bin/omnivoice-fast)
 werden automatisch geprüft, sobald dort Dateien vorhanden sind, oder per
 --with-qwen-cuda, --with-omnivoice-cuda bzw. --with-omnivoice-fast erzwungen.
+bin/qwen-cuda und bin/omnivoice-fast sind die Standard-Laufzeiten, bin/omnivoice-cuda
+ist das optionale CUDA-Plugin.
 Fehlende, unerwartete oder nicht gegen die festen SHA-256-Pins geprüfte Dateien
 verhindern den Paketbau. Die Pins kommen ausschließlich aus den einfachen
 Literal-Konstanten QWEN_CANDIDATE_SHA256, OMNIVOICE_CUDA_PLUGIN_SHA256,
@@ -64,7 +66,7 @@ REQUIRED_FILES = (
 BUNDLE_SPECS = {
     "qwen_cuda": {
         "directory": "bin/qwen-cuda",
-        "label": "Qwen-CUDA-Kandidat",
+        "label": "Qwen-CUDA-Laufzeit",
         "pin_name": "QWEN_CANDIDATE_SHA256",
         "files": (
             "qwen.dll",
@@ -84,7 +86,7 @@ BUNDLE_SPECS = {
     },
     "omnivoice_fast": {
         "directory": "bin/omnivoice-fast",
-        "label": "OmniVoice-Fast (Opt-in)",
+        "label": "OmniVoice-Fast (Standard)",
         "pin_name": "OMNIVOICE_FAST_BINARY_SHA256",
         "manifest_pin_name": "OMNIVOICE_FAST_MANIFEST_SHA256",
         "manifest_file": "checksums.sha256",
@@ -523,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--zip", action="store_true", help="Zusätzlich <dest>.zip erzeugen")
     parser.add_argument(
         "--with-qwen-cuda", action="store_true",
-        help="Optionales Qwen-CUDA-Bundle bin/qwen-cuda erzwingen und hashgeprüft verlangen",
+        help="Qwen-CUDA-Bundle bin/qwen-cuda (Standard) erzwingen und hashgeprüft verlangen",
     )
     parser.add_argument(
         "--with-omnivoice-cuda", action="store_true",
@@ -531,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--with-omnivoice-fast", action="store_true",
-        help="Optionales OmniVoice-Fast-Bundle bin/omnivoice-fast erzwingen und hashgeprüft verlangen",
+        help="OmniVoice-Fast-Bundle bin/omnivoice-fast (Standard) erzwingen und hashgeprüft verlangen",
     )
     args = parser.parse_args(argv)
     try:

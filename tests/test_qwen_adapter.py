@@ -103,6 +103,10 @@ class QwenLoadCancelTests(unittest.TestCase):
                 with self.assertRaises(LoadCancelled):
                     adapter.load(root, cancel=cancel)
             self.assertEqual(len(constructed), 1)
+            self.assertEqual(
+                constructed[0]["library_path"],
+                Path(ROOT / "bin" / "qwen-cuda" / "qwen.dll").resolve(),
+            )
             self.assertTrue(shutdown_called.is_set(), "gestopptes Laden muss die native Engine freigeben")
             self.assertIsNone(adapter._engine)
 
@@ -489,11 +493,6 @@ class QwenCandidateLibraryTests(unittest.TestCase):
         self.assertTrue(captured[0]["local_files_only"])
         self.assertTrue(captured[0]["warmup"])
 
-    def test_no_candidate_passes_none(self) -> None:
-        captured = self._load_with_candidate(None)
-        self.assertEqual(len(captured), 1)
-        self.assertIsNone(captured[0]["library_path"])
-
     def test_engine_value_error_for_bad_library_is_wrapped_as_engine_error(self) -> None:
         class FailingQwenEngine:
             def __init__(self, **kwargs):
@@ -513,7 +512,10 @@ class QwenCandidateLibraryTests(unittest.TestCase):
             adapter = QwenAdapter(_MODEL_WITH_FILES)
             with mock.patch("core.hardware.detect_gpu", return_value=_FakeGpu()), \
                     mock.patch.dict(sys.modules, {"RealtimeTTS": module}), \
-                    mock.patch.object(generation, "qwen_candidate_library", return_value=None):
+                    mock.patch.object(
+                        generation, "qwen_candidate_library",
+                        return_value=Path("bin/qwen-cuda/qwen.dll"),
+                    ):
                 with self.assertRaises(EngineError) as ctx:
                     adapter.load(root)
         self.assertIn("fremde oder fehlende DLL", str(ctx.exception))
@@ -535,7 +537,7 @@ class QwenCandidateLibraryTests(unittest.TestCase):
                     ):
                 with self.assertRaises(EngineError) as ctx:
                     adapter.load(root)
-        self.assertIn("Qwen-Laufzeitkandidat", str(ctx.exception))
+        self.assertIn("Qwen-Laufzeit", str(ctx.exception))
         self.assertIn("Kandidat fehlt", str(ctx.exception))
         self.assertEqual(captured, [], "invalid candidate must be rejected before QwenEngine construction")
         self.assertIsNone(adapter._engine)

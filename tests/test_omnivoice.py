@@ -103,7 +103,8 @@ class OmniVoiceCatalogTests(unittest.TestCase):
         self.assertTrue(model["capabilities"]["voice_cloning"])
         self.assertEqual(len(model["files"]), 2)
         omni = model["omnivoice"]
-        self.assertTrue((ROOT / omni["binary"]).is_file(), f"runtime missing: {omni['binary']}")
+        fast_binary = ROOT / "bin" / "omnivoice-fast" / Path(omni["binary"]).name
+        self.assertTrue(fast_binary.is_file(), f"runtime missing: {fast_binary}")
         self.assertTrue(str(omni["base"]).endswith(".gguf"))
         self.assertTrue(str(omni["tokenizer"]).endswith(".gguf"))
         names = {l["code"]: l["name"] for l in omni["languages"]}
@@ -747,12 +748,60 @@ class _CancelDuringWarmupHttp:
         raise AssertionError(f"Unerwarteter HTTP-Aufruf: {method} {path}")
 
 
+_FAST_EXE_CLI = "omnivoice-tts-windows-x86_64.exe"
+_FAST_EXE_SERVER = "tts-server-windows-x86_64.exe"
+_FAST_DLL_NAMES = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll")
+_FAST_FILE_DATA = {
+    _FAST_EXE_CLI: b"fast-cli",
+    _FAST_EXE_SERVER: b"fast-server",
+    **{name: b"vc-runtime-" + name.encode("ascii") for name in _FAST_DLL_NAMES},
+}
+
+
+def _fast_pins() -> tuple[dict[str, str], str]:
+    import hashlib
+    file_hashes = {
+        name: hashlib.sha256(data).hexdigest() for name, data in _FAST_FILE_DATA.items()
+    }
+    manifest_bytes = "".join(
+        f"{file_hashes[name]}  {name}\n" for name in sorted(_FAST_FILE_DATA)
+    ).encode("utf-8")
+    return file_hashes, hashlib.sha256(manifest_bytes).hexdigest()
+
+
+def _install_fast_pins(testcase: unittest.TestCase) -> None:
+    file_hashes, manifest_hash = _fast_pins()
+    patches = [
+        mock.patch.object(generation, "OMNIVOICE_FAST_BINARY_SHA256", file_hashes),
+        mock.patch.object(generation, "OMNIVOICE_FAST_MANIFEST_SHA256", manifest_hash),
+        mock.patch.object(generation, "OMNIVOICE_FAST_BUILD", "fixture fast build"),
+        mock.patch.dict(generation._omnivoice_cache, {}, clear=True),
+        mock.patch.dict(generation._hash_cache, {}, clear=True),
+    ]
+    for patch in patches:
+        patch.start()
+        testcase.addCleanup(patch.stop)
+
+
+def _write_fast_bundle(fast_dir: Path) -> None:
+    fast_dir.mkdir(parents=True, exist_ok=True)
+    for name, data in _FAST_FILE_DATA.items():
+        (fast_dir / name).write_bytes(data)
+    file_hashes, _ = _fast_pins()
+    lines = [f"{file_hashes[name]}  {name}" for name in sorted(_FAST_FILE_DATA)]
+    (fast_dir / "checksums.sha256").write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+
+
 class OmniVoiceLoadAndRestartCancelTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _install_fast_pins(self)
+
     def _model_root(self) -> tuple[tempfile.TemporaryDirectory, Path, dict]:
         tmp = tempfile.TemporaryDirectory(prefix="realtts-omni-fake-")
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        return tmp, root, _fake_omni_model(root)
+        model, _omni_dir, _plugin = _layout_omni(root)
+        return tmp, root, model
 
     def test_load_preset_cancel_raises_before_setup(self) -> None:
         _tmp, root, model = self._model_root()
@@ -1189,16 +1238,15 @@ class OmniVoicePerformanceTests(unittest.TestCase):
 
 
 def _layout_omni(root: Path, *, with_server: bool = True) -> tuple[dict, Path, Path]:
-    """Create the shipped relative layout bin/omnivoice + bin/omnivoice-cuda under root."""
+    """Create the standard layout bin/omnivoice + bin/omnivoice-fast under root."""
     omni_dir = root / "bin" / "omnivoice"
+    fast_dir = root / "bin" / "omnivoice-fast"
     plugin_dir = root / "bin" / "omnivoice-cuda"
     omni_dir.mkdir(parents=True, exist_ok=True)
     plugin_dir.mkdir(parents=True, exist_ok=True)
-    (omni_dir / "omnivoice-tts-windows-x86_64.exe").write_bytes(b"fake")
+    _write_fast_bundle(fast_dir)
     (omni_dir / "base.gguf").write_bytes(b"base")
     (omni_dir / "tokenizer.gguf").write_bytes(b"token")
-    if with_server:
-        (omni_dir / "tts-server-windows-x86_64.exe").write_bytes(b"fake")
     plugin = plugin_dir / "ggml-cuda.dll"
     plugin.write_bytes(b"cuda-plugin")
     for package, names in (
@@ -1219,6 +1267,17 @@ def _layout_omni(root: Path, *, with_server: bool = True) -> tuple[dict, Path, P
     return model, omni_dir, plugin
 
 
+def _load_cli_only(adapter: OmniVoiceAdapter, root: Path) -> None:
+    layout = generation.omnivoice_runtime_layout(adapter.model, root=root)
+    adapter._binary = Path(layout["binary"])
+    adapter._server_binary = None
+    adapter._base = (root / adapter._omni["base"]).resolve()
+    adapter._tokenizer = (root / adapter._omni["tokenizer"]).resolve()
+    adapter._runtime_cwd = Path(layout["cwd"])
+    adapter._root = root
+    adapter._loaded = True
+
+
 def _wav_script(stderr_line: str = "") -> str:
     return (
         "import sys; "
@@ -1237,6 +1296,7 @@ class OmniVoiceBackendContractTests(unittest.TestCase):
     """Simulated E/F contract tests; no native runtime, GPU or network is touched."""
 
     def setUp(self) -> None:
+        _install_fast_pins(self)
         self.tmp = tempfile.TemporaryDirectory(prefix="realtts-omni-contract-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -1336,11 +1396,12 @@ class OmniVoiceBackendContractTests(unittest.TestCase):
         self.gpu.assert_called_once()
         entries = env["PATH"].split(os.pathsep)
         expected_front = [
+            str(self.omni_dir.resolve()),
             str(self.plugin.parent.resolve()),
             str((self.root / "python_embeded" / "Lib" / "site-packages" / "nvidia" / "cublas" / "bin").resolve()),
             str((self.root / "python_embeded" / "Lib" / "site-packages" / "nvidia" / "cuda_runtime" / "bin").resolve()),
         ]
-        self.assertEqual(entries[:3], expected_front)
+        self.assertEqual(entries[:4], expected_front)
         path_entries = [entry.lower() for entry in entries]
         self.assertNotIn(str(self.qwen_dir).lower(), path_entries)
         self.assertNotIn(str(self.toolkit_dir).lower(), path_entries)
@@ -1435,11 +1496,12 @@ class OmniVoiceBackendContractTests(unittest.TestCase):
             )
         entries = env["PATH"].split(os.pathsep)
         expected_front = [
+            str(self.omni_dir.resolve()),
             str(self.plugin.parent.resolve()),
             str((self.root / "python_embeded" / "Lib" / "site-packages" / "nvidia" / "cublas" / "bin").resolve()),
             str((self.root / "python_embeded" / "Lib" / "site-packages" / "nvidia" / "cuda_runtime" / "bin").resolve()),
         ]
-        self.assertEqual(entries[:3], expected_front)
+        self.assertEqual(entries[:4], expected_front)
         lowered = [entry.lower() for entry in entries]
         self.assertNotIn(str(self.qwen_dir).lower(), lowered)
         self.assertNotIn(str(self.toolkit_dir).lower(), lowered)
@@ -1557,7 +1619,7 @@ class OmniVoiceBackendContractTests(unittest.TestCase):
         os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
         adapter = OmniVoiceAdapter(model)
         self.addCleanup(adapter.unload)
-        adapter.load(self.root / "noserver")
+        _load_cli_only(adapter, self.root / "noserver")
         calls: list[str] = []
 
         def fake_run(argv, text, cancel, cpu):
@@ -1583,7 +1645,7 @@ class OmniVoiceBackendContractTests(unittest.TestCase):
         os.environ["REALTTS_OMNIVOICE_BACKEND"] = "auto"
         adapter = OmniVoiceAdapter(model)
         self.addCleanup(adapter.unload)
-        adapter.load(self.root / "bothfail")
+        _load_cli_only(adapter, self.root / "bothfail")
         calls: list[str] = []
         envs: list[dict[str, str]] = []
 
@@ -1706,7 +1768,7 @@ class OmniVoiceBackendContractTests(unittest.TestCase):
         model, omni_dir, plugin = _layout_omni(self.root / "cancel", with_server=False)
         adapter = OmniVoiceAdapter(model)
         self.addCleanup(adapter.unload)
-        adapter.load(self.root / "cancel")
+        _load_cli_only(adapter, self.root / "cancel")
         calls: list[str] = []
 
         def fake_run(argv, text, cancel, cpu):
@@ -1734,7 +1796,7 @@ class OmniVoiceBackendContractTests(unittest.TestCase):
         model, omni_dir, plugin = _layout_omni(self.root / "texterr", with_server=False)
         adapter = OmniVoiceAdapter(model)
         self.addCleanup(adapter.unload)
-        adapter.load(self.root / "texterr")
+        _load_cli_only(adapter, self.root / "texterr")
         calls: list[str] = []
 
         def fake_run(argv, text, cancel, cpu):
@@ -1759,7 +1821,7 @@ class OmniVoiceBackendContractTests(unittest.TestCase):
         model, omni_dir, plugin = _layout_omni(self.root / "dup", with_server=False)
         adapter = OmniVoiceAdapter(model)
         self.addCleanup(adapter.unload)
-        adapter.load(self.root / "dup")
+        _load_cli_only(adapter, self.root / "dup")
         calls: list[str] = []
         os.environ["REALTTS_OMNIVOICE_BACKEND"] = "cuda"
 
@@ -2073,6 +2135,7 @@ class OmniVoiceRealDirectoryCheckTests(unittest.TestCase):
     """Use the real F directory check with a temporary foreign plugin before every Popen."""
 
     def setUp(self) -> None:
+        _install_fast_pins(self)
         self.tmp = tempfile.TemporaryDirectory(prefix="realtts-omni-dircheck-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "layout"

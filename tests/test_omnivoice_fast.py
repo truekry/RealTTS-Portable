@@ -1,4 +1,4 @@
-"""Fixtures for the opt-in OmniVoice Fast overlay (no GPU, no real child start).
+"""Fixtures for the OmniVoice Fast runtime (no GPU, no real child start).
 
 Run: python tests/test_omnivoice_fast.py
 """
@@ -48,19 +48,17 @@ def _write_manifest(directory: Path, names: tuple[str, ...]) -> str:
 
 
 def _layout(root: Path) -> dict:
-    omni_dir = root / "bin" / "omnivoice"
+    support_dir = root / "bin" / "omnivoice"
     fast_dir = root / "bin" / "omnivoice-fast"
     plugin_dir = root / "bin" / "omnivoice-cuda"
-    for directory in (omni_dir, fast_dir, plugin_dir):
+    for directory in (support_dir, fast_dir, plugin_dir):
         directory.mkdir(parents=True, exist_ok=True)
-    (omni_dir / EXE_CLI).write_bytes(b"original-cli")
-    (omni_dir / EXE_SERVER).write_bytes(b"original-server")
+    (support_dir / "ggml-base.dll").write_bytes(b"shared-ggml-base")
+    (support_dir / "ggml-vulkan.dll").write_bytes(b"shared-ggml-vulkan")
     (fast_dir / EXE_CLI).write_bytes(b"fast-cli")
     (fast_dir / EXE_SERVER).write_bytes(b"fast-server")
     for name in FAST_DLLS:
-        vc_bytes = b"vc-runtime-" + name.encode("ascii")
-        (omni_dir / name).write_bytes(vc_bytes)
-        (fast_dir / name).write_bytes(vc_bytes)
+        (fast_dir / name).write_bytes(b"vc-runtime-" + name.encode("ascii"))
     plugin = plugin_dir / "ggml-cuda.dll"
     plugin.write_bytes(b"cuda-plugin")
     base = root / "base.gguf"
@@ -73,18 +71,13 @@ def _layout(root: Path) -> dict:
     }
     return {
         "root": root,
-        "omni_dir": omni_dir,
+        "support_dir": support_dir,
         "fast_dir": fast_dir,
-        "orig_exe": omni_dir / EXE_CLI,
-        "orig_server": omni_dir / EXE_SERVER,
+        "configured_exe": support_dir / EXE_CLI,
+        "configured_server": support_dir / EXE_SERVER,
         "fast_exe": fast_dir / EXE_CLI,
         "fast_server": fast_dir / EXE_SERVER,
-        "orig_hashes": {
-            EXE_CLI: hashlib.sha256((omni_dir / EXE_CLI).read_bytes()).hexdigest(),
-            EXE_SERVER: hashlib.sha256((omni_dir / EXE_SERVER).read_bytes()).hexdigest(),
-        },
         "fast_hashes": fast_hashes,
-        "orig_manifest_hash": _write_manifest(omni_dir, FAST_FILES),
         "fast_manifest_hash": _write_manifest(fast_dir, FAST_FILES),
         "plugin": plugin,
         "plugin_hash": hashlib.sha256(plugin.read_bytes()).hexdigest(),
@@ -99,8 +92,8 @@ def _model(info: dict) -> dict:
         "id": "omnivoice-fixture",
         "engine": "omnivoice",
         "omnivoice": {
-            "binary": str(info["orig_exe"]),
-            "server_binary": str(info["orig_server"]),
+            "binary": str(info["configured_exe"]),
+            "server_binary": str(info["configured_server"]),
             "base": str(info["base"]),
             "tokenizer": str(info["tokenizer"]),
             "languages": [{"code": "de", "name": "German"}],
@@ -110,8 +103,6 @@ def _model(info: dict) -> dict:
 
 
 def _patches(stack: contextlib.ExitStack, info: dict, *, fast_pins: bool = True) -> None:
-    stack.enter_context(mock.patch.object(generation, "OMNIVOICE_BINARY_SHA256", info["orig_hashes"]))
-    stack.enter_context(mock.patch.object(generation, "OMNIVOICE_MANIFEST_SHA256", info["orig_manifest_hash"]))
     stack.enter_context(mock.patch.object(generation, "OMNIVOICE_CUDA_PLUGIN_SHA256", info["plugin_hash"]))
     stack.enter_context(mock.patch.object(
         generation, "OMNIVOICE_FAST_BINARY_SHA256",
@@ -135,21 +126,20 @@ class OmniVoiceFastGenerationTests(unittest.TestCase):
         self.info = _layout(Path(self.tmp.name))
         self.model = _model(self.info)
 
-    def test_without_opt_in_original_identity_is_unchanged(self) -> None:
+    def test_fast_is_default_without_original_executables_or_manifest(self) -> None:
         with contextlib.ExitStack() as stack:
             _patches(stack, self.info)
-            stack.enter_context(mock.patch.dict(os.environ, {}, clear=False))
-            os.environ.pop(generation.OMNIVOICE_FAST_ENV, None)
             identity = generation.runtime_identity(self.model)
         self.assertTrue(identity["verified"], identity)
-        self.assertEqual(identity["build"], generation.OMNIVOICE_BUILD)
-        self.assertNotIn("fast", identity)
-        self.assertEqual(identity["binary_sha256"], self.info["orig_hashes"][EXE_CLI])
+        self.assertTrue(identity["fast"])
+        self.assertEqual(identity["build"], self.info["build"])
+        self.assertEqual(Path(identity["binary"]).resolve(), self.info["fast_exe"].resolve())
+        self.assertFalse(self.info["configured_exe"].exists())
+        self.assertFalse((self.info["support_dir"] / "checksums.sha256").exists())
 
     def test_placeholders_fail_closed_with_clear_errors(self) -> None:
         with contextlib.ExitStack() as stack:
             _patches(stack, self.info, fast_pins=False)
-            stack.enter_context(mock.patch.dict(os.environ, {generation.OMNIVOICE_FAST_ENV: "1"}, clear=False))
             identity = generation.runtime_identity(self.model)
         self.assertFalse(identity["verified"], identity)
         message = " ".join(identity["errors"])
@@ -159,7 +149,6 @@ class OmniVoiceFastGenerationTests(unittest.TestCase):
     def test_verified_fast_identity_and_exact_directories(self) -> None:
         with contextlib.ExitStack() as stack:
             _patches(stack, self.info)
-            stack.enter_context(mock.patch.dict(os.environ, {generation.OMNIVOICE_FAST_ENV: "1"}, clear=False))
             identity = generation.runtime_identity(self.model)
             self.assertTrue(identity["verified"], identity)
             self.assertTrue(identity["fast"])
@@ -174,10 +163,11 @@ class OmniVoiceFastGenerationTests(unittest.TestCase):
             self.assertTrue(any("unerwartete Datei" in error for error in broken["errors"]))
             (self.info["fast_dir"] / "extra.dll").unlink()
 
-            (self.info["omni_dir"] / "ggml-extra.dll").write_bytes(b"foreign")
+            (self.info["support_dir"] / "ggml-extra.dll").write_bytes(b"foreign")
             broken = generation.runtime_identity(self.model)
             self.assertFalse(broken["verified"], broken)
-            (self.info["omni_dir"] / "ggml-extra.dll").unlink()
+            self.assertTrue(any("ggml-extra.dll" in error for error in broken["errors"]))
+            (self.info["support_dir"] / "ggml-extra.dll").unlink()
 
             dll_path = self.info["fast_dir"] / FAST_DLLS[0]
             dll_original = dll_path.read_bytes()
@@ -205,10 +195,9 @@ class OmniVoiceFastAdapterTests(unittest.TestCase):
         self.info = _layout(Path(self.tmp.name))
         self.model = _model(self.info)
 
-    def test_load_uses_fast_pair_and_original_cwd(self) -> None:
+    def test_load_uses_fast_pair_and_support_cwd(self) -> None:
         with contextlib.ExitStack() as stack:
             _patches(stack, self.info)
-            stack.enter_context(mock.patch.dict(os.environ, {generation.OMNIVOICE_FAST_ENV: "1"}, clear=False))
             adapter = OmniVoiceAdapter(self.model)
             self.addCleanup(adapter.unload)
             with mock.patch.object(adapter, "_start_server", return_value=True):
@@ -216,20 +205,19 @@ class OmniVoiceFastAdapterTests(unittest.TestCase):
             self.assertTrue(adapter._loaded)
             self.assertEqual(adapter._binary.resolve(), self.info["fast_exe"].resolve())
             self.assertEqual(adapter._server_binary.resolve(), self.info["fast_server"].resolve())
-            self.assertEqual(adapter._runtime_cwd.resolve(), self.info["omni_dir"].resolve())
+            self.assertEqual(adapter._runtime_cwd.resolve(), self.info["support_dir"].resolve())
             self.assertEqual(
                 adapter._child_runtime_cwd(self.info["fast_dir"]).resolve(),
-                self.info["omni_dir"].resolve(),
+                self.info["support_dir"].resolve(),
             )
             env = adapter._build_child_env("vulkan", self.info["root"])
-            self.assertEqual(env["PATH"].split(os.pathsep)[0], str(self.info["omni_dir"].resolve()))
+            self.assertEqual(env["PATH"].split(os.pathsep)[0], str(self.info["support_dir"].resolve()))
             self.assertEqual(env["GGML_BACKEND"], "Vulkan0")
             self.assertNotIn("GGML_BACKEND_PATH", env)
 
     def test_invalid_fast_install_raises_before_popen(self) -> None:
         with contextlib.ExitStack() as stack:
             _patches(stack, self.info, fast_pins=False)
-            stack.enter_context(mock.patch.dict(os.environ, {generation.OMNIVOICE_FAST_ENV: "1"}, clear=False))
             adapter = OmniVoiceAdapter(self.model)
             self.addCleanup(adapter.unload)
             with mock.patch("engines.omnivoice_adapter.subprocess.Popen") as popen:
@@ -242,7 +230,6 @@ class OmniVoiceFastAdapterTests(unittest.TestCase):
     def test_tampered_fast_install_blocks_restart(self) -> None:
         with contextlib.ExitStack() as stack:
             _patches(stack, self.info)
-            stack.enter_context(mock.patch.dict(os.environ, {generation.OMNIVOICE_FAST_ENV: "1"}, clear=False))
             adapter = OmniVoiceAdapter(self.model)
             self.addCleanup(adapter.unload)
             with mock.patch.object(adapter, "_start_server", return_value=True):

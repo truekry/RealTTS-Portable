@@ -541,10 +541,8 @@ class OmniVoiceAdapter(TTSEngine):
                 f"OmniVoice-Laufzeitordner enthält nicht vertrauenswürdige Plugins: {exc}"
             ) from exc
 
-    def _fast_layout(self, root: Path | None) -> dict | None:
-        """Return the freshly verified opt-in fast layout or None without opt-in."""
-        if not generation_options.omnivoice_fast_enabled():
-            return None
+    def _fast_layout(self, root: Path | None) -> dict:
+        """Return the freshly verified Fast runtime layout (standard for OmniVoice)."""
         base = Path(root) if root is not None else self._root
         try:
             layout = generation_options.omnivoice_runtime_layout(self.model, root=base)
@@ -563,11 +561,11 @@ class OmniVoiceAdapter(TTSEngine):
         return self._runtime_cwd if self._runtime_cwd is not None else fallback
 
     def _verify_runtime_before_start(self, root: Path | None, exe_dir: Path) -> None:
-        """Check runtime trust before every child start; fast never falls back silently."""
-        layout = self._fast_layout(root)
-        if layout is None:
+        """Check runtime trust before every child start; no silent fallback."""
+        if self._runtime_cwd is None:
             self._check_runtime_directory(exe_dir)
             return
+        layout = self._fast_layout(root)
         try:
             expected_dir = Path(layout["runtime_dir"]).resolve()
             actual_dir = Path(exe_dir).resolve()
@@ -577,7 +575,7 @@ class OmniVoiceAdapter(TTSEngine):
             raise _UntrustedRuntimeError("OmniVoice-Fast: abweichender Laufzeitordner")
         self._runtime_cwd = Path(layout["cwd"])
         self._check_runtime_directory(Path(layout["runtime_dir"]))
-        self._check_runtime_directory(Path(layout["original_dir"]))
+        self._check_runtime_directory(Path(layout["support_dir"]))
 
     def _build_child_env(self, backend: str, root: Path | None,
                          exe_dir: Path | None = None) -> dict[str, str]:
@@ -706,11 +704,8 @@ class OmniVoiceAdapter(TTSEngine):
         for key in ("binary", "base", "tokenizer"):
             if not self._omni.get(key):
                 raise EngineError(f"OmniVoice-Konfiguration unvollständig: '{key}' fehlt.")
-        fast_layout = self._fast_layout(root) if generation_options.omnivoice_fast_enabled() else None
-        if fast_layout is not None:
-            binary = Path(fast_layout["binary"])
-        else:
-            binary = (root / self._omni["binary"]).resolve()
+        fast_layout = self._fast_layout(root)
+        binary = Path(fast_layout["binary"])
         base = (root / self._omni["base"]).resolve()
         tokenizer = (root / self._omni["tokenizer"]).resolve()
         if not binary.is_file():
@@ -720,17 +715,11 @@ class OmniVoiceAdapter(TTSEngine):
         if cancel is not None and cancel.is_set():
             raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
         self._binary, self._base, self._tokenizer = binary, base, tokenizer
-        if fast_layout is not None:
-            server = Path(fast_layout["server_binary"])
-            if not server.is_file():
-                raise _UntrustedRuntimeError("OmniVoice-Fast: tts-server-EXE fehlt")
-            self._server_binary = server
-            self._runtime_cwd = Path(fast_layout["cwd"])
-        else:
-            server_rel = self._omni.get("server_binary")
-            server = (root / server_rel).resolve() if server_rel else binary.with_name("tts-server-windows-x86_64.exe")
-            self._server_binary = server if server.is_file() else None
-            self._runtime_cwd = None
+        server = Path(fast_layout["server_binary"])
+        if not server.is_file():
+            raise _UntrustedRuntimeError("OmniVoice-Fast: tts-server-EXE fehlt")
+        self._server_binary = server
+        self._runtime_cwd = Path(fast_layout["cwd"])
         self._root = root
         self._loaded = True
         started = False

@@ -127,7 +127,7 @@ class QwenAdapter(TTSEngine):
         try:
             candidate_library = generation_options.qwen_candidate_library()
         except ValueError as exc:
-            raise EngineError(f"Qwen-Laufzeitkandidat nicht verwendbar: {exc}") from exc
+            raise EngineError(f"Qwen-Laufzeit nicht verwendbar: {exc}") from exc
 
         initial_voice = None
         if self._mode == "custom_voice":

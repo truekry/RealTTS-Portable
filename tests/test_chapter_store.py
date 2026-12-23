@@ -1637,22 +1637,32 @@ class ChapterStoreTests(unittest.TestCase):
     def test_compatible_tracks_plugin_and_runtime_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bin_dir = root / "bin" / "omnivoice"
-            bin_dir.mkdir(parents=True)
-            binary = bin_dir / "omnivoice-tts-windows-x86_64.exe"
-            server = bin_dir / "tts-server-windows-x86_64.exe"
-            binary.write_bytes(b"omni-exe-one")
-            server.write_bytes(b"omni-server-one")
-            binary_hashes = {
-                "omnivoice-tts-windows-x86_64.exe": hashlib.sha256(binary.read_bytes()).hexdigest(),
-                "tts-server-windows-x86_64.exe": hashlib.sha256(server.read_bytes()).hexdigest(),
+            support_dir = root / "bin" / "omnivoice"
+            fast_dir = root / "bin" / "omnivoice-fast"
+            support_dir.mkdir(parents=True)
+            fast_dir.mkdir(parents=True)
+            (support_dir / "ggml-base.dll").write_bytes(b"shared-ggml")
+            file_data = {
+                "omnivoice-tts-windows-x86_64.exe": b"fast-exe-one",
+                "tts-server-windows-x86_64.exe": b"fast-server-one",
+                "msvcp140.dll": b"vc-msvcp140",
+                "vcruntime140.dll": b"vc-vcruntime140",
+                "vcruntime140_1.dll": b"vc-vcruntime140-1",
+                "vcomp140.dll": b"vc-vcomp140",
             }
-            manifest = bin_dir / "checksums.sha256"
-            manifest.write_text(
-                "".join(f"{binary_hashes[name]}  {name}\n" for name in sorted(binary_hashes)),
-                encoding="utf-8",
-            )
-            manifest_hash = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            for name, data in file_data.items():
+                (fast_dir / name).write_bytes(data)
+            binary = fast_dir / "omnivoice-tts-windows-x86_64.exe"
+            server = fast_dir / "tts-server-windows-x86_64.exe"
+            fast_hashes = {
+                name: hashlib.sha256(data).hexdigest() for name, data in file_data.items()
+            }
+            manifest = fast_dir / "checksums.sha256"
+            manifest_bytes = "".join(
+                f"{fast_hashes[name]}  {name}\n" for name in sorted(fast_hashes)
+            ).encode("utf-8")
+            manifest.write_bytes(manifest_bytes)
+            manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
             plugin_dir = root / "bin" / "omnivoice-cuda"
             plugin_dir.mkdir(parents=True)
             plugin = plugin_dir / "ggml-cuda.dll"
@@ -1661,8 +1671,8 @@ class ChapterStoreTests(unittest.TestCase):
             model = {
                 "id": "omni-test", "engine": "omnivoice", "files": [],
                 "omnivoice": {
-                    "binary": str(binary),
-                    "server_binary": str(server),
+                    "binary": str(support_dir / "omnivoice-tts-windows-x86_64.exe"),
+                    "server_binary": str(support_dir / "tts-server-windows-x86_64.exe"),
                     "voices": [{"id": "narrator_female", "instruct": "female", "seed": 1101}],
                 },
             }
@@ -1675,8 +1685,9 @@ class ChapterStoreTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(chapter_store, "ROOT", root))
                 stack.enter_context(mock.patch.object(chapter_store, "VOICES_DIR", root / "voices"))
                 stack.enter_context(mock.patch.object(chapter_store, "CATALOG_FILE", catalog))
-                stack.enter_context(mock.patch.object(gen, "OMNIVOICE_BINARY_SHA256", binary_hashes))
-                stack.enter_context(mock.patch.object(gen, "OMNIVOICE_MANIFEST_SHA256", manifest_hash))
+                stack.enter_context(mock.patch.object(gen, "OMNIVOICE_FAST_BINARY_SHA256", fast_hashes))
+                stack.enter_context(mock.patch.object(gen, "OMNIVOICE_FAST_MANIFEST_SHA256", manifest_hash))
+                stack.enter_context(mock.patch.object(gen, "OMNIVOICE_FAST_BUILD", "fixture fast build"))
                 stack.enter_context(mock.patch.object(gen, "OMNIVOICE_CUDA_PLUGIN_SHA256", plugin_hash))
                 stack.enter_context(mock.patch.dict(gen._omnivoice_cache, {}, clear=True))
                 stack.enter_context(mock.patch.dict(gen._hash_cache, {}, clear=True))

@@ -24,36 +24,58 @@ from core import generation, hardware, performance  # noqa: E402
 from engines.base import EngineError  # noqa: E402
 
 
+FAST_EXE_CLI = "omnivoice-tts-windows-x86_64.exe"
+FAST_EXE_SERVER = "tts-server-windows-x86_64.exe"
+FAST_DLLS = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll")
+FAST_FILES = (FAST_EXE_CLI, FAST_EXE_SERVER, *FAST_DLLS)
+
+
 def _write_omnivoice_tree(root: Path, *, manifest: bool = True) -> dict:
-    bin_dir = root / "bin" / "omnivoice"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    binary = bin_dir / "omnivoice-tts-windows-x86_64.exe"
-    server = bin_dir / "tts-server-windows-x86_64.exe"
-    binary.write_bytes(b"omnivoice-exe-original")
-    server.write_bytes(b"omnivoice-server-original")
-    binary_hashes = {
-        "omnivoice-tts-windows-x86_64.exe": hashlib.sha256(binary.read_bytes()).hexdigest(),
-        "tts-server-windows-x86_64.exe": hashlib.sha256(server.read_bytes()).hexdigest(),
-    }
-    manifest_path = bin_dir / "checksums.sha256"
-    manifest_hash = ""
+    support_dir = root / "bin" / "omnivoice"
+    fast_dir = root / "bin" / "omnivoice-fast"
+    support_dir.mkdir(parents=True, exist_ok=True)
+    fast_dir.mkdir(parents=True, exist_ok=True)
+    (support_dir / "ggml-base.dll").write_bytes(b"shared-ggml")
+    file_data = {FAST_EXE_CLI: b"fast-cli", FAST_EXE_SERVER: b"fast-server"}
+    file_data.update({name: b"vc-runtime-" + name.encode("ascii") for name in FAST_DLLS})
+    for name, data in file_data.items():
+        (fast_dir / name).write_bytes(data)
+    fast_hashes = {name: hashlib.sha256(data).hexdigest() for name, data in file_data.items()}
+    manifest_path = fast_dir / "checksums.sha256"
+    manifest_hash = "0" * 64
     if manifest:
-        lines = [f"{binary_hashes[name]}  {name}" for name in sorted(binary_hashes)]
-        manifest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        manifest_hash = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        content = "".join(
+            f"{fast_hashes[name]}  {name}\n" for name in sorted(fast_hashes)
+        ).encode("utf-8")
+        manifest_path.write_bytes(content)
+        manifest_hash = hashlib.sha256(content).hexdigest()
     return {
-        "bin_dir": bin_dir,
-        "binary": binary,
-        "server": server,
+        "support_dir": support_dir,
+        "fast_dir": fast_dir,
+        "binary": fast_dir / FAST_EXE_CLI,
+        "server": fast_dir / FAST_EXE_SERVER,
+        "fast_hashes": fast_hashes,
         "manifest": manifest_path,
-        "binary_hashes": binary_hashes,
         "manifest_hash": manifest_hash,
+        "build": "fixture fast build",
+        "model": {
+            "engine": "omnivoice",
+            "omnivoice": {
+                "binary": str(support_dir / FAST_EXE_CLI),
+                "server_binary": str(support_dir / FAST_EXE_SERVER),
+            },
+        },
     }
 
 
 def _omni_patches(stack: contextlib.ExitStack, info: dict, *, plugin_hash: str) -> None:
-    stack.enter_context(mock.patch.object(generation, "OMNIVOICE_BINARY_SHA256", info["binary_hashes"]))
-    stack.enter_context(mock.patch.object(generation, "OMNIVOICE_MANIFEST_SHA256", info["manifest_hash"]))
+    stack.enter_context(mock.patch.object(
+        generation, "OMNIVOICE_FAST_BINARY_SHA256", info["fast_hashes"],
+    ))
+    stack.enter_context(mock.patch.object(
+        generation, "OMNIVOICE_FAST_MANIFEST_SHA256", info["manifest_hash"],
+    ))
+    stack.enter_context(mock.patch.object(generation, "OMNIVOICE_FAST_BUILD", info["build"]))
     stack.enter_context(mock.patch.object(generation, "OMNIVOICE_CUDA_PLUGIN_SHA256", plugin_hash))
     stack.enter_context(mock.patch.dict(generation._omnivoice_cache, {}, clear=True))
     stack.enter_context(mock.patch.dict(generation._hash_cache, {}, clear=True))
@@ -69,12 +91,11 @@ def _write_candidate_dlls(directory: Path, prefix: bytes = b"candidate") -> dict
     return hashes
 
 
-def _candidate_patches(stack: contextlib.ExitStack, root: Path, hashes: dict[str, str],
-                       *, flag: bool = True) -> None:
+def _candidate_patches(stack: contextlib.ExitStack, root: Path,
+                       hashes: dict[str, str]) -> None:
     stack.enter_context(mock.patch.object(generation, "ROOT", root))
     stack.enter_context(mock.patch.object(generation, "QWEN_CANDIDATE_SHA256", hashes))
     stack.enter_context(mock.patch.dict(os.environ, {
-        generation.QWEN_CANDIDATE_ENV: "1" if flag else "0",
         "QWENTTS_CPP_CUDA_LIBRARY_PATH": "",
         "QWENTTS_CPP_LIBRARY": "",
         "QWEN_LIBRARY_PATH": "",
@@ -365,10 +386,10 @@ class GenerationContractTests(unittest.TestCase):
     def test_capabilities_are_limited_to_verified_build_identity(self) -> None:
         omni = generation.runtime_identity({"engine": "omnivoice"})
         self.assertTrue(omni["verified"], omni)
-        self.assertEqual(omni["build"], generation.OMNIVOICE_BUILD)
+        self.assertEqual(omni["build"], generation.OMNIVOICE_FAST_BUILD)
         qwen = generation.runtime_identity({"engine": "qwen"})
         self.assertTrue(qwen["verified"], qwen)
-        self.assertEqual(qwen["build"], generation.QWEN_BUILD)
+        self.assertEqual(qwen["build"], generation.QWEN_CANDIDATE_BUILD)
         self.assertEqual(qwen["abi"], generation.QWEN_ABI)
         self.assertTrue(generation.runtime_identity({"engine": "piper"})["verified"])
 
@@ -457,44 +478,27 @@ class GenerationContractTests(unittest.TestCase):
     def test_omnivoice_permission_error_does_not_escape_or_disable_other_engines(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-generation-") as temp:
             root = Path(temp)
-            binary = root / "omnivoice-tts-windows-x86_64.exe"
-            server = root / "tts-server-windows-x86_64.exe"
-            manifest = root / "checksums.sha256"
-            binary.write_bytes(b"exe")
-            server.write_bytes(b"server")
-            manifest.write_text("", encoding="utf-8")
-            model = {
-                "engine": "omnivoice",
-                "omnivoice": {"binary": str(binary), "server_binary": str(server)},
-            }
-            with mock.patch.dict(generation._omnivoice_cache, {}, clear=True), \
-                    mock.patch.object(generation, "_sha256_file", side_effect=PermissionError("gesperrt")):
-                identity = generation.runtime_identity(model)
-                caps = generation.capabilities(model)
+            info = _write_omnivoice_tree(root)
+            with contextlib.ExitStack() as stack:
+                _omni_patches(stack, info, plugin_hash="")
+                stack.enter_context(mock.patch.object(
+                    generation, "_sha256_file", side_effect=PermissionError("gesperrt"),
+                ))
+                identity = generation.runtime_identity(info["model"])
+                caps = generation.capabilities(info["model"])
             self.assertFalse(identity["verified"])
             self.assertTrue(identity["errors"])
             self.assertEqual(caps, {})
-            self.assertEqual(dict(generation.validate_generation(model, {})), {})
+            self.assertEqual(dict(generation.validate_generation(info["model"], {})), {})
         self.assertTrue(generation.runtime_identity({"engine": "piper"})["verified"])
 
     def test_missing_omnivoice_manifest_is_unverified_but_defaults_work(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-generation-") as temp:
             root = Path(temp)
-            binary = root / "omnivoice-tts-windows-x86_64.exe"
-            server = root / "tts-server-windows-x86_64.exe"
-            binary.write_bytes(b"exe")
-            server.write_bytes(b"server")
-            model = {
-                "engine": "omnivoice",
-                "omnivoice": {"binary": str(binary), "server_binary": str(server)},
-            }
-            hashes = {
-                "omnivoice-tts-windows-x86_64.exe": hashlib.sha256(binary.read_bytes()).hexdigest(),
-                "tts-server-windows-x86_64.exe": hashlib.sha256(server.read_bytes()).hexdigest(),
-            }
-            with mock.patch.dict(generation._omnivoice_cache, {}, clear=True), \
-                    mock.patch.dict(generation._hash_cache, {}, clear=True), \
-                    mock.patch.object(generation, "OMNIVOICE_BINARY_SHA256", hashes):
+            info = _write_omnivoice_tree(root, manifest=False)
+            model = info["model"]
+            with contextlib.ExitStack() as stack:
+                _omni_patches(stack, info, plugin_hash="")
                 identity = generation.runtime_identity(model)
                 self.assertFalse(identity["verified"])
                 self.assertTrue(any("checksums.sha256" in error for error in identity["errors"]))
@@ -506,91 +510,57 @@ class GenerationContractTests(unittest.TestCase):
     def test_omnivoice_verified_cache_detects_changed_runtime_file_without_rehashing(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-generation-") as temp:
             root = Path(temp)
-            binary = root / "omnivoice-tts-windows-x86_64.exe"
-            server = root / "tts-server-windows-x86_64.exe"
-            extra = root / "ggml-extra.dll"
-            manifest = root / "checksums.sha256"
-            binary.write_bytes(b"exe")
-            server.write_bytes(b"server")
-            extra.write_bytes(b"dll-1")
-            names = [
-                "omnivoice-tts-windows-x86_64.exe",
-                "tts-server-windows-x86_64.exe",
-                "ggml-extra.dll",
-            ]
-            lines = [
-                f"{hashlib.sha256((root / name).read_bytes()).hexdigest()}  {name}"
-                for name in names
-            ]
-            manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            model = {
-                "engine": "omnivoice",
-                "omnivoice": {"binary": str(binary), "server_binary": str(server)},
-            }
-            hashes = {
-                "omnivoice-tts-windows-x86_64.exe": hashlib.sha256(binary.read_bytes()).hexdigest(),
-                "tts-server-windows-x86_64.exe": hashlib.sha256(server.read_bytes()).hexdigest(),
-            }
-            manifest_hash = hashlib.sha256(manifest.read_bytes()).hexdigest()
-            with mock.patch.dict(generation._omnivoice_cache, {}, clear=True), \
-                    mock.patch.dict(generation._hash_cache, {}, clear=True), \
-                    mock.patch.object(generation, "OMNIVOICE_BINARY_SHA256", hashes), \
-                    mock.patch.object(generation, "OMNIVOICE_MANIFEST_SHA256", manifest_hash), \
-                    mock.patch.object(generation, "_sha256_file", wraps=generation._sha256_file) as sha:
-                first = generation.runtime_identity(model)
-                self.assertTrue(first["verified"], first)
-                calls = sha.call_count
-                second = generation.runtime_identity(model)
-                self.assertEqual(second, first)
-                self.assertEqual(sha.call_count, calls, "unchanged build must not be rehashed")
-                extra.write_bytes(b"dll-2-changed")
-                third = generation.runtime_identity(model)
-                self.assertFalse(third["verified"], third)
-                self.assertTrue(any("ggml-extra.dll" in error for error in third["errors"]))
+            info = _write_omnivoice_tree(root)
+            model = info["model"]
+            with contextlib.ExitStack() as stack:
+                _omni_patches(stack, info, plugin_hash="")
+                with mock.patch.object(
+                    generation, "_sha256_file", wraps=generation._sha256_file,
+                ) as sha:
+                    first = generation.runtime_identity(model)
+                    self.assertTrue(first["verified"], first)
+                    calls = sha.call_count
+                    second = generation.runtime_identity(model)
+                    self.assertEqual(second, first)
+                    self.assertEqual(sha.call_count, calls, "unchanged build must not be rehashed")
+                    extra = info["support_dir"] / "ggml-extra.dll"
+                    extra.write_bytes(b"dll-2-changed")
+                    third = generation.runtime_identity(model)
+                    self.assertFalse(third["verified"], third)
+                    self.assertTrue(any("ggml-extra.dll" in error for error in third["errors"]))
 
     def test_qwen_verified_cache_detects_changed_dll_without_rehashing(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-dll-") as temp:
             root = Path(temp)
-            lib = root / "lib"
-            lib.mkdir()
-            qwen_dll = lib / "qwen.dll"
-            cuda_dll = lib / "ggml-cuda.dll"
-            qwen_dll.write_bytes(b"qwen-1")
-            cuda_dll.write_bytes(b"cuda-1")
-            fake_module = types.ModuleType("qwentts_cpp")
-            fake_module.__file__ = str(root / "__init__.py")
-            fake_module.__version__ = generation.QWEN_NATIVE_VERSION
-            fake_module.QT_ABI_VERSION = generation.QWEN_ABI
+            directory = root / "bin" / "qwen-cuda"
+            hashes = _write_candidate_dlls(directory)
+            fake_module = _fake_qwen_module(root)
             versions = {
                 "realtimetts": generation.QWEN_REALTIMETTS_VERSION,
                 "realtimetts-qwen-native": generation.QWEN_NATIVE_VERSION,
             }
-            with mock.patch.object(generation, "_qwen_verified", None), \
-                    mock.patch.dict(generation._hash_cache, {}, clear=True), \
-                    mock.patch.dict(sys.modules, {"qwentts_cpp": fake_module}), \
-                    mock.patch.object(
-                        generation.importlib.metadata, "version",
-                        side_effect=lambda name: versions[name],
-                    ), \
-                    mock.patch.object(
-                        generation, "QWEN_DLL_SHA256",
-                        hashlib.sha256(qwen_dll.read_bytes()).hexdigest(),
-                    ), \
-                    mock.patch.object(
-                        generation, "QWEN_GGML_CUDA_SHA256",
-                        hashlib.sha256(cuda_dll.read_bytes()).hexdigest(),
-                    ), \
-                    mock.patch.object(generation, "_sha256_file", wraps=generation._sha256_file) as sha:
-                first = generation.runtime_identity({"engine": "qwen"})
-                self.assertTrue(first["verified"], first)
-                calls = sha.call_count
-                second = generation.runtime_identity({"engine": "qwen"})
-                self.assertEqual(second, first)
-                self.assertEqual(sha.call_count, calls, "unchanged build must not be rehashed")
-                cuda_dll.write_bytes(b"cuda-changed")
-                third = generation.runtime_identity({"engine": "qwen"})
-                self.assertFalse(third["verified"], third)
-                self.assertTrue(any("ggml-cuda.dll" in error for error in third["errors"]))
+            with contextlib.ExitStack() as stack:
+                _candidate_patches(stack, root, hashes)
+                stack.enter_context(mock.patch.object(generation, "_qwen_verified", None))
+                stack.enter_context(mock.patch.dict(generation._hash_cache, {}, clear=True))
+                stack.enter_context(mock.patch.dict(sys.modules, {"qwentts_cpp": fake_module}))
+                stack.enter_context(mock.patch.object(
+                    generation.importlib.metadata, "version",
+                    side_effect=lambda name: versions[name],
+                ))
+                with mock.patch.object(
+                    generation, "_sha256_file", wraps=generation._sha256_file,
+                ) as sha:
+                    first = generation.runtime_identity({"engine": "qwen"})
+                    self.assertTrue(first["verified"], first)
+                    calls = sha.call_count
+                    second = generation.runtime_identity({"engine": "qwen"})
+                    self.assertEqual(second, first)
+                    self.assertEqual(sha.call_count, calls, "unchanged build must not be rehashed")
+                    (directory / "ggml-cuda.dll").write_bytes(b"cuda-changed")
+                    third = generation.runtime_identity({"engine": "qwen"})
+                    self.assertFalse(third["verified"], third)
+                    self.assertTrue(any("ggml-cuda.dll" in error for error in third["errors"]))
 
     def test_piper_rejects_overrides(self) -> None:
         from engines.piper_adapter import PiperAdapter
@@ -627,9 +597,9 @@ class GenerationTrustContractTests(unittest.TestCase):
                     plugin.write_bytes(original)
                     os.utime(plugin, ns=(stat.st_atime_ns, stat.st_mtime_ns))
                     self.assertEqual(generation.verified_omnivoice_cuda(root), plugin.resolve())
-                    info["binary"].write_bytes(b"omnivoice-exe-tampered")
+                    info["binary"].write_bytes(b"fast-cli-tampered")
                     self.assertIsNone(generation.verified_omnivoice_cuda(root))
-                    info["binary"].write_bytes(b"omnivoice-exe-original")
+                    info["binary"].write_bytes(b"fast-cli")
                     info["manifest"].unlink()
                     self.assertIsNone(generation.verified_omnivoice_cuda(root))
 
@@ -704,13 +674,7 @@ class GenerationTrustContractTests(unittest.TestCase):
             plugin = plugin_dir / "ggml-cuda.dll"
             plugin.write_bytes(b"plugin-one")
             digest_one = hashlib.sha256(plugin.read_bytes()).hexdigest()
-            model = {
-                "engine": "omnivoice",
-                "omnivoice": {
-                    "binary": str(info["binary"]),
-                    "server_binary": str(info["server"]),
-                },
-            }
+            model = info["model"]
             with contextlib.ExitStack() as stack:
                 _omni_patches(stack, info, plugin_hash=digest_one)
                 first = generation.runtime_identity(model)
@@ -751,12 +715,9 @@ class GenerationTrustContractTests(unittest.TestCase):
 
                 with mock.patch.object(generation, "_sha256_file", side_effect=counting_hash):
                     self.assertEqual(generation.verified_omnivoice_cuda(root), plugin.resolve())
-                expected = {
-                    info["binary"].resolve(),
-                    info["server"].resolve(),
-                    info["manifest"].resolve(),
-                    plugin.resolve(),
-                }
+                expected = {(info["fast_dir"] / name).resolve() for name in FAST_FILES}
+                expected.add(info["manifest"].resolve())
+                expected.add(plugin.resolve())
                 self.assertEqual(set(hashed), expected)
                 self.assertEqual(len(hashed), len(expected), "each file must be hashed once per call")
                 for confirmed in (
@@ -765,12 +726,12 @@ class GenerationTrustContractTests(unittest.TestCase):
                     None,
                 ):
                     with mock.patch.object(generation, "_omnivoice_identity", return_value={
-                        "engine": "omnivoice", "verified": True, "build": generation.OMNIVOICE_BUILD,
+                        "engine": "omnivoice", "verified": True, "build": generation.OMNIVOICE_FAST_BUILD,
                         "errors": [], "cuda_plugin": confirmed,
                     }):
                         self.assertIsNone(generation.verified_omnivoice_cuda(root))
                 with mock.patch.object(generation, "_omnivoice_identity", return_value={
-                    "engine": "omnivoice", "verified": False, "build": generation.OMNIVOICE_BUILD,
+                    "engine": "omnivoice", "verified": False, "build": generation.OMNIVOICE_FAST_BUILD,
                     "errors": ["kaputt"], "cuda_plugin": {"verified": True, "sha256": digest},
                 }):
                     self.assertIsNone(generation.verified_omnivoice_cuda(root))
@@ -784,13 +745,7 @@ class GenerationTrustContractTests(unittest.TestCase):
             plugin = plugin_dir / "ggml-cuda.dll"
             plugin.write_bytes(b"plugin-one")
             digest = hashlib.sha256(plugin.read_bytes()).hexdigest()
-            model = {
-                "engine": "omnivoice",
-                "omnivoice": {
-                    "binary": str(info["binary"]),
-                    "server_binary": str(info["server"]),
-                },
-            }
+            model = info["model"]
             with contextlib.ExitStack() as stack:
                 _omni_patches(stack, info, plugin_hash=digest)
                 self.assertEqual(generation.verified_omnivoice_cuda(root), plugin.resolve())
@@ -808,7 +763,7 @@ class GenerationTrustContractTests(unittest.TestCase):
             directory = root / "bin" / "qwen-cuda"
             hashes = _write_candidate_dlls(directory)
             with contextlib.ExitStack() as stack:
-                _candidate_patches(stack, root, hashes, flag=True)
+                _candidate_patches(stack, root, hashes)
                 stack.enter_context(mock.patch.object(generation, "_qwen_verified", None))
                 stack.enter_context(mock.patch.dict(generation._hash_cache, {}, clear=True))
                 self.assertEqual(generation.qwen_candidate_library(), (directory / "qwen.dll").resolve())
@@ -872,7 +827,7 @@ class GenerationTrustContractTests(unittest.TestCase):
                 return real_is_file(self)
 
             with contextlib.ExitStack() as stack:
-                _candidate_patches(stack, root, hashes, flag=True)
+                _candidate_patches(stack, root, hashes)
                 with mock.patch.object(Path, "is_file", new=denied_qwen_is_file):
                     with self.assertRaises(ValueError):
                         generation.qwen_candidate_library()
@@ -930,20 +885,18 @@ class QwenCandidateContractTests(unittest.TestCase):
             "realtimetts-qwen-native": generation.QWEN_NATIVE_VERSION,
         }
 
-    def test_qwen_candidate_library_returns_none_without_flag(self) -> None:
+    def test_qwen_candidate_library_is_default_without_env(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-cand-") as temp:
             root = Path(temp)
             directory = root / "bin" / "qwen-cuda"
             hashes = _write_candidate_dlls(directory)
             with contextlib.ExitStack() as stack:
-                _candidate_patches(stack, root, hashes, flag=False)
-                self.assertIsNone(generation.qwen_candidate_library())
+                _candidate_patches(stack, root, hashes)
+                self.assertEqual(
+                    generation.qwen_candidate_library(), (directory / "qwen.dll").resolve(),
+                )
                 stack.enter_context(mock.patch.dict(
-                    os.environ, {generation.QWEN_CANDIDATE_ENV: ""}, clear=False,
-                ))
-                self.assertIsNone(generation.qwen_candidate_library())
-                stack.enter_context(mock.patch.dict(
-                    os.environ, {generation.QWEN_CANDIDATE_ENV: "1"}, clear=False,
+                    os.environ, {"REALTTS_QWEN_CANDIDATE": "0"}, clear=False,
                 ))
                 self.assertEqual(
                     generation.qwen_candidate_library(), (directory / "qwen.dll").resolve(),
@@ -955,7 +908,7 @@ class QwenCandidateContractTests(unittest.TestCase):
             directory = root / "bin" / "qwen-cuda"
             hashes = _write_candidate_dlls(directory)
             with contextlib.ExitStack() as stack:
-                _candidate_patches(stack, root, {}, flag=True)
+                _candidate_patches(stack, root, {})
                 with self.assertRaises(ValueError):
                     generation.qwen_candidate_library()
                 incomplete = dict(hashes)
@@ -982,7 +935,7 @@ class QwenCandidateContractTests(unittest.TestCase):
             directory = root / "bin" / "qwen-cuda"
             hashes = _write_candidate_dlls(directory)
             with contextlib.ExitStack() as stack:
-                _candidate_patches(stack, root, hashes, flag=True)
+                _candidate_patches(stack, root, hashes)
                 target = directory / "qwen.dll"
                 self.assertEqual(generation.qwen_candidate_library(), target.resolve())
                 stat = target.stat()
@@ -1000,24 +953,31 @@ class QwenCandidateContractTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         generation.qwen_candidate_library()
 
-    def test_qwen_candidate_library_ignores_foreign_env_and_rejects_symlinked_dir(self) -> None:
+    def test_qwen_library_overrides_are_ignored_and_cuda_override_rejected(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-env-") as temp:
             root = Path(temp)
             foreign = root / "foreign"
-            hashes = _write_candidate_dlls(foreign)
+            _write_candidate_dlls(foreign)
+            candidate_dir = root / "bin" / "qwen-cuda"
+            hashes = _write_candidate_dlls(candidate_dir)
             with contextlib.ExitStack() as stack:
-                _candidate_patches(stack, root, hashes, flag=True)
-                stack.enter_context(mock.patch.dict(os.environ, {
-                    "QWENTTS_CPP_LIBRARY": str(foreign / "qwen.dll"),
-                    "QWEN_LIBRARY_PATH": str(foreign / "qwen.dll"),
-                }, clear=False))
-                with self.assertRaises(ValueError):
-                    generation.qwen_candidate_library()
-                candidate_dir = root / "bin" / "qwen-cuda"
+                _candidate_patches(stack, root, hashes)
+                secret = str(foreign / "qwen.dll")
                 _write_candidate_dlls(candidate_dir)
-                self.assertEqual(
-                    generation.qwen_candidate_library(), (candidate_dir / "qwen.dll").resolve(),
-                )
+                for name in ("QWENTTS_CPP_LIBRARY", "QWEN_LIBRARY_PATH"):
+                    with self.subTest(env=name):
+                        with mock.patch.dict(os.environ, {name: secret}, clear=False):
+                            self.assertEqual(
+                                generation.qwen_candidate_library(),
+                                (candidate_dir / "qwen.dll").resolve(),
+                            )
+                with mock.patch.dict(
+                    os.environ, {"QWENTTS_CPP_CUDA_LIBRARY_PATH": secret}, clear=False,
+                ):
+                    with self.assertRaises(ValueError) as ctx:
+                        generation.qwen_candidate_library()
+                    self.assertNotIn(secret, str(ctx.exception))
+                    self.assertNotIn(str(root), str(ctx.exception))
                 # A symlinked candidate directory must not be accepted as the local folder.
                 import shutil
                 shutil.rmtree(candidate_dir)
@@ -1034,22 +994,15 @@ class QwenCandidateContractTests(unittest.TestCase):
             candidate_dir = root / "bin" / "qwen-cuda"
             candidate_hashes = _write_candidate_dlls(candidate_dir)
             fake_module = _fake_qwen_module(root)
-            wheel_lib = root / "wheel" / "qwentts_cpp" / "lib"
-            (wheel_lib / "qwen.dll").write_bytes(b"wheel-qwen")
-            (wheel_lib / "ggml-cuda.dll").write_bytes(b"wheel-cuda")
-            wheel_qwen_hash = hashlib.sha256((wheel_lib / "qwen.dll").read_bytes()).hexdigest()
-            wheel_cuda_hash = hashlib.sha256((wheel_lib / "ggml-cuda.dll").read_bytes()).hexdigest()
             versions = self._versions()
             with contextlib.ExitStack() as stack:
-                _candidate_patches(stack, root, candidate_hashes, flag=True)
+                _candidate_patches(stack, root, candidate_hashes)
                 stack.enter_context(mock.patch.dict(sys.modules, {"qwentts_cpp": fake_module}))
                 stack.enter_context(mock.patch.object(
                     generation.importlib.metadata, "version", side_effect=lambda name: versions[name],
                 ))
                 stack.enter_context(mock.patch.object(generation, "_qwen_verified", None))
                 stack.enter_context(mock.patch.dict(generation._hash_cache, {}, clear=True))
-                stack.enter_context(mock.patch.object(generation, "QWEN_DLL_SHA256", wheel_qwen_hash))
-                stack.enter_context(mock.patch.object(generation, "QWEN_GGML_CUDA_SHA256", wheel_cuda_hash))
                 identity = generation.runtime_identity({"engine": "qwen"})
                 self.assertTrue(identity["verified"], identity)
                 self.assertEqual(identity["build"], generation.QWEN_CANDIDATE_BUILD)
@@ -1059,7 +1012,6 @@ class QwenCandidateContractTests(unittest.TestCase):
                 self.assertEqual(identity["qwen_dll_sha256"], candidate_hashes["qwen.dll"])
                 self.assertEqual(identity["ggml_cuda_sha256"], candidate_hashes["ggml-cuda.dll"])
                 self.assertEqual(identity["candidate_dll_sha256"], candidate_hashes)
-                self.assertNotEqual(identity["qwen_dll_sha256"], wheel_qwen_hash)
                 (candidate_dir / "ggml-cpu.dll").unlink()
                 missing = generation.runtime_identity({"engine": "qwen"})
                 self.assertFalse(missing["verified"], missing)
@@ -1076,49 +1028,36 @@ class QwenCandidateContractTests(unittest.TestCase):
                     self.assertFalse(unknown["verified"], unknown)
                     self.assertTrue(any("Qwen-Kandidat" in error for error in unknown["errors"]))
 
-    def test_qwen_identity_cache_separates_candidate_and_wheel(self) -> None:
+    def test_qwen_identity_cache_detects_candidate_tamper(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-cache-") as temp:
             root = Path(temp)
             candidate_dir = root / "bin" / "qwen-cuda"
             candidate_hashes = _write_candidate_dlls(candidate_dir)
             fake_module = _fake_qwen_module(root)
-            wheel_lib = root / "wheel" / "qwentts_cpp" / "lib"
-            (wheel_lib / "qwen.dll").write_bytes(b"wheel-qwen")
-            (wheel_lib / "ggml-cuda.dll").write_bytes(b"wheel-cuda")
-            wheel_qwen_hash = hashlib.sha256((wheel_lib / "qwen.dll").read_bytes()).hexdigest()
-            wheel_cuda_hash = hashlib.sha256((wheel_lib / "ggml-cuda.dll").read_bytes()).hexdigest()
             versions = self._versions()
             with contextlib.ExitStack() as stack:
-                _candidate_patches(stack, root, candidate_hashes, flag=False)
+                _candidate_patches(stack, root, candidate_hashes)
                 stack.enter_context(mock.patch.dict(sys.modules, {"qwentts_cpp": fake_module}))
                 stack.enter_context(mock.patch.object(
                     generation.importlib.metadata, "version", side_effect=lambda name: versions[name],
                 ))
                 stack.enter_context(mock.patch.object(generation, "_qwen_verified", None))
                 stack.enter_context(mock.patch.dict(generation._hash_cache, {}, clear=True))
-                stack.enter_context(mock.patch.object(generation, "QWEN_DLL_SHA256", wheel_qwen_hash))
-                stack.enter_context(mock.patch.object(generation, "QWEN_GGML_CUDA_SHA256", wheel_cuda_hash))
-                original = generation.runtime_identity({"engine": "qwen"})
-                self.assertTrue(original["verified"], original)
-                self.assertEqual(original["build"], generation.QWEN_BUILD)
-                self.assertEqual(original["qwen_dll_sha256"], wheel_qwen_hash)
-                self.assertNotIn("candidate", original)
-                with mock.patch.dict(os.environ, {generation.QWEN_CANDIDATE_ENV: "1"}, clear=False):
-                    candidate = generation.runtime_identity({"engine": "qwen"})
-                    self.assertTrue(candidate["verified"], candidate)
-                    self.assertEqual(candidate["build"], generation.QWEN_CANDIDATE_BUILD)
-                    self.assertTrue(candidate["candidate"])
-                    self.assertEqual(candidate["qwen_dll_sha256"], candidate_hashes["qwen.dll"])
-                    self.assertNotEqual(candidate, original)
-                again = generation.runtime_identity({"engine": "qwen"})
-                self.assertEqual(again, original)
+                first = generation.runtime_identity({"engine": "qwen"})
+                self.assertTrue(first["verified"], first)
+                self.assertEqual(first["build"], generation.QWEN_CANDIDATE_BUILD)
+                self.assertTrue(first["candidate"])
+                self.assertEqual(first["qwen_dll_sha256"], candidate_hashes["qwen.dll"])
+                second = generation.runtime_identity({"engine": "qwen"})
+                self.assertEqual(second, first)
                 (candidate_dir / "ggml-cuda.dll").write_bytes(b"candidate-tampered")
-                with mock.patch.dict(os.environ, {generation.QWEN_CANDIDATE_ENV: "1"}, clear=False):
-                    tampered = generation.runtime_identity({"engine": "qwen"})
-                    self.assertFalse(tampered["verified"], tampered)
-                self.assertEqual(generation.runtime_identity({"engine": "qwen"}), original)
+                tampered = generation.runtime_identity({"engine": "qwen"})
+                self.assertFalse(tampered["verified"], tampered)
+                self.assertTrue(any("ggml-cuda.dll" in error for error in tampered["errors"]))
+                _write_candidate_dlls(candidate_dir)
+                self.assertEqual(generation.runtime_identity({"engine": "qwen"}), first)
 
-    def test_qwen_identity_candidate_without_confirmed_hash_list_is_unverified(self) -> None:
+    def test_qwen_identity_without_confirmed_hash_list_is_unverified(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-unconfirmed-") as temp:
             root = Path(temp)
             candidate_dir = root / "bin" / "qwen-cuda"
@@ -1126,41 +1065,25 @@ class QwenCandidateContractTests(unittest.TestCase):
             fake_module = _fake_qwen_module(root)
             versions = self._versions()
             with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(generation, "ROOT", root))
-                stack.enter_context(mock.patch.dict(
-                    os.environ, {
-                        generation.QWEN_CANDIDATE_ENV: "1",
-                        "QWENTTS_CPP_CUDA_LIBRARY_PATH": "",
-                        "QWENTTS_CPP_LIBRARY": "",
-                        "QWEN_LIBRARY_PATH": "",
-                    },
-                    clear=False,
-                ))
+                _candidate_patches(stack, root, {})
                 stack.enter_context(mock.patch.dict(sys.modules, {"qwentts_cpp": fake_module}))
                 stack.enter_context(mock.patch.object(
                     generation.importlib.metadata, "version", side_effect=lambda name: versions[name],
                 ))
                 stack.enter_context(mock.patch.object(generation, "_qwen_verified", None))
                 stack.enter_context(mock.patch.dict(generation._hash_cache, {}, clear=True))
-                stack.enter_context(mock.patch.object(generation, "QWEN_CANDIDATE_SHA256", {}))
                 with self.assertRaises(ValueError):
                     generation.qwen_candidate_library()
                 identity = generation.runtime_identity({"engine": "qwen"})
                 self.assertFalse(identity["verified"], identity)
                 self.assertTrue(any("Qwen-Kandidat" in error for error in identity["errors"]))
 
-
-    def test_qwen_original_identity_rejects_binding_env_overrides_before_cache(self) -> None:
+    def test_qwen_bound_library_override_ignored_and_cuda_override_rejected_before_cache(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-env-orig-") as temp:
             root = Path(temp)
             candidate_dir = root / "bin" / "qwen-cuda"
             candidate_hashes = _write_candidate_dlls(candidate_dir)
             fake_module = _fake_qwen_module(root)
-            wheel_lib = root / "wheel" / "qwentts_cpp" / "lib"
-            (wheel_lib / "qwen.dll").write_bytes(b"wheel-qwen")
-            (wheel_lib / "ggml-cuda.dll").write_bytes(b"wheel-cuda")
-            wheel_qwen_hash = hashlib.sha256((wheel_lib / "qwen.dll").read_bytes()).hexdigest()
-            wheel_cuda_hash = hashlib.sha256((wheel_lib / "ggml-cuda.dll").read_bytes()).hexdigest()
             versions = self._versions()
             override_envs = (
                 "QWENTTS_CPP_CUDA_LIBRARY_PATH",
@@ -1171,72 +1094,22 @@ class QwenCandidateContractTests(unittest.TestCase):
                 stack.enter_context(mock.patch.dict(
                     os.environ, {name: "" for name in override_envs}, clear=False,
                 ))
-                _candidate_patches(stack, root, candidate_hashes, flag=False)
+                _candidate_patches(stack, root, candidate_hashes)
                 stack.enter_context(mock.patch.dict(sys.modules, {"qwentts_cpp": fake_module}))
                 stack.enter_context(mock.patch.object(
                     generation.importlib.metadata, "version", side_effect=lambda name: versions[name],
                 ))
                 stack.enter_context(mock.patch.object(generation, "_qwen_verified", None))
                 stack.enter_context(mock.patch.dict(generation._hash_cache, {}, clear=True))
-                stack.enter_context(mock.patch.object(generation, "QWEN_DLL_SHA256", wheel_qwen_hash))
-                stack.enter_context(mock.patch.object(generation, "QWEN_GGML_CUDA_SHA256", wheel_cuda_hash))
                 original = generation.runtime_identity({"engine": "qwen"})
                 self.assertTrue(original["verified"], original)
-                secret = str(root / "foreign" / "qwen.dll")
-                for name in override_envs:
-                    with self.subTest(env=name):
-                        with mock.patch.dict(os.environ, {name: secret}, clear=False):
-                            blocked = generation.runtime_identity({"engine": "qwen"})
-                            self.assertFalse(blocked["verified"], blocked)
-                            message = " ".join(blocked["errors"])
-                            self.assertTrue(message)
-                            self.assertNotIn(secret, message)
-                            self.assertNotIn(str(root), message)
-                            with self.assertRaises(ValueError) as ctx:
-                                generation.qwen_candidate_library()
-                            self.assertNotIn(secret, str(ctx.exception))
-                            self.assertNotIn(str(root), str(ctx.exception))
-                        self.assertEqual(generation.runtime_identity({"engine": "qwen"}), original)
-
-    def test_qwen_candidate_ignores_library_overrides_and_rejects_cuda_override(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="realtts-qwen-env-cand-") as temp:
-            root = Path(temp)
-            candidate_dir = root / "bin" / "qwen-cuda"
-            candidate_hashes = _write_candidate_dlls(candidate_dir)
-            fake_module = _fake_qwen_module(root)
-            wheel_lib = root / "wheel" / "qwentts_cpp" / "lib"
-            (wheel_lib / "qwen.dll").write_bytes(b"wheel-qwen")
-            (wheel_lib / "ggml-cuda.dll").write_bytes(b"wheel-cuda")
-            wheel_qwen_hash = hashlib.sha256((wheel_lib / "qwen.dll").read_bytes()).hexdigest()
-            wheel_cuda_hash = hashlib.sha256((wheel_lib / "ggml-cuda.dll").read_bytes()).hexdigest()
-            versions = self._versions()
-            override_envs = (
-                "QWENTTS_CPP_CUDA_LIBRARY_PATH",
-                "QWENTTS_CPP_LIBRARY",
-                "QWEN_LIBRARY_PATH",
-            )
-            with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.dict(
-                    os.environ, {name: "" for name in override_envs}, clear=False,
-                ))
-                _candidate_patches(stack, root, candidate_hashes, flag=True)
-                stack.enter_context(mock.patch.dict(sys.modules, {"qwentts_cpp": fake_module}))
-                stack.enter_context(mock.patch.object(
-                    generation.importlib.metadata, "version", side_effect=lambda name: versions[name],
-                ))
-                stack.enter_context(mock.patch.object(generation, "_qwen_verified", None))
-                stack.enter_context(mock.patch.dict(generation._hash_cache, {}, clear=True))
-                stack.enter_context(mock.patch.object(generation, "QWEN_DLL_SHA256", wheel_qwen_hash))
-                stack.enter_context(mock.patch.object(generation, "QWEN_GGML_CUDA_SHA256", wheel_cuda_hash))
-                candidate = generation.runtime_identity({"engine": "qwen"})
-                self.assertTrue(candidate["verified"], candidate)
                 library = (candidate_dir / "qwen.dll").resolve()
                 self.assertEqual(generation.qwen_candidate_library(), library)
                 secret = str(root / "foreign" / "qwen.dll")
                 for name in ("QWENTTS_CPP_LIBRARY", "QWEN_LIBRARY_PATH"):
                     with self.subTest(env=name):
                         with mock.patch.dict(os.environ, {name: secret}, clear=False):
-                            self.assertEqual(generation.runtime_identity({"engine": "qwen"}), candidate)
+                            self.assertEqual(generation.runtime_identity({"engine": "qwen"}), original)
                             self.assertEqual(generation.qwen_candidate_library(), library)
                 with mock.patch.dict(
                     os.environ, {"QWENTTS_CPP_CUDA_LIBRARY_PATH": secret}, clear=False,
@@ -1251,7 +1124,7 @@ class QwenCandidateContractTests(unittest.TestCase):
                         generation.qwen_candidate_library()
                     self.assertNotIn(secret, str(ctx.exception))
                     self.assertNotIn(str(root), str(ctx.exception))
-                self.assertEqual(generation.runtime_identity({"engine": "qwen"}), candidate)
+                self.assertEqual(generation.runtime_identity({"engine": "qwen"}), original)
                 self.assertEqual(generation.qwen_candidate_library(), library)
 
 
