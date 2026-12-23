@@ -105,7 +105,7 @@ class QwenLoadCancelTests(unittest.TestCase):
             self.assertEqual(len(constructed), 1)
             self.assertEqual(
                 constructed[0]["library_path"],
-                Path(ROOT / "bin" / "qwen-cuda" / "qwen.dll").resolve(),
+                Path(ROOT / "bin" / "qwen" / "runtime" / "qwen.dll").resolve(),
             )
             self.assertTrue(shutdown_called.is_set(), "gestopptes Laden muss die native Engine freigeben")
             self.assertIsNone(adapter._engine)
@@ -514,7 +514,7 @@ class QwenCandidateLibraryTests(unittest.TestCase):
                     mock.patch.dict(sys.modules, {"RealtimeTTS": module}), \
                     mock.patch.object(
                         generation, "qwen_candidate_library",
-                        return_value=Path("bin/qwen-cuda/qwen.dll"),
+                        return_value=Path("bin/qwen/runtime/qwen.dll"),
                     ):
                 with self.assertRaises(EngineError) as ctx:
                     adapter.load(root)

@@ -2,10 +2,10 @@
 
 Only controls verified against a concrete installed runtime build are exposed.
 OmniVoice seed is pinned to the shipped OmniVoice Fast build (Fast EXE pair and
-runtime DLLs under ``bin/omnivoice-fast`` with the shared support DLLs under
-``bin/omnivoice``); Qwen seed is pinned to the installed RealtimeTTS /
-qwentts_cpp binding plus the verified ``bin/qwen-cuda`` runtime DLLs.  Piper
-exposes none.
+runtime DLLs under ``bin/omnivoice/runtime`` with the shared support DLLs under
+``bin/omnivoice/shared`` and the optional CUDA plugin under ``bin/omnivoice/cuda``);
+Qwen seed is pinned to the installed RealtimeTTS / qwentts_cpp binding plus the
+verified ``bin/qwen/runtime`` runtime DLLs.  Piper exposes none.
 
 The optional OmniVoice CUDA plugin is verified against a separately pinned
 hash; OmniVoice Fast and the Qwen runtime are the fixed defaults.
@@ -31,11 +31,16 @@ _SEED_ENGINES = frozenset({"omnivoice", "qwen"})
 # Statisch geprüft: OmniVoice-CUDA-Plugin, GGML d5152bf4, sm_75, ABI 2, Hash freigegeben.
 OMNIVOICE_CUDA_PLUGIN_SHA256 = "c6f9e1febaf570c3e7d73da59e294ba639a8a2432566000ee32efd9a955e14b3"
 
-# Standard-Laufzeit: getrennte Fast-EXEs unter bin/omnivoice-fast, gemeinsame
-# GGML-/VC-Laufzeitbasis unter bin/omnivoice. Der Fast-Ordner enthält genau
-# diese sechs Dateien plus checksums.sha256.
-OMNIVOICE_FAST_DIR_NAME = "omnivoice-fast"
-OMNIVOICE_SUPPORT_DIR_NAME = "omnivoice"
+# Standard-Laufzeit: getrennte Fast-EXEs unter bin/omnivoice/runtime, gemeinsame
+# GGML-/VC-Laufzeitbasis unter bin/omnivoice/shared und das optionale CUDA-Plugin
+# unter bin/omnivoice/cuda. Der Runtime-Ordner enthält genau diese sechs Dateien
+# plus checksums.sha256.
+OMNIVOICE_DIR_NAME = "omnivoice"
+OMNIVOICE_RUNTIME_DIR_NAME = "runtime"
+OMNIVOICE_SUPPORT_DIR_NAME = "shared"
+OMNIVOICE_CUDA_DIR_NAME = "cuda"
+QWEN_DIR_NAME = "qwen"
+QWEN_RUNTIME_DIR_NAME = "runtime"
 OMNIVOICE_FAST_EXE_NAMES = (
     "omnivoice-tts-windows-x86_64.exe",
     "tts-server-windows-x86_64.exe",
@@ -74,7 +79,7 @@ _OMNIVOICE_SHIPPED_GGML_PLUGINS = frozenset({
     "ggml-cpu-x64.dll",
 })
 
-# Standard-Qwen-Laufzeit: verifizierte DLLs unter ROOT/bin/qwen-cuda; Hashes
+# Standard-Qwen-Laufzeit: verifizierte DLLs unter ROOT/bin/qwen/runtime; Hashes
 # gegen native/qwen/MANIFEST.md bestätigt (GGML c044c6f + Patch 353a246e, sm_75, ABI 5).
 QWEN_REALTIMETTS_VERSION = "0.8.10"
 QWEN_NATIVE_VERSION = "0.2.0"
@@ -189,10 +194,11 @@ def _failed(engine: str, build: str, errors: list[str]) -> dict:
 
 def _omnivoice_plugin_root(binary: Path) -> Path | None:
     try:
-        if (binary.parent.name.lower() not in (OMNIVOICE_SUPPORT_DIR_NAME, OMNIVOICE_FAST_DIR_NAME)
-                or binary.parent.parent.name.lower() != "bin"):
+        if (binary.parent.name.lower() != OMNIVOICE_RUNTIME_DIR_NAME
+                or binary.parent.parent.name.lower() != OMNIVOICE_DIR_NAME
+                or binary.parent.parent.parent.name.lower() != "bin"):
             return None
-        return binary.parents[2]
+        return binary.parents[3]
     except IndexError:
         return None
 
@@ -225,7 +231,8 @@ def _omnivoice_cuda_plugin_path(root: Path) -> Path | None:
     """Cheap structural check of the isolated OmniVoice CUDA folder without hashing."""
     try:
         root_path = Path(root).resolve()
-        expected = root_path / "bin" / "omnivoice-cuda" / "ggml-cuda.dll"
+        expected = (root_path / "bin" / OMNIVOICE_DIR_NAME / OMNIVOICE_CUDA_DIR_NAME
+                    / "ggml-cuda.dll")
         if _isolated_dll_directory_error(expected.parent, frozenset({"ggml-cuda.dll"})) is not None:
             return None
         if expected.is_symlink():
@@ -257,7 +264,7 @@ def _verify_omnivoice_cuda_plugin(root: Path) -> tuple[Path, str] | None:
 
 
 def verified_omnivoice_cuda(root: Path) -> Path | None:
-    """Return the verified bin/omnivoice-cuda/ggml-cuda.dll path or None.
+    """Return the verified bin/omnivoice/cuda/ggml-cuda.dll path or None.
 
     Requires a verified OmniVoice Fast build under ``root`` and a fresh
     match against the separately pinned plugin hash. No environment path is used.
@@ -278,8 +285,10 @@ def verified_omnivoice_cuda(root: Path) -> Path | None:
     model = {
         "engine": "omnivoice",
         "omnivoice": {
-            "binary": str(root_path / "bin" / "omnivoice" / "omnivoice-tts-windows-x86_64.exe"),
-            "server_binary": str(root_path / "bin" / "omnivoice" / "tts-server-windows-x86_64.exe"),
+            "binary": str(root_path / "bin" / OMNIVOICE_DIR_NAME / OMNIVOICE_RUNTIME_DIR_NAME
+                          / OMNIVOICE_FAST_EXE_NAMES[0]),
+            "server_binary": str(root_path / "bin" / OMNIVOICE_DIR_NAME / OMNIVOICE_RUNTIME_DIR_NAME
+                                 / OMNIVOICE_FAST_EXE_NAMES[1]),
         },
     }
     identity = _omnivoice_identity(model, fresh=True)
@@ -470,20 +479,21 @@ def _verify_pinned_manifest_tree(
 
 
 def _omnivoice_fast_layout(configured_binary: Path, configured_server: Path) -> dict:
-    support_dir = configured_binary.parent
+    runtime_dir = configured_binary.parent
     if (configured_binary.name.lower() != OMNIVOICE_FAST_EXE_NAMES[0].lower()
             or configured_server.name.lower() != OMNIVOICE_FAST_EXE_NAMES[1].lower()):
         raise ValueError("OmniVoice-Fast: Modellpfade müssen auf die beiden Standard-EXE-Dateien zeigen")
-    if (support_dir.name.lower() != OMNIVOICE_SUPPORT_DIR_NAME
-            or support_dir.parent.name.lower() != "bin"
-            or os.path.normcase(str(configured_server.parent)) != os.path.normcase(str(support_dir))):
-        raise ValueError("OmniVoice-Fast: Pfadpaar muss gemeinsam unter bin/omnivoice liegen")
-    fast_dir = support_dir.with_name(OMNIVOICE_FAST_DIR_NAME)
+    if (runtime_dir.name.lower() != OMNIVOICE_RUNTIME_DIR_NAME
+            or runtime_dir.parent.name.lower() != OMNIVOICE_DIR_NAME
+            or runtime_dir.parent.parent.name.lower() != "bin"
+            or os.path.normcase(str(configured_server.parent)) != os.path.normcase(str(runtime_dir))):
+        raise ValueError("OmniVoice-Fast: Pfadpaar muss gemeinsam unter bin/omnivoice/runtime liegen")
+    support_dir = runtime_dir.parent / OMNIVOICE_SUPPORT_DIR_NAME
     return {
         "fast": True,
-        "binary": fast_dir / configured_binary.name,
-        "server_binary": fast_dir / configured_server.name,
-        "runtime_dir": fast_dir,
+        "binary": configured_binary,
+        "server_binary": configured_server,
+        "runtime_dir": runtime_dir,
         "support_dir": support_dir,
         "configured_binary": configured_binary,
         "configured_server": configured_server,
@@ -494,8 +504,8 @@ def _omnivoice_fast_layout(configured_binary: Path, configured_server: Path) -> 
 def omnivoice_runtime_layout(model: dict, *, root: Path | None = None) -> dict:
     """Return the active Fast executable pair and shared support directories."""
     omni = (model or {}).get("omnivoice") or {}
-    binary_value = omni.get("binary") or "bin/omnivoice/omnivoice-tts-windows-x86_64.exe"
-    server_value = omni.get("server_binary") or "bin/omnivoice/tts-server-windows-x86_64.exe"
+    binary_value = omni.get("binary") or "bin/omnivoice/runtime/omnivoice-tts-windows-x86_64.exe"
+    server_value = omni.get("server_binary") or "bin/omnivoice/runtime/tts-server-windows-x86_64.exe"
     configured_binary = _resolve_path(binary_value, root=root)
     configured_server = _resolve_path(server_value, root=root)
     layout = _omnivoice_fast_layout(configured_binary, configured_server)
@@ -507,8 +517,8 @@ def _omnivoice_fast_identity(model: dict, *, fresh: bool = False) -> dict:
     build = str(OMNIVOICE_FAST_BUILD or "").strip()
     build_label = build or "omnivoice.cpp fast (Build-Kennung ausstehend)"
     omni = (model or {}).get("omnivoice") or {}
-    binary_value = omni.get("binary") or "bin/omnivoice/omnivoice-tts-windows-x86_64.exe"
-    server_value = omni.get("server_binary") or "bin/omnivoice/tts-server-windows-x86_64.exe"
+    binary_value = omni.get("binary") or "bin/omnivoice/runtime/omnivoice-tts-windows-x86_64.exe"
+    server_value = omni.get("server_binary") or "bin/omnivoice/runtime/tts-server-windows-x86_64.exe"
     try:
         configured_binary = _resolve_path(binary_value)
         configured_server = _resolve_path(server_value)
@@ -548,7 +558,8 @@ def _omnivoice_fast_identity(model: dict, *, fresh: bool = False) -> dict:
 
     manifest = binary.parent / "checksums.sha256"
     plugin_root = _omnivoice_plugin_root(binary)
-    plugin_dir = plugin_root / "bin" / "omnivoice-cuda" if plugin_root is not None else None
+    plugin_dir = (plugin_root / "bin" / OMNIVOICE_DIR_NAME / OMNIVOICE_CUDA_DIR_NAME
+                  if plugin_root is not None else None)
     plugin_path = plugin_dir / "ggml-cuda.dll" if plugin_dir is not None else None
     cache_key = (
         "fast",
@@ -651,7 +662,7 @@ def _qwen_env_override_error() -> str | None:
 def _qwen_candidate_directory() -> Path:
     try:
         root = Path(ROOT).resolve()
-        expected = root / "bin" / "qwen-cuda"
+        expected = root / "bin" / QWEN_DIR_NAME / QWEN_RUNTIME_DIR_NAME
         resolved = expected.resolve()
         is_dir = resolved.is_dir()
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
@@ -698,7 +709,7 @@ def _verify_qwen_candidate() -> tuple[Path, dict[str, str]]:
 
 
 def qwen_candidate_library() -> Path:
-    """Return the freshly verified bin/qwen-cuda/qwen.dll (standard Qwen runtime)."""
+    """Return the freshly verified bin/qwen/runtime/qwen.dll (standard Qwen runtime)."""
     override_error = _qwen_env_override_error()
     if override_error is not None:
         raise ValueError(override_error)
@@ -800,7 +811,7 @@ def _qwen_identity(model: dict) -> dict:
         "qwen_dll_sha256": dll_hash,
         "ggml_cuda_sha256": cuda_hash,
         "candidate": True,
-        "library_path": "bin/qwen-cuda/qwen.dll",
+        "library_path": "bin/qwen/runtime/qwen.dll",
         "candidate_dll_sha256": dict(candidate_hashes),
         "errors": [],
     }

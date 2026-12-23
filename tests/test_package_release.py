@@ -25,7 +25,7 @@ QWEN_BUNDLE_FILES = {
     "ggml-cpu.dll": b"test-ggml-cpu\n",
     "ggml-cuda.dll": b"test-ggml-cuda\n",
 }
-OMNI_PLUGIN_REL = "bin/omnivoice-cuda/ggml-cuda.dll"
+OMNI_PLUGIN_REL = "bin/omnivoice/cuda/ggml-cuda.dll"
 OMNI_PLUGIN_BYTES = b"test-omnivoice-cuda-plugin\n"
 
 
@@ -112,7 +112,7 @@ class PackageReleaseTests(unittest.TestCase):
         paths: list[str] = []
         if qwen:
             for name, data in QWEN_BUNDLE_FILES.items():
-                rel = f"bin/qwen-cuda/{name}"
+                rel = f"bin/qwen/runtime/{name}"
                 self._write_bytes(rel, data)
                 paths.append(rel)
         if omni:
@@ -219,13 +219,13 @@ class PackageReleaseTests(unittest.TestCase):
         dest = self.base / "out" / "RealTTS-Portable"
         with self.assertRaises(package_release.PackageError) as ctx:
             package_release.build_package(self.repo, dest, with_qwen_cuda=True)
-        self.assertIn("bin/qwen-cuda", str(ctx.exception))
+        self.assertIn("bin/qwen/runtime", str(ctx.exception))
         self.assertIn("unvollständig", str(ctx.exception))
         self.assertFalse(dest.exists())
 
         with self.assertRaises(package_release.PackageError) as ctx:
             package_release.build_package(self.repo, dest, with_omnivoice_cuda=True)
-        self.assertIn("bin/omnivoice-cuda", str(ctx.exception))
+        self.assertIn("bin/omnivoice/cuda", str(ctx.exception))
         self.assertIn("unvollständig", str(ctx.exception))
         self.assertFalse(dest.exists())
 
@@ -234,7 +234,7 @@ class PackageReleaseTests(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 1)
-        self.assertIn("bin/qwen-cuda", result.stderr)
+        self.assertIn("bin/qwen/runtime", result.stderr)
         self.assertFalse(dest.exists())
 
     def test_bundle_without_pinned_hashes_blocks_package(self) -> None:
@@ -275,43 +275,43 @@ class PackageReleaseTests(unittest.TestCase):
             self.assertIn(f"RealTTS-Portable/{rel}", names)
 
     def test_partial_qwen_bundle_is_rejected(self) -> None:
-        self._write_bytes("bin/qwen-cuda/qwen.dll", QWEN_BUNDLE_FILES["qwen.dll"])
-        self._write_bytes("bin/qwen-cuda/ggml-cuda.dll", QWEN_BUNDLE_FILES["ggml-cuda.dll"])
-        self._commit_paths("partial qwen bundle", "bin/qwen-cuda/qwen.dll", "bin/qwen-cuda/ggml-cuda.dll")
+        self._write_bytes("bin/qwen/runtime/qwen.dll", QWEN_BUNDLE_FILES["qwen.dll"])
+        self._write_bytes("bin/qwen/runtime/ggml-cuda.dll", QWEN_BUNDLE_FILES["ggml-cuda.dll"])
+        self._commit_paths("partial qwen bundle", "bin/qwen/runtime/qwen.dll", "bin/qwen/runtime/ggml-cuda.dll")
         dest = self.base / "out" / "RealTTS-Portable"
         with self.assertRaises(package_release.PackageError) as ctx:
             package_release.build_package(self.repo, dest, make_zip=True)
         message = str(ctx.exception)
         self.assertIn("unvollständig", message)
         self.assertIn("Teilpaket verhindert", message)
-        self.assertIn("bin/qwen-cuda/ggml.dll", message)
+        self.assertIn("bin/qwen/runtime/ggml.dll", message)
         self.assertFalse(dest.exists())
 
     def test_unknown_tracked_bundle_file_is_rejected(self) -> None:
         rels = self._add_bundles(qwen=True, omni=False)
-        self._write_bytes("bin/qwen-cuda/extra.dll", b"extra\n")
-        self._commit_paths("unknown bundle file", *rels, "bin/qwen-cuda/extra.dll")
+        self._write_bytes("bin/qwen/runtime/extra.dll", b"extra\n")
+        self._commit_paths("unknown bundle file", *rels, "bin/qwen/runtime/extra.dll")
         dest = self.base / "out" / "RealTTS-Portable"
         with self.assertRaises(package_release.PackageError) as ctx:
             package_release.build_package(self.repo, dest)
         self.assertIn("unerwartete Dateien", str(ctx.exception))
-        self.assertIn("bin/qwen-cuda/extra.dll", str(ctx.exception))
+        self.assertIn("bin/qwen/runtime/extra.dll", str(ctx.exception))
         self.assertFalse(dest.exists())
 
     def test_unknown_untracked_bundle_file_is_rejected(self) -> None:
         self._add_bundles(qwen=True, omni=False)
-        self._write_bytes("bin/qwen-cuda/extra.dll", b"untracked extra\n")
+        self._write_bytes("bin/qwen/runtime/extra.dll", b"untracked extra\n")
         dest = self.base / "out" / "RealTTS-Portable"
         with self.assertRaises(package_release.PackageError) as ctx:
             package_release.build_package(self.repo, dest)
         self.assertIn("unerwartete Dateien", str(ctx.exception))
-        self.assertIn("bin/qwen-cuda/extra.dll", str(ctx.exception))
+        self.assertIn("bin/qwen/runtime/extra.dll", str(ctx.exception))
         self.assertFalse(dest.exists())
 
     def test_bundle_subdirectory_is_rejected(self) -> None:
         rels = self._add_bundles(qwen=True, omni=False)
-        self._write_bytes("bin/qwen-cuda/sub/extra.dll", b"sub\n")
-        self._commit_paths("bundle subdir", *rels, "bin/qwen-cuda/sub/extra.dll")
+        self._write_bytes("bin/qwen/runtime/sub/extra.dll", b"sub\n")
+        self._commit_paths("bundle subdir", *rels, "bin/qwen/runtime/sub/extra.dll")
         dest = self.base / "out" / "RealTTS-Portable"
         with self.assertRaises(package_release.PackageError) as ctx:
             package_release.build_package(self.repo, dest)
@@ -328,7 +328,7 @@ class PackageReleaseTests(unittest.TestCase):
         with self.assertRaises(package_release.PackageError) as ctx:
             package_release.build_package(self.repo, dest, make_zip=True)
         self.assertIn("SHA-256-Prüfung fehlgeschlagen", str(ctx.exception))
-        self.assertIn("bin/qwen-cuda/ggml-cuda.dll", str(ctx.exception))
+        self.assertIn("bin/qwen/runtime/ggml-cuda.dll", str(ctx.exception))
         self.assertFalse(dest.exists())
 
     def test_pin_source_is_parsed_as_literal_only(self) -> None:

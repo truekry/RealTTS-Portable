@@ -48,17 +48,17 @@ def _write_manifest(directory: Path, names: tuple[str, ...]) -> str:
 
 
 def _layout(root: Path) -> dict:
-    support_dir = root / "bin" / "omnivoice"
-    fast_dir = root / "bin" / "omnivoice-fast"
-    plugin_dir = root / "bin" / "omnivoice-cuda"
-    for directory in (support_dir, fast_dir, plugin_dir):
+    support_dir = root / "bin" / "omnivoice" / "shared"
+    runtime_dir = root / "bin" / "omnivoice" / "runtime"
+    plugin_dir = root / "bin" / "omnivoice" / "cuda"
+    for directory in (support_dir, runtime_dir, plugin_dir):
         directory.mkdir(parents=True, exist_ok=True)
     (support_dir / "ggml-base.dll").write_bytes(b"shared-ggml-base")
     (support_dir / "ggml-vulkan.dll").write_bytes(b"shared-ggml-vulkan")
-    (fast_dir / EXE_CLI).write_bytes(b"fast-cli")
-    (fast_dir / EXE_SERVER).write_bytes(b"fast-server")
+    (runtime_dir / EXE_CLI).write_bytes(b"fast-cli")
+    (runtime_dir / EXE_SERVER).write_bytes(b"fast-server")
     for name in FAST_DLLS:
-        (fast_dir / name).write_bytes(b"vc-runtime-" + name.encode("ascii"))
+        (runtime_dir / name).write_bytes(b"vc-runtime-" + name.encode("ascii"))
     plugin = plugin_dir / "ggml-cuda.dll"
     plugin.write_bytes(b"cuda-plugin")
     base = root / "base.gguf"
@@ -66,19 +66,19 @@ def _layout(root: Path) -> dict:
     base.write_bytes(b"base")
     tokenizer.write_bytes(b"tokenizer")
     fast_hashes = {
-        name: hashlib.sha256((fast_dir / name).read_bytes()).hexdigest()
+        name: hashlib.sha256((runtime_dir / name).read_bytes()).hexdigest()
         for name in FAST_FILES
     }
     return {
         "root": root,
         "support_dir": support_dir,
-        "fast_dir": fast_dir,
-        "configured_exe": support_dir / EXE_CLI,
-        "configured_server": support_dir / EXE_SERVER,
-        "fast_exe": fast_dir / EXE_CLI,
-        "fast_server": fast_dir / EXE_SERVER,
+        "runtime_dir": runtime_dir,
+        "configured_exe": runtime_dir / EXE_CLI,
+        "configured_server": runtime_dir / EXE_SERVER,
+        "fast_exe": runtime_dir / EXE_CLI,
+        "fast_server": runtime_dir / EXE_SERVER,
         "fast_hashes": fast_hashes,
-        "fast_manifest_hash": _write_manifest(fast_dir, FAST_FILES),
+        "fast_manifest_hash": _write_manifest(runtime_dir, FAST_FILES),
         "plugin": plugin,
         "plugin_hash": hashlib.sha256(plugin.read_bytes()).hexdigest(),
         "build": "fixture fast build",
@@ -134,7 +134,9 @@ class OmniVoiceFastGenerationTests(unittest.TestCase):
         self.assertTrue(identity["fast"])
         self.assertEqual(identity["build"], self.info["build"])
         self.assertEqual(Path(identity["binary"]).resolve(), self.info["fast_exe"].resolve())
-        self.assertFalse(self.info["configured_exe"].exists())
+        self.assertTrue(self.info["fast_exe"].is_file())
+        self.assertFalse((self.info["support_dir"] / EXE_CLI).exists())
+        self.assertFalse((self.info["support_dir"] / EXE_SERVER).exists())
         self.assertFalse((self.info["support_dir"] / "checksums.sha256").exists())
 
     def test_placeholders_fail_closed_with_clear_errors(self) -> None:
@@ -157,11 +159,11 @@ class OmniVoiceFastGenerationTests(unittest.TestCase):
             self.assertEqual(set(identity["runtime_sha256"]), set(FAST_FILES))
             self.assertEqual(identity["cuda_plugin"], {"verified": True, "sha256": self.info["plugin_hash"]})
 
-            (self.info["fast_dir"] / "extra.dll").write_bytes(b"foreign")
+            (self.info["runtime_dir"] / "extra.dll").write_bytes(b"foreign")
             broken = generation.runtime_identity(self.model)
             self.assertFalse(broken["verified"], broken)
             self.assertTrue(any("unerwartete Datei" in error for error in broken["errors"]))
-            (self.info["fast_dir"] / "extra.dll").unlink()
+            (self.info["runtime_dir"] / "extra.dll").unlink()
 
             (self.info["support_dir"] / "ggml-extra.dll").write_bytes(b"foreign")
             broken = generation.runtime_identity(self.model)
@@ -169,7 +171,7 @@ class OmniVoiceFastGenerationTests(unittest.TestCase):
             self.assertTrue(any("ggml-extra.dll" in error for error in broken["errors"]))
             (self.info["support_dir"] / "ggml-extra.dll").unlink()
 
-            dll_path = self.info["fast_dir"] / FAST_DLLS[0]
+            dll_path = self.info["runtime_dir"] / FAST_DLLS[0]
             dll_original = dll_path.read_bytes()
             dll_path.write_bytes(b"tampered-vc-runtime")
             broken = generation.runtime_identity(self.model)
@@ -207,7 +209,7 @@ class OmniVoiceFastAdapterTests(unittest.TestCase):
             self.assertEqual(adapter._server_binary.resolve(), self.info["fast_server"].resolve())
             self.assertEqual(adapter._runtime_cwd.resolve(), self.info["support_dir"].resolve())
             self.assertEqual(
-                adapter._child_runtime_cwd(self.info["fast_dir"]).resolve(),
+                adapter._child_runtime_cwd(self.info["runtime_dir"]).resolve(),
                 self.info["support_dir"].resolve(),
             )
             env = adapter._build_child_env("vulkan", self.info["root"])
@@ -245,7 +247,7 @@ class OmniVoiceFastPackageTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         source = Path(tmp.name)
         (source / "app" / "core").mkdir(parents=True)
-        fast_dir = source / "bin" / "omnivoice-fast"
+        fast_dir = source / "bin" / "omnivoice" / "runtime"
         fast_dir.mkdir(parents=True)
         file_data = {EXE_CLI: b"cli", EXE_SERVER: b"server"}
         file_data.update({name: b"vc-" + name.encode("ascii") for name in FAST_DLLS})
@@ -273,7 +275,7 @@ class OmniVoiceFastPackageTests(unittest.TestCase):
         )
         (source / "app" / "core" / "generation.py").write_text(generation_text, encoding="utf-8")
         tracked = [
-            f"bin/omnivoice-fast/{name}" for name in (*FAST_FILES, "checksums.sha256")
+            f"bin/omnivoice/runtime/{name}" for name in (*FAST_FILES, "checksums.sha256")
         ]
         return source, tracked
 

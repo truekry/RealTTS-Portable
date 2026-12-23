@@ -590,7 +590,10 @@ class OmniVoiceAdapter(TTSEngine):
                 toolkit_values.append(str((Path(value) / "bin")).replace("/", "\\").rstrip("\\").lower())
         path_value = _env_get(env, "PATH") or ""
         entries = [entry for entry in _clean_child_path(path_value, tuple(toolkit_values)) if entry]
-        plugin_dir = (Path(root) / "bin" / "omnivoice-cuda") if root is not None else None
+        plugin_dir = (
+            Path(root) / "bin" / generation_options.OMNIVOICE_DIR_NAME
+            / generation_options.OMNIVOICE_CUDA_DIR_NAME
+        ) if root is not None else None
         entries = [entry for entry in entries if not _is_plugin_path_entry(entry, plugin_dir)]
         fast_original = None
         if self._runtime_cwd is not None:
@@ -606,7 +609,10 @@ class OmniVoiceAdapter(TTSEngine):
                 raise _BackendUnavailable("plugin")
             if exe_dir is None:
                 candidate = self._server_binary or self._binary
-                exe_dir = candidate.resolve().parent if candidate is not None else (Path(root) / "bin" / "omnivoice")
+                exe_dir = candidate.resolve().parent if candidate is not None else (
+                    Path(root) / "bin" / generation_options.OMNIVOICE_DIR_NAME
+                    / generation_options.OMNIVOICE_RUNTIME_DIR_NAME
+                )
             try:
                 plugin = generation_options.verified_omnivoice_cuda(Path(root))
             except (OSError, ValueError):

@@ -1637,8 +1637,8 @@ class ChapterStoreTests(unittest.TestCase):
     def test_compatible_tracks_plugin_and_runtime_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            support_dir = root / "bin" / "omnivoice"
-            fast_dir = root / "bin" / "omnivoice-fast"
+            support_dir = root / "bin" / "omnivoice" / "shared"
+            fast_dir = root / "bin" / "omnivoice" / "runtime"
             support_dir.mkdir(parents=True)
             fast_dir.mkdir(parents=True)
             (support_dir / "ggml-base.dll").write_bytes(b"shared-ggml")
@@ -1663,7 +1663,7 @@ class ChapterStoreTests(unittest.TestCase):
             ).encode("utf-8")
             manifest.write_bytes(manifest_bytes)
             manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
-            plugin_dir = root / "bin" / "omnivoice-cuda"
+            plugin_dir = root / "bin" / "omnivoice" / "cuda"
             plugin_dir.mkdir(parents=True)
             plugin = plugin_dir / "ggml-cuda.dll"
             plugin.write_bytes(b"plugin-one")
@@ -1671,8 +1671,8 @@ class ChapterStoreTests(unittest.TestCase):
             model = {
                 "id": "omni-test", "engine": "omnivoice", "files": [],
                 "omnivoice": {
-                    "binary": str(support_dir / "omnivoice-tts-windows-x86_64.exe"),
-                    "server_binary": str(support_dir / "tts-server-windows-x86_64.exe"),
+                    "binary": str(fast_dir / "omnivoice-tts-windows-x86_64.exe"),
+                    "server_binary": str(fast_dir / "tts-server-windows-x86_64.exe"),
                     "voices": [{"id": "narrator_female", "instruct": "female", "seed": 1101}],
                 },
             }

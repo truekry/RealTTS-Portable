@@ -9,11 +9,11 @@ Cache-Verzeichnisse und temporäre .pyc/.pyo/.part-Dateien) in einen neuen,
 leeren Zielordner und schreibt ``.realtts-commit`` aus dem aktuellen Git-HEAD
 hinein. Der Quell-/Release-Ordner wird nie verändert oder gelöscht.
 
-Optionale DLL-Bundles (bin/qwen-cuda, bin/omnivoice-cuda, bin/omnivoice-fast)
+Optionale DLL-Bundles (bin/qwen/runtime, bin/omnivoice/cuda, bin/omnivoice/runtime)
 werden automatisch geprüft, sobald dort Dateien vorhanden sind, oder per
 --with-qwen-cuda, --with-omnivoice-cuda bzw. --with-omnivoice-fast erzwungen.
-bin/qwen-cuda und bin/omnivoice-fast sind die Standard-Laufzeiten, bin/omnivoice-cuda
-ist das optionale CUDA-Plugin.
+bin/qwen/runtime und bin/omnivoice/runtime sind die Standard-Laufzeiten,
+bin/omnivoice/cuda ist das optionale CUDA-Plugin.
 Fehlende, unerwartete oder nicht gegen die festen SHA-256-Pins geprüfte Dateien
 verhindern den Paketbau. Die Pins kommen ausschließlich aus den einfachen
 Literal-Konstanten QWEN_CANDIDATE_SHA256, OMNIVOICE_CUDA_PLUGIN_SHA256,
@@ -65,7 +65,7 @@ REQUIRED_FILES = (
 # OMNIVOICE_CUDA_PLUGIN_SHA256); kein Import oder Ausführen des Quellcodes.
 BUNDLE_SPECS = {
     "qwen_cuda": {
-        "directory": "bin/qwen-cuda",
+        "directory": "bin/qwen/runtime",
         "label": "Qwen-CUDA-Laufzeit",
         "pin_name": "QWEN_CANDIDATE_SHA256",
         "files": (
@@ -77,7 +77,7 @@ BUNDLE_SPECS = {
         ),
     },
     "omnivoice_cuda": {
-        "directory": "bin/omnivoice-cuda",
+        "directory": "bin/omnivoice/cuda",
         "label": "OmniVoice-CUDA-Plugin",
         "pin_name": "OMNIVOICE_CUDA_PLUGIN_SHA256",
         "files": (
@@ -85,7 +85,7 @@ BUNDLE_SPECS = {
         ),
     },
     "omnivoice_fast": {
-        "directory": "bin/omnivoice-fast",
+        "directory": "bin/omnivoice/runtime",
         "label": "OmniVoice-Fast (Standard)",
         "pin_name": "OMNIVOICE_FAST_BINARY_SHA256",
         "manifest_pin_name": "OMNIVOICE_FAST_MANIFEST_SHA256",
@@ -525,15 +525,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--zip", action="store_true", help="Zusätzlich <dest>.zip erzeugen")
     parser.add_argument(
         "--with-qwen-cuda", action="store_true",
-        help="Qwen-CUDA-Bundle bin/qwen-cuda (Standard) erzwingen und hashgeprüft verlangen",
+        help="Qwen-CUDA-Laufzeit bin/qwen/runtime (Standard) erzwingen und hashgeprüft verlangen",
     )
     parser.add_argument(
         "--with-omnivoice-cuda", action="store_true",
-        help="Optionales OmniVoice-CUDA-Plugin bin/omnivoice-cuda erzwingen und hashgeprüft verlangen",
+        help="Optionales OmniVoice-CUDA-Plugin bin/omnivoice/cuda erzwingen und hashgeprüft verlangen",
     )
     parser.add_argument(
         "--with-omnivoice-fast", action="store_true",
-        help="OmniVoice-Fast-Bundle bin/omnivoice-fast (Standard) erzwingen und hashgeprüft verlangen",
+        help="OmniVoice-Fast-Laufzeit bin/omnivoice/runtime (Standard) erzwingen und hashgeprüft verlangen",
     )
     args = parser.parse_args(argv)
     try:

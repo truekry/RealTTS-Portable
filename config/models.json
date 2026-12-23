@@ -1088,8 +1088,8 @@
         "voice_design": false
       },
       "omnivoice": {
-        "binary": "bin/omnivoice/omnivoice-tts-windows-x86_64.exe",
-        "server_binary": "bin/omnivoice/tts-server-windows-x86_64.exe",
+        "binary": "bin/omnivoice/runtime/omnivoice-tts-windows-x86_64.exe",
+        "server_binary": "bin/omnivoice/runtime/tts-server-windows-x86_64.exe",
         "resident": true,
         "base": "models/omnivoice/omnivoice-base-BF16.gguf",
         "tokenizer": "models/omnivoice/omnivoice-tokenizer-BF16.gguf",
@@ -1282,8 +1282,8 @@
         "voice_design": false
       },
       "omnivoice": {
-        "binary": "bin/omnivoice/omnivoice-tts-windows-x86_64.exe",
-        "server_binary": "bin/omnivoice/tts-server-windows-x86_64.exe",
+        "binary": "bin/omnivoice/runtime/omnivoice-tts-windows-x86_64.exe",
+        "server_binary": "bin/omnivoice/runtime/tts-server-windows-x86_64.exe",
         "resident": true,
         "base": "models/omnivoice/omnivoice-base-Q8_0.gguf",
         "tokenizer": "models/omnivoice/omnivoice-tokenizer-Q8_0.gguf",
@@ -1476,8 +1476,8 @@
         "voice_design": false
       },
       "omnivoice": {
-        "binary": "bin/omnivoice/omnivoice-tts-windows-x86_64.exe",
-        "server_binary": "bin/omnivoice/tts-server-windows-x86_64.exe",
+        "binary": "bin/omnivoice/runtime/omnivoice-tts-windows-x86_64.exe",
+        "server_binary": "bin/omnivoice/runtime/tts-server-windows-x86_64.exe",
         "resident": true,
         "base": "models/omnivoice/omnivoice-base-Q4_K_M.gguf",
         "tokenizer": "models/omnivoice/omnivoice-tokenizer-Q4_K_M.gguf",
@@ -1670,8 +1670,8 @@
         "voice_design": false
       },
       "omnivoice": {
-        "binary": "bin/omnivoice/omnivoice-tts-windows-x86_64.exe",
-        "server_binary": "bin/omnivoice/tts-server-windows-x86_64.exe",
+        "binary": "bin/omnivoice/runtime/omnivoice-tts-windows-x86_64.exe",
+        "server_binary": "bin/omnivoice/runtime/tts-server-windows-x86_64.exe",
         "resident": true,
         "base": "models/omnivoice/omnivoice-base-F32.gguf",
         "tokenizer": "models/omnivoice/omnivoice-tokenizer-F32.gguf",

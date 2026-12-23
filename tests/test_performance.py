@@ -31,8 +31,8 @@ FAST_FILES = (FAST_EXE_CLI, FAST_EXE_SERVER, *FAST_DLLS)
 
 
 def _write_omnivoice_tree(root: Path, *, manifest: bool = True) -> dict:
-    support_dir = root / "bin" / "omnivoice"
-    fast_dir = root / "bin" / "omnivoice-fast"
+    support_dir = root / "bin" / "omnivoice" / "shared"
+    fast_dir = root / "bin" / "omnivoice" / "runtime"
     support_dir.mkdir(parents=True, exist_ok=True)
     fast_dir.mkdir(parents=True, exist_ok=True)
     (support_dir / "ggml-base.dll").write_bytes(b"shared-ggml")
@@ -61,8 +61,8 @@ def _write_omnivoice_tree(root: Path, *, manifest: bool = True) -> dict:
         "model": {
             "engine": "omnivoice",
             "omnivoice": {
-                "binary": str(support_dir / FAST_EXE_CLI),
-                "server_binary": str(support_dir / FAST_EXE_SERVER),
+                "binary": str(fast_dir / FAST_EXE_CLI),
+                "server_binary": str(fast_dir / FAST_EXE_SERVER),
             },
         },
     }
@@ -396,8 +396,8 @@ class GenerationContractTests(unittest.TestCase):
         fake = {
             "engine": "omnivoice",
             "omnivoice": {
-                "binary": "bin/omnivoice/does-not-exist.exe",
-                "server_binary": "bin/omnivoice/does-not-exist-server.exe",
+                "binary": "bin/omnivoice/runtime/does-not-exist.exe",
+                "server_binary": "bin/omnivoice/runtime/does-not-exist-server.exe",
             },
         }
         identity = generation.runtime_identity(fake)
@@ -532,7 +532,7 @@ class GenerationContractTests(unittest.TestCase):
     def test_qwen_verified_cache_detects_changed_dll_without_rehashing(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-dll-") as temp:
             root = Path(temp)
-            directory = root / "bin" / "qwen-cuda"
+            directory = root / "bin" / "qwen" / "runtime"
             hashes = _write_candidate_dlls(directory)
             fake_module = _fake_qwen_module(root)
             versions = {
@@ -575,7 +575,7 @@ class GenerationTrustContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="realtts-omni-cuda-") as temp:
             root = Path(temp)
             info = _write_omnivoice_tree(root)
-            plugin_dir = root / "bin" / "omnivoice-cuda"
+            plugin_dir = root / "bin" / "omnivoice" / "cuda"
             plugin_dir.mkdir(parents=True)
             plugin = plugin_dir / "ggml-cuda.dll"
             plugin.write_bytes(b"plugin-one")
@@ -607,7 +607,7 @@ class GenerationTrustContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="realtts-omni-env-") as temp:
             root = Path(temp)
             info = _write_omnivoice_tree(root)
-            other = root / "other" / "bin" / "omnivoice-cuda"
+            other = root / "other" / "bin" / "omnivoice" / "cuda"
             other.mkdir(parents=True)
             other_plugin = other / "ggml-cuda.dll"
             other_plugin.write_bytes(b"plugin-other")
@@ -619,7 +619,7 @@ class GenerationTrustContractTests(unittest.TestCase):
                     "QWENTTS_CPP_LIBRARY": str(other_plugin),
                 }, clear=False))
                 self.assertIsNone(generation.verified_omnivoice_cuda(root))
-                plugin_dir = root / "bin" / "omnivoice-cuda"
+                plugin_dir = root / "bin" / "omnivoice" / "cuda"
                 plugin_dir.mkdir(parents=True)
                 plugin = plugin_dir / "ggml-cuda.dll"
                 plugin.write_bytes(b"plugin-other")
@@ -669,7 +669,7 @@ class GenerationTrustContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="realtts-omni-identity-") as temp:
             root = Path(temp)
             info = _write_omnivoice_tree(root)
-            plugin_dir = root / "bin" / "omnivoice-cuda"
+            plugin_dir = root / "bin" / "omnivoice" / "cuda"
             plugin_dir.mkdir(parents=True)
             plugin = plugin_dir / "ggml-cuda.dll"
             plugin.write_bytes(b"plugin-one")
@@ -699,7 +699,7 @@ class GenerationTrustContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="realtts-omni-once-") as temp:
             root = Path(temp)
             info = _write_omnivoice_tree(root)
-            plugin_dir = root / "bin" / "omnivoice-cuda"
+            plugin_dir = root / "bin" / "omnivoice" / "cuda"
             plugin_dir.mkdir(parents=True)
             plugin = plugin_dir / "ggml-cuda.dll"
             plugin.write_bytes(b"plugin-one")
@@ -740,7 +740,7 @@ class GenerationTrustContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="realtts-omni-foreign-cand-") as temp:
             root = Path(temp)
             info = _write_omnivoice_tree(root)
-            plugin_dir = root / "bin" / "omnivoice-cuda"
+            plugin_dir = root / "bin" / "omnivoice" / "cuda"
             plugin_dir.mkdir(parents=True)
             plugin = plugin_dir / "ggml-cuda.dll"
             plugin.write_bytes(b"plugin-one")
@@ -760,7 +760,7 @@ class GenerationTrustContractTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-foreign-cand-") as temp:
             root = Path(temp)
-            directory = root / "bin" / "qwen-cuda"
+            directory = root / "bin" / "qwen" / "runtime"
             hashes = _write_candidate_dlls(directory)
             with contextlib.ExitStack() as stack:
                 _candidate_patches(stack, root, hashes)
@@ -784,7 +784,7 @@ class GenerationTrustContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="realtts-access-errors-") as temp:
             root = Path(temp)
             info = _write_omnivoice_tree(root)
-            plugin_dir = root / "bin" / "omnivoice-cuda"
+            plugin_dir = root / "bin" / "omnivoice" / "cuda"
             plugin_dir.mkdir(parents=True)
             plugin = plugin_dir / "ggml-cuda.dll"
             plugin.write_bytes(b"plugin-one")
@@ -792,7 +792,7 @@ class GenerationTrustContractTests(unittest.TestCase):
             real_is_file = Path.is_file
 
             def denied_candidate_is_file(self):
-                if "omnivoice-cuda" in self.parts:
+                if "omnivoice" in self.parts and "cuda" in self.parts:
                     raise PermissionError("gesperrt")
                 return real_is_file(self)
 
@@ -817,12 +817,12 @@ class GenerationTrustContractTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="realtts-access-qwen-") as temp:
             root = Path(temp)
-            directory = root / "bin" / "qwen-cuda"
+            directory = root / "bin" / "qwen" / "runtime"
             hashes = _write_candidate_dlls(directory)
             real_is_file = Path.is_file
 
             def denied_qwen_is_file(self):
-                if "qwen-cuda" in self.parts:
+                if "qwen" in self.parts and "runtime" in self.parts:
                     raise PermissionError("gesperrt")
                 return real_is_file(self)
 
@@ -888,7 +888,7 @@ class QwenCandidateContractTests(unittest.TestCase):
     def test_qwen_candidate_library_is_default_without_env(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-cand-") as temp:
             root = Path(temp)
-            directory = root / "bin" / "qwen-cuda"
+            directory = root / "bin" / "qwen" / "runtime"
             hashes = _write_candidate_dlls(directory)
             with contextlib.ExitStack() as stack:
                 _candidate_patches(stack, root, hashes)
@@ -905,7 +905,7 @@ class QwenCandidateContractTests(unittest.TestCase):
     def test_qwen_candidate_library_requires_full_hash_list_and_all_dlls(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-hashes-") as temp:
             root = Path(temp)
-            directory = root / "bin" / "qwen-cuda"
+            directory = root / "bin" / "qwen" / "runtime"
             hashes = _write_candidate_dlls(directory)
             with contextlib.ExitStack() as stack:
                 _candidate_patches(stack, root, {})
@@ -932,7 +932,7 @@ class QwenCandidateContractTests(unittest.TestCase):
     def test_qwen_candidate_library_hashes_fresh_and_rejects_links(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-fresh-") as temp:
             root = Path(temp)
-            directory = root / "bin" / "qwen-cuda"
+            directory = root / "bin" / "qwen" / "runtime"
             hashes = _write_candidate_dlls(directory)
             with contextlib.ExitStack() as stack:
                 _candidate_patches(stack, root, hashes)
@@ -958,7 +958,7 @@ class QwenCandidateContractTests(unittest.TestCase):
             root = Path(temp)
             foreign = root / "foreign"
             _write_candidate_dlls(foreign)
-            candidate_dir = root / "bin" / "qwen-cuda"
+            candidate_dir = root / "bin" / "qwen" / "runtime"
             hashes = _write_candidate_dlls(candidate_dir)
             with contextlib.ExitStack() as stack:
                 _candidate_patches(stack, root, hashes)
@@ -991,7 +991,7 @@ class QwenCandidateContractTests(unittest.TestCase):
     def test_qwen_identity_uses_candidate_files_and_reports_hashes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-identity-") as temp:
             root = Path(temp)
-            candidate_dir = root / "bin" / "qwen-cuda"
+            candidate_dir = root / "bin" / "qwen" / "runtime"
             candidate_hashes = _write_candidate_dlls(candidate_dir)
             fake_module = _fake_qwen_module(root)
             versions = self._versions()
@@ -1008,7 +1008,7 @@ class QwenCandidateContractTests(unittest.TestCase):
                 self.assertEqual(identity["build"], generation.QWEN_CANDIDATE_BUILD)
                 self.assertEqual(identity["abi"], generation.QWEN_ABI)
                 self.assertTrue(identity["candidate"])
-                self.assertEqual(identity["library_path"], "bin/qwen-cuda/qwen.dll")
+                self.assertEqual(identity["library_path"], "bin/qwen/runtime/qwen.dll")
                 self.assertEqual(identity["qwen_dll_sha256"], candidate_hashes["qwen.dll"])
                 self.assertEqual(identity["ggml_cuda_sha256"], candidate_hashes["ggml-cuda.dll"])
                 self.assertEqual(identity["candidate_dll_sha256"], candidate_hashes)
@@ -1031,7 +1031,7 @@ class QwenCandidateContractTests(unittest.TestCase):
     def test_qwen_identity_cache_detects_candidate_tamper(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-cache-") as temp:
             root = Path(temp)
-            candidate_dir = root / "bin" / "qwen-cuda"
+            candidate_dir = root / "bin" / "qwen" / "runtime"
             candidate_hashes = _write_candidate_dlls(candidate_dir)
             fake_module = _fake_qwen_module(root)
             versions = self._versions()
@@ -1060,7 +1060,7 @@ class QwenCandidateContractTests(unittest.TestCase):
     def test_qwen_identity_without_confirmed_hash_list_is_unverified(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-unconfirmed-") as temp:
             root = Path(temp)
-            candidate_dir = root / "bin" / "qwen-cuda"
+            candidate_dir = root / "bin" / "qwen" / "runtime"
             _write_candidate_dlls(candidate_dir)
             fake_module = _fake_qwen_module(root)
             versions = self._versions()
@@ -1081,7 +1081,7 @@ class QwenCandidateContractTests(unittest.TestCase):
     def test_qwen_bound_library_override_ignored_and_cuda_override_rejected_before_cache(self) -> None:
         with tempfile.TemporaryDirectory(prefix="realtts-qwen-env-orig-") as temp:
             root = Path(temp)
-            candidate_dir = root / "bin" / "qwen-cuda"
+            candidate_dir = root / "bin" / "qwen" / "runtime"
             candidate_hashes = _write_candidate_dlls(candidate_dir)
             fake_module = _fake_qwen_module(root)
             versions = self._versions()

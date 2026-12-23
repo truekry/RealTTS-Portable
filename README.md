@@ -15,8 +15,8 @@ RealTTS Portable runs offline after models are downloaded, needs no account, and
   - **Settings** – interface language, playback pre-buffer switch and size, reading pauses for sentence/line/paragraph, and **Advanced voice settings** at the bottom of the tab (integer Seed or empty for a random seed per generation), shown only when the loaded model supports seeds (OmniVoice, Qwen).
 - **Playback modes** – **Live** (default on-demand synthesis) or **Balanced** (experimental); switching never happens silently.
 - **Prepare text** – synthesizes paragraph by paragraph and bakes speaking speed (WSOLA) and reading pauses into a persistent WAV named `YYYY_MM_DD_<first 4 seed digits>.wav` (e.g. `2026_12_22_1234.wav`); stored files are replayed unchanged.
-- **Engines and models** – OmniVoice (24 kHz; OmniVoice Fast runtime under `bin/omnivoice-fast/` with shared runtime DLLs under `bin/omnivoice/`; CUDA with Vulkan fallback, CPU only when explicitly selected, no automatic CPU fallback), Qwen3-TTS (CUDA 12 runtime under `bin/qwen-cuda/`), Piper (CPU backup). Model weights are not bundled; they are downloaded from pinned Hugging Face URLs and verified by SHA-256.
-- **Bundled native runtimes** – OmniVoice Fast (`bin/omnivoice-fast/`) and the Qwen CUDA runtime (`bin/qwen-cuda/`) are the fixed defaults and need no environment switch; both are verified against pinned SHA-256 hashes and fail closed on missing, extra or tampered files. The OmniVoice CUDA plugin `bin/omnivoice-cuda/ggml-cuda.dll` is separately verified.
+- **Engines and models** – OmniVoice (24 kHz; OmniVoice Fast runtime under `bin/omnivoice/runtime/` with shared runtime DLLs under `bin/omnivoice/shared/`; CUDA with Vulkan fallback, CPU only when explicitly selected, no automatic CPU fallback), Qwen3-TTS (CUDA 12 runtime under `bin/qwen/runtime/`), Piper (CPU backup). Model weights are not bundled; they are downloaded from pinned Hugging Face URLs and verified by SHA-256.
+- **Bundled native runtimes** – OmniVoice Fast (`bin/omnivoice/runtime/` with shared DLLs in `bin/omnivoice/shared/`) and the Qwen CUDA runtime (`bin/qwen/runtime/`) are the fixed defaults and need no environment switch; both are verified against pinned SHA-256 hashes and fail closed on missing, extra or tampered files. The OmniVoice CUDA plugin `bin/omnivoice/cuda/ggml-cuda.dll` is separately verified.
 - **Optional local diagnostics** – off by default; enable with `REALTTS_PERFORMANCE_LOG=1` (disable GPU sampling with `REALTTS_PERFORMANCE_GPU=0`). Logs stay local and can include the GPU UUID while GPU sampling is active; review before sharing.
 - **GitHub updater** – `Update.bat` (separate from `Start.bat`) updates to the latest commit on `main` with verified TLS, integrity checks and automatic rollback; user data, models, voices, settings and `python_embeded/` are preserved.
 - **Access** – localhost only by default; optional LAN server mode in `config/config.yaml` with access-token login (plain HTTP; the token is sent unencrypted on the local network).
@@ -54,7 +54,7 @@ RealTTS-Portable/
 ├─ Update.bat                 # Separate GitHub updater (latest main commit)
 ├─ package_release.py         # Builds a clean release folder or ZIP
 ├─ app/                       # Server, updater, core logic, engines and web UI
-├─ bin/                       # OmniVoice Fast/Qwen CUDA runtimes, shared DLLs, optional CUDA plugin, license texts
+├─ bin/                       # Per-engine runtimes: omnivoice/{runtime,shared,cuda}, qwen/runtime, licenses
 ├─ config/                    # config.yaml, models.json (pinned catalog)
 ├─ voices/                    # User voices, profiles and pronunciation.json (runtime data)
 ├─ models/                    # Downloaded model weights (runtime data)
@@ -72,9 +72,9 @@ Acceptance for 1.4.1: 548 Python tests, 65 Node tests, 26/26 headless Chrome sce
 
 - **RealTTS Portable** source: MIT (see [`LICENSE`](LICENSE)); created with AI assistance (DeepSeek).
 - **Qwen3-TTS**: base models and Serveurperso/Qwen3-TTS-GGUF conversions under Apache-2.0; native `qwentts.cpp` / RealtimeTTS runtime under MIT.
-- **OmniVoice**: weights from k2-fsa/OmniVoice and Serveurperso/OmniVoice-GGUF under **CC-BY-NC 4.0 (non-commercial)**; `omnivoice.cpp` runtime (MIT), Higgs Audio v2 tokenizer (Apache-2.0), optional CUDA plugin `bin/omnivoice-cuda/ggml-cuda.dll` containing ggml (MIT).
+- **OmniVoice**: weights from k2-fsa/OmniVoice and Serveurperso/OmniVoice-GGUF under **CC-BY-NC 4.0 (non-commercial)**; `omnivoice.cpp` runtime (MIT), Higgs Audio v2 tokenizer (Apache-2.0), optional CUDA plugin `bin/omnivoice/cuda/ggml-cuda.dll` containing ggml (MIT).
 - **Piper**: `piper-tts` / `piper1-gpl` runtime under GPL-3.0-or-later; voices from rhasspy/piper-voices under their own licenses (e.g. Siwis CC-BY 4.0).
-- **Bundled native runtimes**: `bin/qwen-cuda/` (qwentts.cpp and ggml, MIT, standard Qwen runtime) and `bin/omnivoice-fast/` (MIT, `omnivoice.cpp df5059a`, GGML `d5152bf4`, standard OmniVoice runtime; its VC runtime DLLs are copies from `bin/omnivoice/`, which keeps the shared GGML/VC support DLLs).
+- **Bundled native runtimes**: `bin/qwen/runtime/` (qwentts.cpp and ggml, MIT, standard Qwen runtime) and `bin/omnivoice/runtime/` (MIT, `omnivoice.cpp df5059a`, GGML `d5152bf4`, standard OmniVoice runtime; its VC runtime DLLs are copies from `bin/omnivoice/shared/`, which keeps the shared GGML/VC support DLLs).
 - **Runtime and libraries**: Python 3.12 embeddable (PSF), ONNX Runtime (MIT), PyYAML (MIT), NVIDIA CUDA Runtime/cuBLAS/nvrtc 12.9 (NVIDIA CUDA Toolkit EULA; driver not included), Mozilla CA bundle `app/cacert.pem`, and transitive dependencies (NumPy, SoundFile, etc.) under their own licenses.
 - Bundled license texts: [`bin/licenses/omnivoice.txt`](bin/licenses/omnivoice.txt), [`bin/licenses/ggml-omnivoice.txt`](bin/licenses/ggml-omnivoice.txt), [`bin/licenses/qwentts.txt`](bin/licenses/qwentts.txt); other license details are in the `.dist-info` folders under `python_embeded/Lib/site-packages/`.
 - Inspiration: VoiceStudio by debpalash (AGPL-3.0 application; attribute taxonomy and presets reference only, no assets included).

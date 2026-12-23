@@ -103,7 +103,7 @@ class OmniVoiceCatalogTests(unittest.TestCase):
         self.assertTrue(model["capabilities"]["voice_cloning"])
         self.assertEqual(len(model["files"]), 2)
         omni = model["omnivoice"]
-        fast_binary = ROOT / "bin" / "omnivoice-fast" / Path(omni["binary"]).name
+        fast_binary = ROOT / "bin" / "omnivoice" / "runtime" / Path(omni["binary"]).name
         self.assertTrue(fast_binary.is_file(), f"runtime missing: {fast_binary}")
         self.assertTrue(str(omni["base"]).endswith(".gguf"))
         self.assertTrue(str(omni["tokenizer"]).endswith(".gguf"))
@@ -1238,15 +1238,15 @@ class OmniVoicePerformanceTests(unittest.TestCase):
 
 
 def _layout_omni(root: Path, *, with_server: bool = True) -> tuple[dict, Path, Path]:
-    """Create the standard layout bin/omnivoice + bin/omnivoice-fast under root."""
-    omni_dir = root / "bin" / "omnivoice"
-    fast_dir = root / "bin" / "omnivoice-fast"
-    plugin_dir = root / "bin" / "omnivoice-cuda"
-    omni_dir.mkdir(parents=True, exist_ok=True)
+    """Create the standard layout bin/omnivoice/{runtime,shared,cuda} under root."""
+    shared_dir = root / "bin" / "omnivoice" / "shared"
+    fast_dir = root / "bin" / "omnivoice" / "runtime"
+    plugin_dir = root / "bin" / "omnivoice" / "cuda"
+    shared_dir.mkdir(parents=True, exist_ok=True)
     plugin_dir.mkdir(parents=True, exist_ok=True)
     _write_fast_bundle(fast_dir)
-    (omni_dir / "base.gguf").write_bytes(b"base")
-    (omni_dir / "tokenizer.gguf").write_bytes(b"token")
+    (shared_dir / "base.gguf").write_bytes(b"base")
+    (shared_dir / "tokenizer.gguf").write_bytes(b"token")
     plugin = plugin_dir / "ggml-cuda.dll"
     plugin.write_bytes(b"cuda-plugin")
     for package, names in (
@@ -1259,12 +1259,12 @@ def _layout_omni(root: Path, *, with_server: bool = True) -> tuple[dict, Path, P
             (bin_dir / name).write_bytes(b"nvidia-runtime")
     model = dict(_model())
     omni = dict(model["omnivoice"])
-    omni["binary"] = "bin/omnivoice/omnivoice-tts-windows-x86_64.exe"
-    omni["server_binary"] = "bin/omnivoice/tts-server-windows-x86_64.exe"
-    omni["base"] = str(omni_dir / "base.gguf")
-    omni["tokenizer"] = str(omni_dir / "tokenizer.gguf")
+    omni["binary"] = "bin/omnivoice/runtime/omnivoice-tts-windows-x86_64.exe"
+    omni["server_binary"] = "bin/omnivoice/runtime/tts-server-windows-x86_64.exe"
+    omni["base"] = str(shared_dir / "base.gguf")
+    omni["tokenizer"] = str(shared_dir / "tokenizer.gguf")
     model["omnivoice"] = omni
-    return model, omni_dir, plugin
+    return model, shared_dir, plugin
 
 
 def _load_cli_only(adapter: OmniVoiceAdapter, root: Path) -> None:
