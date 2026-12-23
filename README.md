@@ -11,7 +11,7 @@ RealTTS Portable runs offline after models are downloaded, needs no account, and
   - **Model Library** – search, filters **All / Installed / CPU / GPU**, **Download**, **Load as active**, **Info** (size, languages, features, license, note, requirements, source), **Verify**, **Delete** and **Repair (download again)**.
   - **Clone & Design** – reference voices, voice cloning uploads, OmniVoice voice profiles from attributes, default speed per created voice, JSON export/import for cloned voices.
   - **Pronunciation Dictionary** – server-side word/phrase replacements with optional case sensitivity, per-entry audio test, deletion and JSON export/import.
-  - **Files** - persistent prepared WAV files under `cache/prepared_files` with preview, duration, size and date; **Play** plays the stored WAV unchanged, **Download**, **Delete** with confirmation; a shared player bar adds a seek/progress slider with time display, **Pause/Resume**, **Stop** and a volume slider.
+  - **Files** – persistent prepared WAV files under `cache/prepared_files` with preview, duration, size and date; **Play** plays the stored WAV unchanged, **Download**, **Delete** with confirmation; a shared player bar adds a seek/progress slider with time display, **Pause/Resume**, **Stop** and a volume slider.
   - **Settings** – interface language, playback pre-buffer switch and size, reading pauses for sentence/line/paragraph, and **Advanced voice settings** at the bottom of the tab (integer Seed or empty for a random seed per generation), shown only when the loaded model supports seeds (OmniVoice, Qwen).
 - **Render** – synthesizes the whole text from the start paragraph by paragraph and bakes speaking speed (WSOLA) and reading pauses into a persistent WAV named `YYYY_MM_DD_<first 4 seed digits>.wav` (e.g. `2026_12_22_1234.wav`); stored files are replayed unchanged.
 - **Engines and models** – OmniVoice (24 kHz; OmniVoice Fast runtime under `bin/omnivoice/runtime/` with shared runtime DLLs under `bin/omnivoice/shared/`; CUDA with Vulkan fallback, CPU only when explicitly selected, no automatic CPU fallback), Qwen3-TTS (CUDA 12 runtime under `bin/qwen/runtime/`), Piper (CPU backup). Model weights are not bundled; they are downloaded from pinned Hugging Face URLs and verified by SHA-256.
@@ -32,7 +32,7 @@ Requirements: Windows 10/11 x64 and a modern browser with Web Audio API. OmniVoi
 
 ## Updating and rollback
 
-- **1.3.1/1.4 → 1.4.1:** `Update.bat` can update a 1.3.1 or 1.4 folder in place; program files and the native runtime bundles under `bin/` are delivered as updated files. Use the fresh 1.4.1 release ZIP for an exact installation and keep the previous folder for rollback.
+- **1.3.1/1.4/1.4.1 → 1.4.2:** `Update.bat` can update a 1.3.1, 1.4 or 1.4.1 folder in place; program files and the native runtime bundles under `bin/` are delivered as updated files. Use the fresh 1.4.2 release ZIP for an exact installation and keep the previous folder for rollback.
 - **Upgrading from 1.2 or 1.3:** do not use the old `Update.bat`, which could fall back to an unverified TLS connection. Close the app, extract the current release ZIP into a new empty folder, and copy `config/settings.json`, `config/access_token.txt`, customized `config/config.yaml`, `voices/` and `models/` (optionally `logs/`) into it; then start the new folder with `Start.bat`. Browser UI preferences stay in `localStorage`.
 - **Rollback:** close the app and reopen the previous folder or a fresh extraction of the previous release ZIP, keeping `config/`, `voices/`, `models/` and `logs/`. For an in-place rollback, restore the program files (`app/`, `bin/`, `tests/`, launchers, `README.md`, `package_release.py`, `config/models.json`, `LICENSE`) from the old ZIP and keep user data. Do not delete bundled DLLs manually; the updater does not re-download unchanged files.
 - Release packages must be built with `package_release.py` (Git-tracked files plus `python_embeded/`, clean runtime data), not by zipping the working folder.
@@ -65,7 +65,7 @@ RealTTS-Portable/
 
 Run with the bundled interpreter from the portable folder: `python_embeded\python.exe tests\test_*.py` (core, web, engines, updater, packaging, playback, chapter store) and `node --test tests\test_helpers.js`. Tests use temporary folders and skip model-dependent checks when weights are absent; optional benchmarks and smoke checks (native runtime, browser smoke, network download) live under `tests/`.
 
-Acceptance for 1.4.1: 548 Python tests, 65 Node tests, 26/26 headless Chrome scenarios, the offline upgrade check and the package build passed. Native GPU/model runs, loopback audio measurements and human listening checks remain open.
+Acceptance for 1.4.2: 508 Python tests (1 skipped), 64 Node tests, 28/28 headless Chrome scenarios, the offline upgrade check and the package build passed. Native GPU/model runs, loopback audio measurements and human listening checks remain open.
 
 ## Licensing, sources and third-party components
 
