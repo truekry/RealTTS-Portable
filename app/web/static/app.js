@@ -2957,7 +2957,7 @@
     if (seek) {
       seek.disabled = !active;
       seek.max = String(time.duration > 0 ? time.duration : 0);
-      if (document.activeElement !== seek) seek.value = String(time.current);
+      seek.value = String(time.current);
       const nowText = formatMediaTime(time.current);
       const totalText = formatMediaTime(time.duration);
       seek.setAttribute("aria-valuetext", `${nowText} / ${totalText}`);

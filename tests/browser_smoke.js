@@ -2463,6 +2463,7 @@ async function main() {
           title: text('filePlayerTitle'), pauseText: text('filePauseBtn'), stopText: text('fileStopBtn'),
           pauseLabel: attr('filePauseBtn', 'aria-label'),
           pauseDisabled: disabled('filePauseBtn'), stopDisabled: disabled('fileStopBtn'), seekDisabled: disabled('fileSeek'),
+          seekFocused: document.activeElement === document.getElementById('fileSeek'),
           seekValue: value('fileSeek'), seekMax: (document.getElementById('fileSeek') || {}).max || '',
           seekAria: attr('fileSeek', 'aria-valuetext'),
           cur: text('fileTimeCurrent'), total: text('fileTimeTotal'),
@@ -2499,14 +2500,30 @@ async function main() {
           const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
           setter.call(input, '5');
           input.dispatchEvent(new Event('input', { bubbles: true }));
-          input.blur();
-          return { value: input.value, currentTime: window.__playerMock.current.currentTime };
+          return { value: input.value, currentTime: window.__playerMock.current.currentTime, focused: document.activeElement === input };
         })()`);
         expect(Math.abs(seekApplied.currentTime - 5) < 0.001, "seek did not set audio.currentTime: " + JSON.stringify(seekApplied));
+        expect(seekApplied.focused === true, "fileSeek must stay focused after dragging: " + JSON.stringify(seekApplied));
         const seeked = await pollUntil(playerState,
-          (v) => v.cur === "0:05" && v.seekAria === "0:05 / 0:12" && v.seekValue === "5",
+          (v) => v.cur === "0:05" && v.seekAria === "0:05 / 0:12" && v.seekValue === "5" && v.seekFocused === true,
           3000, "seek time display");
         expect(seeked.cur === "0:05", "seek current time label wrong: " + JSON.stringify(seeked));
+
+        const advanced = await evalPage(`(() => {
+          const audio = window.__playerMock.current;
+          const seek = document.getElementById('fileSeek');
+          audio.currentTime = 7.25;
+          if (typeof audio.ontimeupdate !== 'function') throw new Error('ontimeupdate handler missing on mock audio');
+          audio.ontimeupdate({ type: 'timeupdate' });
+          return { focused: document.activeElement === seek, value: seek.value };
+        })()`);
+        expect(advanced.focused === true, "fileSeek must remain focused across timeupdate: " + JSON.stringify(advanced));
+        const seekedFocused = await pollUntil(playerState,
+          (v) => v.cur === "0:07" && v.seekAria === "0:07 / 0:12" && v.seekValue === "7.25" && v.seekFocused === true,
+          3000, "seek sync while fileSeek stays focused");
+        expect(seekedFocused.seekValue === "7.25" && seekedFocused.cur === "0:07"
+          && seekedFocused.seekAria === "0:07 / 0:12",
+          "focused seek slider did not follow timeupdate: " + JSON.stringify(seekedFocused));
 
         const volumeApplied = await evalPage(`(() => {
           const input = document.getElementById('fileVolume');
@@ -2526,7 +2543,7 @@ async function main() {
           4000, "player paused");
         expect(paused.title === "2026_01_02_0042.wav" && paused.pauseLabel === "Resume",
           "paused player state wrong: " + JSON.stringify(paused));
-        expect(Math.abs(paused.audio.currentTime - 5) < 0.001, "pause changed playback position: " + JSON.stringify(paused));
+        expect(Math.abs(paused.audio.currentTime - 7.25) < 0.001, "pause changed playback position: " + JSON.stringify(paused));
 
         await clickSelector("#filePauseBtn", { requireEnabled: true });
         const resumed = await pollUntil(playerState,
@@ -2556,7 +2573,7 @@ async function main() {
         await clickSelector("#fileStopBtn", { requireEnabled: true });
         await pollUntil(playerState, (v) => v.title === "No file playing" && v.pauseDisabled === true,
           4000, "player stop after replay");
-        return { detail: `initial=disabled seek/pause/stop volume=100%; seek=5s; volume=40% (audio.volume=${volumeApplied.volume}); pause/resume=ok; stop=idle+revoked; volume kept across stop/replay` };
+        return { detail: `initial=disabled seek/pause/stop volume=100%; seek=5s; focused timeupdate=7.25s; volume=40% (audio.volume=${volumeApplied.volume}); pause/resume=ok; stop=idle+revoked; volume kept across stop/replay` };
       } finally {
         await evalPage(`(() => {
           const stop = document.getElementById('fileStopBtn');

@@ -1469,6 +1469,11 @@ test("static UI exposes icon transport and files tab without audiobook or playba
   assert.ok(playFileBody.includes("audio.volume") || playFileBody.includes("filePlayer.volume"),
     "playFile must apply the file player volume");
   assert.ok(playFileBody.includes("renderFilePlayer"), "playFile must update the player bar");
+  const renderFilePlayerBody = app.slice(app.indexOf("function renderFilePlayer()"), app.indexOf("function stopFilePlayback()"));
+  assert.ok(renderFilePlayerBody.includes("seek.value = String(time.current)"),
+    "renderFilePlayer must sync fileSeek from playback time");
+  assert.equal(renderFilePlayerBody.includes("document.activeElement !== seek"), false,
+    "renderFilePlayer must sync fileSeek even while it is focused");
 });
 
 test("preparedFileName prefers server filename and falls back to safe title or id", () => {
