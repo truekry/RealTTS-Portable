@@ -1375,6 +1375,14 @@ test("static UI exposes icon transport, mode switch and files tab without audiob
   const transport = html.slice(transportStart, transportEnd);
   assert.ok(transport.includes('id="speakBtn"') && transport.includes('id="prepareBtn"'));
   assert.ok(transport.includes('id="pauseBtn"') && transport.includes('id="stopBtn"'));
+  const transportOrder = ['id="speakBtn"', 'id="pauseBtn"', 'id="stopBtn"', 'id="prepareBtn"']
+    .map((needle) => transport.indexOf(needle));
+  assert.ok(transportOrder.every((pos, i) => pos >= 0 && (i === 0 || pos > transportOrder[i - 1])),
+    "transport order must be Play, Pause, Stop, Render");
+  assert.ok(/\.transport #prepareBtn\s*\{[^}]*margin-left:\s*auto/.test(css),
+    "Render button must be right-aligned");
+  assert.ok(/\.transport \.btn\s*\{\s*flex:\s*0 0 auto/.test(css),
+    "transport buttons must keep their natural width");
   assert.ok(transport.includes('data-i18n-aria-label="transport.read"'));
   assert.ok(transport.includes('data-i18n-aria-label="transport.pause"'));
   assert.ok(transport.includes('data-i18n-aria-label="transport.stop"'));
