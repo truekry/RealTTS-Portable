@@ -35,8 +35,9 @@ REMOTE = {
 
 
 class _Resp:
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, headers: dict[str, str] | None = None) -> None:
         self._stream = io.BytesIO(data)
+        self.headers = headers or {}
 
     def read(self, size: int = -1) -> bytes:
         return self._stream.read(size)
@@ -585,6 +586,109 @@ class UpdaterTests(unittest.TestCase):
         self.assertTrue(contender.acquire())
         contender.release()
 
+    def test_apply_file_changes_reports_progress_per_file(self) -> None:
+        local = "a" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+        payloads = {
+            "app/main.py": b"new main " * 20000,
+            "README.md": b"new readme\n",
+        }
+        files = [_entry(rel, data=data) for rel, data in payloads.items()]
+        events: list[tuple[int, int, str, int, int | None]] = []
+
+        def fake_open(request, timeout, *, download=False):
+            rel = next(rel for rel in payloads if request.full_url.endswith("/" + rel))
+            data = payloads[rel]
+            return _Resp(data, {"Content-Length": str(len(data))})
+
+        with mock.patch.object(update, "_open_url", side_effect=fake_open):
+            installed, removed, total = update.apply_file_changes(
+                self.root, files, SHA, progress=lambda *args: events.append(args),
+            )
+        self.assertEqual(installed, 2)
+        self.assertEqual(removed, 0)
+        self.assertEqual(total, sum(len(data) for data in payloads.values()))
+        self.assertEqual(list(dict.fromkeys(e[2] for e in events)), list(payloads))
+        for index, (rel, data) in enumerate(payloads.items(), start=1):
+            file_events = [e for e in events if e[2] == rel]
+            self.assertTrue(file_events)
+            self.assertEqual({e[0] for e in file_events}, {index})
+            self.assertEqual({e[1] for e in file_events}, {len(payloads)})
+            self.assertEqual({e[4] for e in file_events}, {len(data)})
+            dones = [e[3] for e in file_events]
+            self.assertEqual(dones[0], 0)
+            self.assertEqual(dones[-1], len(data))
+            self.assertEqual(dones, sorted(dones))
+            self.assertEqual(len(dones), len(set(dones)))
+            if len(data) > 64 * 1024:
+                self.assertGreater(len(dones), 2)
+            self.assertEqual((self.root / rel).read_bytes(), data)
+
+    def test_main_shows_file_progress_in_noninteractive_output(self) -> None:
+        local = "a" * 40
+        _write(self.root / ".realtts-commit", local + "\n")
+        payloads = {
+            "app/main.py": b"new main " * 20000,
+            "README.md": b"new readme\n",
+        }
+        files = [_entry(rel, data=data) for rel, data in payloads.items()]
+        comparison = {"status": "ahead", "ahead_by": 1, "behind_by": 0, "files": files}
+
+        def fake_open(request, timeout, *, download=False):
+            rel = next(rel for rel in payloads if request.full_url.endswith("/" + rel))
+            data = payloads[rel]
+            return _Resp(data, {"Content-Length": str(len(data))})
+
+        with mock.patch.object(update, "check_remote", return_value=REMOTE), \
+                mock.patch.object(update, "compare_commits", return_value=comparison), \
+                mock.patch.object(update, "_open_url", side_effect=fake_open), \
+                mock.patch("builtins.input", side_effect=AssertionError("keine Rückfrage erwartet")):
+            code, out = self._run_main(["--yes"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("\r", out)
+        lines = out.splitlines()
+        for index, rel in enumerate(payloads, start=1):
+            matches = [line for line in lines if line.startswith(f"[{index}/2] {rel}")]
+            self.assertEqual(len(matches), 1, lines)
+            self.assertIn("100 %", matches[0])
+            self.assertIn("KB", matches[0])
+        self.assertIn("2 Datei(en) geladen", out)
+        self.assertIn(f"Update auf Commit {SHA[:7]} abgeschlossen.", out)
+
+    def test_console_progress_noninteractive_one_line_per_file(self) -> None:
+        stream = io.StringIO()
+        reporter = update._ConsoleProgress(stream)
+        self.assertFalse(reporter.interactive)
+        reporter.update(1, 2, "app/main.py", 0, None)
+        reporter.update(1, 2, "app/main.py", 1024, None)
+        reporter.update(2, 2, "README.md", 0, None)
+        reporter.update(2, 2, "README.md", 512, None)
+        reporter.close()
+        self.assertEqual(stream.getvalue().splitlines(), [
+            "[1/2] app/main.py  1.0 KB",
+            "[2/2] README.md  0.5 KB",
+        ])
+
+    def test_console_progress_interactive_uses_carriage_return_and_final_newline(self) -> None:
+        class _Tty(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        stream = _Tty()
+        reporter = update._ConsoleProgress(stream)
+        self.assertTrue(reporter.interactive)
+        reporter.update(1, 2, "app/main.py", 0, 1024)
+        reporter.update(1, 2, "app/main.py", 512, 1024)
+        reporter.update(1, 2, "app/main.py", 1024, 1024)
+        reporter.update(2, 2, "README.md", 2048, None)
+        reporter.close()
+        text = stream.getvalue()
+        self.assertIn("\r[1/2] app/main.py", text)
+        self.assertIn("50 % (0.5 KB / 1.0 KB)", text)
+        self.assertIn("100 % (1.0 KB / 1.0 KB)\n", text)
+        self.assertIn("\r[2/2] README.md  2.0 KB", text)
+        self.assertTrue(text.endswith("\n"))
+
     def test_main_tls_error_never_changes_files_or_marker(self) -> None:
         local = "a" * 40
         _write(self.root / ".realtts-commit", local + "\n")
@@ -851,6 +955,52 @@ class UpdaterSecurityTests(unittest.TestCase):
             with self.assertRaises(update.UpdateError) as ctx:
                 update.download_file("README.md", SHA, self.base / "README.md")
         self.assertIn("Download von README.md fehlgeschlagen", str(ctx.exception))
+
+    def test_download_file_reports_progress_with_content_length(self) -> None:
+        dest = self.base / "staging" / "app.js"
+        data = b"x" * (150 * 1024 + 123)
+        events: list[tuple[int, int | None]] = []
+        with mock.patch.object(
+            update, "_open_url", return_value=_Resp(data, {"Content-Length": str(len(data))}),
+        ):
+            update.download_file(
+                "app/web/static/app.js", SHA, dest,
+                progress=lambda done, total: events.append((done, total)),
+            )
+        self.assertEqual(dest.read_bytes(), data)
+        self.assertEqual(events[0], (0, len(data)))
+        self.assertEqual(events[-1], (len(data), len(data)))
+        self.assertGreater(len(events), 2)
+        self.assertEqual({total for _, total in events}, {len(data)})
+        dones = [done for done, _ in events]
+        self.assertEqual(dones, sorted(dones))
+        self.assertEqual(len(dones), len(set(dones)))
+
+    def test_download_file_progress_without_or_invalid_content_length(self) -> None:
+        data = b"y" * (130 * 1024)
+        responses = [
+            _Resp(data),
+            _Resp(data, {"Content-Length": "abc"}),
+            _Resp(data, {"Content-Length": "-5"}),
+            _Resp(data, {"Content-Length": "0"}),
+            io.BytesIO(data),
+        ]
+        for response in responses:
+            with self.subTest(response=type(response).__name__):
+                dest = self.base / "staging" / "app.js"
+                events: list[tuple[int, int | None]] = []
+                with mock.patch.object(update, "_open_url", return_value=response):
+                    update.download_file(
+                        "app/web/static/app.js", SHA, dest,
+                        progress=lambda done, total: events.append((done, total)),
+                    )
+                self.assertEqual(dest.read_bytes(), data)
+                self.assertTrue(events)
+                self.assertEqual({total for _, total in events}, {None})
+                self.assertEqual(events[-1][0], len(data))
+                dones = [done for done, _ in events]
+                self.assertEqual(dones, sorted(dones))
+                self.assertEqual(len(dones), len(set(dones)))
 
     def test_missing_curl_and_trust_leaves_installation_untouched(self) -> None:
         root = self.base / "portable"

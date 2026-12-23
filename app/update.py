@@ -397,7 +397,34 @@ def _git_blob_sha_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def download_file(rel: str, sha: str, dest: Path) -> None:
+def _content_length(response) -> int | None:
+    """Content-Length der Antwort, falls vorhanden und gültig; sonst None."""
+    value = None
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        try:
+            value = headers.get("Content-Length")
+            if value is None:
+                value = headers.get("content-length")
+        except (AttributeError, TypeError, ValueError):
+            value = None
+    if value is None:
+        getheader = getattr(response, "getheader", None)
+        if callable(getheader):
+            try:
+                value = getheader("Content-Length")
+            except (AttributeError, TypeError, ValueError):
+                value = None
+    if value is None:
+        return None
+    try:
+        total = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return total if total > 0 else None
+
+
+def download_file(rel: str, sha: str, dest: Path, progress=None) -> None:
     """Eine einzelne Datei des konkreten Ziel-Commits herunterladen (raw.githubusercontent.com)."""
     if not _valid_rel_path(rel):
         raise UpdateError(f"Unsicherer Dateipfad im Update: {rel!r}")
@@ -409,7 +436,18 @@ def download_file(rel: str, sha: str, dest: Path) -> None:
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         with _open_url(request, DOWNLOAD_TIMEOUT, download=True) as response, open(dest, "wb") as out:
-            shutil.copyfileobj(response, out, length=64 * 1024)
+            total = _content_length(response)
+            done = 0
+            if progress is not None:
+                progress(done, total)
+            while True:
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                if progress is not None:
+                    progress(done, total)
     except UpdateError as exc:
         raise UpdateError(f"Download von {rel} fehlgeschlagen: {exc}") from exc
     except urllib.error.HTTPError as exc:
@@ -418,7 +456,10 @@ def download_file(rel: str, sha: str, dest: Path) -> None:
         raise UpdateError(_network_error_message(f"Download von {rel} fehlgeschlagen", exc)) from exc
 
 
-def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None) -> tuple[int, int, int]:
+_DEFAULT_DOWNLOAD_FILE = download_file
+
+
+def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None, progress=None) -> tuple[int, int, int]:
     """Nur geänderte verwaltete Dateien herunterladen und anwenden.
 
     Liefert (heruntergeladene Dateien, gelöschte Dateien, geladene Bytes).
@@ -460,10 +501,19 @@ def apply_file_changes(root: Path, files: list[dict], sha: str, downloader=None)
         staging = Path(tempfile.mkdtemp(prefix=f"update-{os.getpid()}-", dir=cache_dir))
         backup_dir = staging / "backup"
         total_bytes = 0
-        for rel in downloads:
+        download_count = len(downloads)
+        # Fortschritt nur mit dem echten download_file; injizierte/tests-gemockte Downloader
+        # behalten die bisherige 3-Argument-Signatur.
+        report_progress = downloader is None and progress is not None and fetch is _DEFAULT_DOWNLOAD_FILE
+        for index, rel in enumerate(downloads, start=1):
             dest = staging.joinpath(*rel.split("/"))
             dest.parent.mkdir(parents=True, exist_ok=True)
-            fetch(rel, sha, dest)
+            if report_progress:
+                def _on_block(done: int, total: int | None, _rel=rel, _index=index) -> None:
+                    progress(_index, download_count, _rel, done, total)
+                fetch(rel, sha, dest, progress=_on_block)
+            else:
+                fetch(rel, sha, dest)
             if not dest.is_file():
                 raise UpdateError(
                     f"Download von {rel} unvollständig: Datei fehlt im temporären Ordner. "
@@ -629,6 +679,69 @@ def _write_marker(root: Path, sha: str) -> None:
             pass
 
 
+def _fmt_kb(num_bytes: int) -> str:
+    return f"{num_bytes / 1024:.1f} KB"
+
+
+class _ConsoleProgress:
+    """Download-Fortschritt pro Datei: interaktiv laufende Zeile, sonst eine Zeile je Datei."""
+
+    def __init__(self, stream=None) -> None:
+        self.stream = stream if stream is not None else sys.stdout
+        self.interactive = bool(getattr(self.stream, "isatty", lambda: False)())
+        self._line_open = False
+        self._width = 0
+        self._pending: str | None = None
+        self._pending_key: tuple[int, str] | None = None
+
+    @staticmethod
+    def _format(index: int, total: int, rel: str, done: int, total_bytes: int | None) -> str:
+        line = f"[{index}/{total}] {rel}"
+        if total_bytes:
+            done = min(done, total_bytes)
+            pct = int(done * 100 / total_bytes)
+            return f"{line}  {pct} % ({_fmt_kb(done)} / {_fmt_kb(total_bytes)})"
+        return f"{line}  {_fmt_kb(done)}"
+
+    def update(self, index: int, total: int, rel: str, done: int, total_bytes: int | None) -> None:
+        line = self._format(index, total, rel, done, total_bytes)
+        if self.interactive:
+            self.stream.write("\r" + line.ljust(self._width))
+            self.stream.flush()
+            self._width = max(self._width, len(line))
+            self._line_open = True
+            if total_bytes and done >= total_bytes:
+                self._end_line()
+            return
+        key = (index, rel)
+        if self._pending is not None and self._pending_key != key:
+            self._flush_pending()
+        self._pending = line
+        self._pending_key = key
+        if total_bytes and done >= total_bytes:
+            self._flush_pending()
+
+    def _flush_pending(self) -> None:
+        if self._pending is not None:
+            self.stream.write(self._pending + "\n")
+            self.stream.flush()
+            self._pending = None
+            self._pending_key = None
+
+    def _end_line(self) -> None:
+        if self._line_open:
+            self.stream.write("\n")
+            self.stream.flush()
+            self._line_open = False
+            self._width = 0
+
+    def close(self) -> None:
+        if self.interactive:
+            self._end_line()
+        else:
+            self._flush_pending()
+
+
 def _print_remote(remote: dict[str, str], local: str | None) -> None:
     print("Update verfügbar:")
     print(f"  Lokal:     {_short(local) if local else 'unbekannt'}")
@@ -724,12 +837,16 @@ def main(argv: list[str] | None = None) -> int:
         print("[RealTTS-Update] Bitte RealTTS zuerst beenden, bevor das Update installiert wird.")
         print("Es wurden keine Dateien verändert.")
         return 1
+    progress = _ConsoleProgress()
     try:
-        installed, removed, total_bytes = apply_file_changes(ROOT, comparison["files"], sha)
+        installed, removed, total_bytes = apply_file_changes(
+            ROOT, comparison["files"], sha, progress=progress.update,
+        )
     except UpdateError as exc:
         print(f"[RealTTS-Update] Fehler: {exc}")
         return 1
     finally:
+        progress.close()
         lock.release()
 
     if installed == 0 and removed == 0 and total_bytes == 0:

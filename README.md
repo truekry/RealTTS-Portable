@@ -1,6 +1,6 @@
 # RealTTS Portable
 
-**Version 1.4.2** · Portable Windows x64 text-to-speech app with a browser UI, embedded Python runtime and client-side audio playback. Source: <https://github.com/truekry/RealTTS-Portable> · MIT License for the original source (see [`LICENSE`](LICENSE)).
+**Version 1.4.3** · Portable Windows x64 text-to-speech app with a browser UI, embedded Python runtime and client-side audio playback. Source: <https://github.com/truekry/RealTTS-Portable> · MIT License for the original source (see [`LICENSE`](LICENSE)).
 
 RealTTS Portable runs offline after models are downloaded, needs no account, and sends no telemetry. Audio is played in the browser of the client PC that has the UI open (Web Audio API), so the server needs no audio output device. The bundled runtime under `python_embeded/` means no system Python installation is required.
 
@@ -17,7 +17,7 @@ RealTTS Portable runs offline after models are downloaded, needs no account, and
 - **Engines and models** – OmniVoice (24 kHz; OmniVoice Fast runtime under `bin/omnivoice/runtime/` with shared runtime DLLs under `bin/omnivoice/shared/`; CUDA with Vulkan fallback, CPU only when explicitly selected, no automatic CPU fallback), Qwen3-TTS (CUDA 12 runtime under `bin/qwen/runtime/`), Piper (CPU backup). Model weights are not bundled; they are downloaded from pinned Hugging Face URLs and verified by SHA-256.
 - **Bundled native runtimes** – OmniVoice Fast (`bin/omnivoice/runtime/` with shared DLLs in `bin/omnivoice/shared/`) and the Qwen CUDA runtime (`bin/qwen/runtime/`) are the fixed defaults and need no environment switch; both are verified against pinned SHA-256 hashes and fail closed on missing, extra or tampered files. The OmniVoice CUDA plugin `bin/omnivoice/cuda/ggml-cuda.dll` is separately verified.
 - **Optional local diagnostics** – off by default; enable with `REALTTS_PERFORMANCE_LOG=1` (disable GPU sampling with `REALTTS_PERFORMANCE_GPU=0`). Logs stay local and can include the GPU UUID while GPU sampling is active; review before sharing.
-- **GitHub updater** – `Update.bat` (separate from `Start.bat`) updates to the latest commit on `main` with verified TLS, integrity checks and automatic rollback; user data, models, voices, settings and `python_embeded/` are preserved.
+- **GitHub updater** – `Update.bat` (separate from `Start.bat`) updates to the latest commit on `main` with verified TLS, integrity checks and automatic rollback, and shows per-file download progress in the console; user data, models, voices, settings and `python_embeded/` are preserved.
 - **Access** – localhost only by default; optional LAN server mode in `config/config.yaml` with access-token login (plain HTTP; the token is sent unencrypted on the local network).
 - **Privacy and security** – no telemetry is sent; runtime data stays local, and release packages are built from Git-tracked files plus `python_embeded/` with no private data, secrets, models, voices, logs or caches (bundled upstream binaries may contain upstream CI paths). Keep the folder private before sharing; delete `config/access_token.txt` to rotate the token.
 
@@ -32,7 +32,7 @@ Requirements: Windows 10/11 x64 and a modern browser with Web Audio API. OmniVoi
 
 ## Updating and rollback
 
-- **1.3.1/1.4/1.4.1 → 1.4.2:** `Update.bat` can update a 1.3.1, 1.4 or 1.4.1 folder in place; program files and the native runtime bundles under `bin/` are delivered as updated files. Use the fresh 1.4.2 release ZIP for an exact installation and keep the previous folder for rollback.
+- **1.3.1/1.4/1.4.1/1.4.2 → 1.4.3:** `Update.bat` can update a 1.3.1, 1.4, 1.4.1 or 1.4.2 folder in place; program files and the native runtime bundles under `bin/` are delivered as updated files. Use the fresh 1.4.3 release ZIP for an exact installation and keep the previous folder for rollback.
 - **Upgrading from 1.2 or 1.3:** do not use the old `Update.bat`, which could fall back to an unverified TLS connection. Close the app, extract the current release ZIP into a new empty folder, and copy `config/settings.json`, `config/access_token.txt`, customized `config/config.yaml`, `voices/` and `models/` (optionally `logs/`) into it; then start the new folder with `Start.bat`. Browser UI preferences stay in `localStorage`.
 - **Rollback:** close the app and reopen the previous folder or a fresh extraction of the previous release ZIP, keeping `config/`, `voices/`, `models/` and `logs/`. For an in-place rollback, restore the program files (`app/`, `bin/`, `tests/`, launchers, `README.md`, `package_release.py`, `config/models.json`, `LICENSE`) from the old ZIP and keep user data. Do not delete bundled DLLs manually; the updater does not re-download unchanged files.
 - Release packages must be built with `package_release.py` (Git-tracked files plus `python_embeded/`, clean runtime data), not by zipping the working folder.
