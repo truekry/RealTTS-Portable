@@ -287,7 +287,6 @@
       "model.cleanupToast": "Partial download of “{name}” removed.",
       "error.playback": "Audio playback failed: {error}",
       "editor.pauseSummary": "Pauses: sentence {sentence} ms · line {line} ms · paragraph {paragraph} ms",
-      "transport.readHere": "Read from here",
       "mode.liveShort": "Live",
       "mode.balancedShort": "Balanced",
       "mode.toggleAria": "Playback mode: {mode}. Activate to switch.",
@@ -304,7 +303,6 @@
       "error.seedInvalid": "The seed must be an integer between {min} and {max}.",
       "error.seedUnsupported": "The active model does not support a custom seed.",
       "error.pauseInvalid": "Pause values must be whole milliseconds from 0 to 10,000.",
-      "error.noTextAfterCursor": "No text after cursor.",
       "error.noActiveModel": "No active model.",
       "error.noPlaybackId": "The server did not return a playback ID.",
       "settings.pauses": "Reading pauses",
@@ -594,7 +592,6 @@
       "model.cleanupToast": "Teil-Download von „{name}“ entfernt.",
       "error.playback": "Audiowiedergabe fehlgeschlagen: {error}",
       "editor.pauseSummary": "Pausen: Satz {sentence} ms · Zeile {line} ms · Absatz {paragraph} ms",
-      "transport.readHere": "Ab hier vorlesen",
       "mode.liveShort": "Live",
       "mode.balancedShort": "Ausgewogen",
       "mode.toggleAria": "Wiedergabemodus: {mode}. Aktivieren zum Umschalten.",
@@ -611,7 +608,6 @@
       "error.seedInvalid": "Der Seed muss eine Ganzzahl zwischen {min} und {max} sein.",
       "error.seedUnsupported": "Das aktive Modell unterstützt keinen eigenen Seed.",
       "error.pauseInvalid": "Pausenwerte müssen ganze Millisekunden von 0 bis 10.000 sein.",
-      "error.noTextAfterCursor": "Kein Text nach dem Cursor.",
       "error.noActiveModel": "Kein aktives Modell.",
       "error.noPlaybackId": "Der Server hat keine Wiedergabe-Kennung geliefert.",
       "settings.pauses": "Lesepausen",
@@ -3217,7 +3213,6 @@
     const needsClone = !!(info && info.cloning) && (info.voices || []).length === 0;
     const canSpeak = !!suffix && !!model && !!model.installed && !needsClone;
     $("speakBtn").disabled = !idle || !canSpeak;
-    if ($("speakHereBtn")) $("speakHereBtn").disabled = !idle || !canSpeak;
     const prepareDisabled = !idle || !canSpeak || !!ui.preparingChapter || ui.chaptersAvailable === false;
     if ($("prepareBtn")) {
       $("prepareBtn").disabled = prepareDisabled;
@@ -3325,22 +3320,12 @@
   async function onSpeak() {
     const snap = ui.snapshot;
     if (!snap || snap.state !== "idle" || hasPendingOwnStart()) return;
-    const full = $("textInput").value;
-    const suffix = selectionSuffix(full, 0);
-    if (!suffix) { showError("Bitte zuerst einen Text zum Vorlesen eingeben."); return; }
-    await speakText(suffix.text, full, suffix.base, {
-      mode: ui.playbackMode === "balanced" ? "balanced" : "live",
-    });
-  }
-
-  async function onSpeakHere() {
-    const snap = ui.snapshot;
-    if (!snap || snap.state !== "idle" || hasPendingOwnStart()) return;
     const input = $("textInput");
     const full = input.value;
     const startIndex = selectionLeftEdge(input.selectionStart, input.selectionEnd);
-    const suffix = selectionSuffix(full, startIndex);
-    if (!suffix) { showError(t("error.noTextAfterCursor")); return; }
+    // Play reads from the caret; an empty suffix at the end falls back to the whole text.
+    const suffix = selectionSuffix(full, startIndex) || selectionSuffix(full, 0);
+    if (!suffix) { showError("Bitte zuerst einen Text zum Vorlesen eingeben."); return; }
     await speakText(suffix.text, full, suffix.base, {
       mode: ui.playbackMode === "balanced" ? "balanced" : "live",
     });
@@ -3737,9 +3722,8 @@
   window.addEventListener("resize", syncHighlightScroll);
 
   // ---------- global controls ----------
+  $("speakBtn").addEventListener("mousedown", (event) => event.preventDefault());
   $("speakBtn").addEventListener("click", onSpeak);
-  $("speakHereBtn").addEventListener("mousedown", (event) => event.preventDefault());
-  $("speakHereBtn").addEventListener("click", onSpeakHere);
   $("prepareBtn").addEventListener("click", onPrepareChapter);
   $("pauseBtn").addEventListener("click", onPauseToggle);
   $("stopBtn").addEventListener("click", onStop);

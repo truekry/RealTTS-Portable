@@ -7,14 +7,14 @@ RealTTS Portable runs offline after models are downloaded, needs no account, and
 ## Features
 
 - **Six-tab browser UI** (English/German, light/dark themes, GitHub link and version in the sidebar):
-  - **Read** – **Active model** dropdown of locally installed models (empty at start; no model is loaded or activated automatically), text editor with drag & drop for text files, Play/Pause/Stop, **Read from here**, **Prepare text**, speaking speed, volume, language, voice and voice style; the current sentence is highlighted during playback.
+  - **Read** – **Active model** dropdown of locally installed models (empty at start; no model is loaded or activated automatically), text editor with drag & drop for text files, Play/Pause/Stop, **Prepare text**, speaking speed, volume, language, voice and voice style; the current sentence is highlighted during playback. Play (or Ctrl+Enter) reads from the red caret position to the end of the text, or from the start when the caret is at the end or nothing readable follows; **Prepare text** always prepares the whole text from the start.
   - **Model Library** – search, filters **All / Installed / CPU / GPU**, **Download**, **Load as active**, **Info** (size, languages, features, license, note, requirements, source), **Verify**, **Delete** and **Repair (download again)**.
   - **Clone & Design** – reference voices, voice cloning uploads, OmniVoice voice profiles from attributes, default speed per created voice, JSON export/import for cloned voices.
   - **Pronunciation Dictionary** – server-side word/phrase replacements with optional case sensitivity, per-entry audio test, deletion and JSON export/import.
   - **Files** – persistent prepared WAV files under `cache/prepared_files` with preview, duration, size and date; **Play** plays the stored WAV unchanged, **Download**, **Delete** with confirmation.
   - **Settings** – interface language, playback pre-buffer switch and size, reading pauses for sentence/line/paragraph, and **Advanced voice settings** at the bottom of the tab (integer Seed or empty for a random seed per generation), shown only when the loaded model supports seeds (OmniVoice, Qwen).
 - **Playback modes** – **Live** (default on-demand synthesis) or **Balanced** (experimental); switching never happens silently.
-- **Prepare text** – synthesizes paragraph by paragraph and bakes speaking speed (WSOLA) and reading pauses into a persistent WAV named `YYYY_MM_DD_<first 4 seed digits>.wav` (e.g. `2026_12_22_1234.wav`); stored files are replayed unchanged.
+- **Prepare text** – synthesizes the whole text from the start paragraph by paragraph and bakes speaking speed (WSOLA) and reading pauses into a persistent WAV named `YYYY_MM_DD_<first 4 seed digits>.wav` (e.g. `2026_12_22_1234.wav`); stored files are replayed unchanged.
 - **Engines and models** – OmniVoice (24 kHz; OmniVoice Fast runtime under `bin/omnivoice/runtime/` with shared runtime DLLs under `bin/omnivoice/shared/`; CUDA with Vulkan fallback, CPU only when explicitly selected, no automatic CPU fallback), Qwen3-TTS (CUDA 12 runtime under `bin/qwen/runtime/`), Piper (CPU backup). Model weights are not bundled; they are downloaded from pinned Hugging Face URLs and verified by SHA-256.
 - **Bundled native runtimes** – OmniVoice Fast (`bin/omnivoice/runtime/` with shared DLLs in `bin/omnivoice/shared/`) and the Qwen CUDA runtime (`bin/qwen/runtime/`) are the fixed defaults and need no environment switch; both are verified against pinned SHA-256 hashes and fail closed on missing, extra or tampered files. The OmniVoice CUDA plugin `bin/omnivoice/cuda/ggml-cuda.dll` is separately verified.
 - **Optional local diagnostics** – off by default; enable with `REALTTS_PERFORMANCE_LOG=1` (disable GPU sampling with `REALTTS_PERFORMANCE_GPU=0`). Logs stay local and can include the GPU UUID while GPU sampling is active; review before sharing.
@@ -27,7 +27,7 @@ RealTTS Portable runs offline after models are downloaded, needs no account, and
 1. Extract the release ZIP to a writable folder (about 1.5 GB, plus room for models, which range from ~60 MB to ~3.2 GB).
 2. Run `Start.bat`; the console shows and opens the local address (default `http://127.0.0.1:8765/`). Only one instance runs per folder, and a busy port fails with a message.
 3. In **Model Library**, download a model and click **Load as active** (or pick it in the Read tab's **Active model** dropdown). OmniVoice Q8_0 is the recommended default.
-4. Enter text and press Play, or **Prepare text** to save a persistent WAV in **Files**.
+4. Enter text, place the red caret where playback should start, and press Play (falls back to the start when the caret is at the end), or **Prepare text** to save the whole text as a persistent WAV in **Files**.
 
 Requirements: Windows 10/11 x64 and a modern browser with Web Audio API. OmniVoice and Qwen need a CUDA-capable NVIDIA GPU and driver (OmniVoice falls back to Vulkan; the planned CUDA test target is compute capability 7.5, e.g. RTX 2070 SUPER). Piper runs on CPU.
 

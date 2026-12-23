@@ -5,8 +5,8 @@
  * Launches headless Chrome with --mute-audio and a temporary profile, opens the local RealTTS
  * page, and records audio scheduling + sentence highlight observations from the page.
  *
- * UI selectors for optional features (read from cursor, reading pauses, prepare/replay) live
- * in SELECTORS / FINDERS / PAUSE_IDS below and can be aligned with the UI implementation.
+ * UI selectors for reading pauses and prepare/replay live in SELECTORS / FINDERS /
+ * PAUSE_IDS below and can be aligned with the UI implementation.
  */
 
 const { spawn, spawnSync } = require("node:child_process");
@@ -23,14 +23,6 @@ const SELECTORS = {
   tabModels: "#tabBtnModels",
   tabFiles: "#tabBtnFiles",
   tabSettings: "#tabBtnSettings",
-  readFromHere: [
-    "#speakHereBtn", "#readFromHereBtn", "#readFromBtn", "#readFromHere", "#readFromCursorBtn", "#readFromCursor",
-    "#fromCursorBtn", "#readHereBtn", "#speakFromCursorBtn", "#readFromCursorButton", "#btnReadFromHere",
-    "#abHierBtn", "#abHierLesenBtn",
-    "button[data-action=\"read-from-cursor\"]", "button[data-action=\"read-from-here\"]",
-    "button[data-i18n=\"transport.readFromHere\"]", "button[data-i18n=\"transport.readFromCursor\"]",
-    "button[data-i18n=\"transport.readFromCursor\"]",
-  ],
   prepareChapter: [
     "#prepareBtn",
     "#prepareChapterBtn", "#chapterPrepareBtn", "#prepareChapter", "#chapterBtn",
@@ -41,13 +33,6 @@ const SELECTORS = {
 };
 
 const FINDERS = {
-  readFromHere: {
-    selectors: SELECTORS.readFromHere,
-    text: "read\\s+from\\s+here|read\\s+from\\s+(the\\s+)?cursor|ab\\s+hier|ab\\s+cursor|von\\s+hier|weiterlesen|continue\\s+reading",
-    flags: "i",
-    tag: "button",
-    exclude: "download|repair|delete|verify|activate|shutdown|quit|beenden",
-  },
   prepareChapter: {
     selectors: SELECTORS.prepareChapter,
     text: "prepare(\\s+(text|chapter|reading))?|vorbereiten|text\\s+vorber|chapter\\s+prepar|kapitel\\s+vorber",
@@ -1511,28 +1496,22 @@ async function main() {
       return { detail: `segments=${JSON.stringify(texts)} highlights=${episodes.map((e) => `${e.start}-${e.end}`).join(" -> ")} audio=${audio.nonzeroSeconds.toFixed(2)}s` };
     });
 
-    // ---- Read from the second E -------------------------------------------------------
-    await runScenario("read_from_second_echo", "Read from here at the second E speaks only the suffix", async () => {
+    // ---- Play from the second E ---------------------------------------------------------
+    await runScenario("read_from_second_echo", "Play at the second E speaks only the suffix from the caret", async () => {
       await ensureReadTab();
-      const found = await findControl("readFromHere");
-      if (!found.found) {
-        throw new Error("required read-from-cursor control not found (expected #speakHereBtn or label 'Read from here' / 'Ab hier vorlesen')");
-      }
-      await setEditorText("Echo. Echo.", 6, 6);
+      const text = "Echo. Echo.";
+      const cursor = text.indexOf("Echo.", 5);
+      expect(cursor === 6, "unexpected second sentence index: " + cursor);
+      await setEditorText(text, cursor, cursor);
       await sleep(80);
-      const enabled = await pollUntil(
-        async () => await findControl("readFromHere"),
-        (v) => v.found && v.visible && !v.disabled && v.ariaDisabled !== "true",
-        4000, "read-from control enabled",
-      );
+      await waitSpeakEnabled();
       const mark = await marks();
       const em = engineMark();
-      const clicked = await clickFoundControl("readFromHere");
-      expect(clicked, "read-from control disappeared before click");
-      await waitPlaybackCycle(mark, 15000, { label: "read-from" });
+      await clickSelector(SELECTORS.speakBtn);
+      await waitPlaybackCycle(mark, 15000, { label: "play-from-caret" });
       const infoAfter = await pollUntil(async () => readInfo(),
         (i) => i.audio === "idle" && i.hl === null && i.errorText === "",
-        1500, "read-from: highlight cleared");
+        1500, "play-from-caret: highlight cleared");
       const samples = await samplesSince(mark.samples);
       const buffers = await buffersSince(mark.buffers);
       const texts = synthTextsSince(em);
@@ -1545,7 +1524,38 @@ async function main() {
       expect(editorValue === "Echo. Echo.", "editor text was changed: " + JSON.stringify(editorValue));
       expect(Math.abs(audio.nonzeroSeconds - 1.2) < 0.03, `nonzero audio: got ${audio.nonzeroSeconds.toFixed(3)} s, expected ~1.2 s`);
       expect(infoAfter.hl === null, "highlight still visible after finish");
-      return { detail: `control=${found.id || found.text}; segments=${JSON.stringify(texts)} highlight=${episodes.map((e) => `${e.start}-${e.end}`).join(",")} audio=${audio.nonzeroSeconds.toFixed(2)}s` };
+      return { detail: `cursorUtf16=${cursor}; segments=${JSON.stringify(texts)} highlight=${episodes.map((e) => `${e.start}-${e.end}`).join(",")} audio=${audio.nonzeroSeconds.toFixed(2)}s` };
+    });
+
+    // ---- Play with caret at the end falls back to the start -----------------------------
+    await runScenario("play_caret_end_fallback_start", "Play with the caret at the text end falls back to the whole text", async () => {
+      await ensureReadTab();
+      const text = "Echo. Echo.";
+      await setEditorText(text, text.length, text.length);
+      await sleep(80);
+      await waitSpeakEnabled();
+      const mark = await marks();
+      const em = engineMark();
+      await clickSelector(SELECTORS.speakBtn);
+      await waitPlaybackCycle(mark, 20000, { label: "caret-end fallback" });
+      const infoAfter = await pollUntil(async () => readInfo(),
+        (i) => i.audio === "idle" && i.hl === null && i.errorText === "",
+        1500, "caret-end fallback: highlight cleared");
+      const samples = await samplesSince(mark.samples);
+      const buffers = await buffersSince(mark.buffers);
+      const texts = synthTextsSince(em);
+      const episodes = highlightEpisodes(samples);
+      const audio = audioSummary(buffers);
+      const editorValue = await evalPage("document.getElementById('textInput').value");
+      const expectedEps = [{ start: 0, end: 5, text: "Echo." }, { start: 6, end: 11, text: "Echo." }];
+      const matches = episodes.length === expectedEps.length && expectedEps.every((e, i) =>
+        episodes[i].start === e.start && episodes[i].end === e.end && episodes[i].text === e.text);
+      expectEqual(texts, ["Echo.", "Echo."], "spoken segments");
+      expect(matches, `fallback highlight sequence: got ${JSON.stringify(episodes.map((e) => [e.start, e.end, e.text]))}`);
+      expect(editorValue === text, "editor text was changed: " + JSON.stringify(editorValue));
+      expect(Math.abs(audio.nonzeroSeconds - 2.4) < 0.03, `fallback nonzero audio: got ${audio.nonzeroSeconds.toFixed(3)} s, expected ~2.4 s`);
+      expect(infoAfter.hl === null, "highlight still visible after fallback finish");
+      return { detail: `cursorUtf16=${text.length}; segments=${JSON.stringify(texts)} highlights=${episodes.map((e) => `${e.start}-${e.end}`).join(" -> ")} audio=${audio.nonzeroSeconds.toFixed(2)}s` };
     });
 
     // ---- Pause / Resume ---------------------------------------------------------------
@@ -1778,8 +1788,8 @@ async function main() {
       return { detail: `preparedFile=${prep.fileId}; speed=2.0; paragraph=200ms; wavDuration=${wavDuration.toFixed(2)}s; pauseRuns=${JSON.stringify(stats.runs)}; filePlayEngineCalls=0; playbackRate=1; errorBanner=none` };
     });
 
-    // ---- Cross-feature: Read from here after emoji synthesizes fresh suffix --------
-    await runScenario("read_from_here_after_emoji", "Read from here at second sentence after emoji synthesizes the suffix fresh", async () => {
+    // ---- Cross-feature: Play from second sentence after emoji synthesizes fresh suffix --
+    await runScenario("read_from_here_after_emoji", "Play at second sentence after emoji synthesizes the suffix fresh", async () => {
       await ensureReadTab();
       await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
@@ -1795,7 +1805,7 @@ async function main() {
       await sleep(80);
       const mark = await marks();
       const em = engineMark();
-      await clickSelector("#speakHereBtn", { requireEnabled: true });
+      await clickSelector(SELECTORS.speakBtn, { requireEnabled: true });
       await waitPlaybackCycle(mark, 15000, { label: "emoji fresh suffix" });
       await pollUntil(async () => readInfo(), (i) => i.audio === "idle" && i.hl === null && i.errorText === "", 1500, "emoji fresh suffix cleared");
       const buffers = await buffersSince(mark.buffers);
@@ -1828,7 +1838,7 @@ async function main() {
       await sleep(80);
       const mark = await marks();
       const em = engineMark();
-      await clickSelector("#speakHereBtn", { requireEnabled: true });
+      await clickSelector(SELECTORS.speakBtn, { requireEnabled: true });
       await waitPlaybackCycle(mark, 15000, { label: "mid-sentence fresh" });
       await pollUntil(async () => readInfo(), (i) => i.audio === "idle" && i.hl === null && i.errorText === "", 1500, "mid-sentence fresh cleared");
       const buffers = await buffersSince(mark.buffers);
@@ -2470,7 +2480,10 @@ async function main() {
         const aria = (id) => { const el = document.getElementById(id); return el ? (el.getAttribute('aria-label') || el.title || '') : ''; };
         const modeToggle = document.getElementById('modeToggle');
         return {
-          speak: aria('speakBtn'), speakText: text('speakBtn'), speakHere: text('speakHereBtn'),
+          speak: aria('speakBtn'), speakText: text('speakBtn'),
+          oldReadHere: Array.from(document.querySelectorAll('button')).filter((b) =>
+            /read\\s+from\\s+here|ab\\s+hier\\s+vorlesen/i.test((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.title || ''))
+          ).map((b) => b.id || (b.textContent || '').trim()),
           pause: aria('pauseBtn'), stop: aria('stopBtn'),
           prepare: text('prepareBtn'), pauseSummary: text('pauseSummary'),
           advancedTitle: (() => { const h = document.querySelector('#advancedPanel h3'); return h ? (h.textContent || '').replace(/\\s+/g, ' ').trim() : ''; })(),
@@ -2483,7 +2496,7 @@ async function main() {
         };
       })()`);
       expect(/Vorlesen/.test(labels.speak) && labels.speakText === "", "German speak icon label missing: " + JSON.stringify(labels));
-      expect(/Ab hier vorlesen/.test(labels.speakHere), "German read-from-here label missing: " + JSON.stringify(labels));
+      expectEqual(labels.oldReadHere, [], "old read-from-here button must be removed");
       expect(/Stopp/.test(labels.stop) && /Text vorbereiten/.test(labels.prepare), "German stop/prepare labels missing: " + JSON.stringify(labels));
       expect(/Satzende/.test(labels.sentence) && /Zeilenende/.test(labels.line) && /Absatz/.test(labels.paragraph),
         "German pause labels missing: " + JSON.stringify(labels));
@@ -2517,7 +2530,7 @@ async function main() {
       const stateTexts = [...new Set(samples.map((s) => s.stateText).filter(Boolean))];
       expect(stateTexts.some((t) => /Wiedergabe/.test(t)), "German playing state not observed: " + JSON.stringify(stateTexts));
       expectEqual(synthTextsSince(em), ["Hallo Welt.", "Noch ein Satz."], "German playback segments");
-      return { detail: `labels: read="${labels.speak}" (text="${labels.speakText}"), here="${labels.speakHere}", pause="${labels.pause}", stop="${labels.stop}", prepare="${labels.prepare}", mode="${labels.modeLabel}"/"${labels.modeAria}", files="${labels.filesTab}", pauses="${labels.sentence}"/"${labels.line}"/"${labels.paragraph}"; finish="${info.stateText}" / "${info.statusText}"; highlights=${episodes.map((e) => `${e.start}-${e.end}`).join(" -> ")}` };
+      return { detail: `labels: read="${labels.speak}" (text="${labels.speakText}", oldReadHere=${labels.oldReadHere.length}), pause="${labels.pause}", stop="${labels.stop}", prepare="${labels.prepare}", mode="${labels.modeLabel}"/"${labels.modeAria}", files="${labels.filesTab}", pauses="${labels.sentence}"/"${labels.line}"/"${labels.paragraph}"; finish="${info.stateText}" / "${info.statusText}"; highlights=${episodes.map((e) => `${e.start}-${e.end}`).join(" -> ")}` };
     });
 
     // ---- Regression 15: partial download cleanup in English and German ----------------

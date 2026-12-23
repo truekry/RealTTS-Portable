@@ -6,8 +6,8 @@ no network) and drives headless Chrome through CDP via Node 22's built-in WebSoc
 (tests/browser_smoke.js). Chrome runs with --mute-audio, so nothing is audible.
 
 Checks Play of "Echo. Echo." (both occurrences and highlights), Stop, Pause/Resume,
-"Read from here" at the second E, configured reading pauses and Prepare/Replay when their
-UI exists. Optional features that are not present yet are reported as SKIP.
+cursor-based play with start fallback, configured reading pauses and prepared file
+playback. Optional features that are not present yet are reported as SKIP.
 
 Run from the release folder (portable Python is recommended because app/core/audio.py
 imports numpy):

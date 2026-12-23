@@ -1382,6 +1382,34 @@ test("static UI exposes icon transport, mode switch and files tab without audiob
   assert.equal(/id="pauseBtn"[\s\S]*?data-i18n="transport\.pause"/.test(transport), false);
   assert.equal(/id="stopBtn"[\s\S]*?data-i18n="transport\.stop"/.test(transport), false);
   assert.ok(transport.includes('data-i18n="chapter.prepare"'));
+  assert.equal((html.match(/id="speakBtn"/g) || []).length, 1, "exactly one speakBtn expected");
+  const speakStart = transport.indexOf('<button id="speakBtn"');
+  const speakButton = transport.slice(speakStart, transport.indexOf("</button>", speakStart));
+  assert.ok(speakButton.includes('class="btn primary big icon-only"'), "speakBtn must stay icon-only");
+  assert.ok(/<svg[^>]*aria-hidden="true"><path d="M7 4\.8/.test(speakButton), "speakBtn must keep the play icon");
+  assert.equal(/<span|transport\.readHere|speakHere/.test(speakButton), false,
+    "speakBtn must not contain a visible label or old read-from-here markup");
+  for (const dead of ["speakHereBtn", "onSpeakHere", "transport.readHere", "error.noTextAfterCursor", "Read from here", "Ab hier vorlesen"]) {
+    assert.equal(html.includes(dead), false, `index.html still contains ${dead}`);
+    assert.equal(app.includes(dead), false, `app.js still contains ${dead}`);
+  }
+  const onSpeakStart = app.indexOf("async function onSpeak()");
+  const onSpeakEnd = app.indexOf("async function playPronunciation", onSpeakStart);
+  assert.ok(onSpeakStart > 0 && onSpeakEnd > onSpeakStart, "onSpeak function missing");
+  const onSpeakBody = app.slice(onSpeakStart, onSpeakEnd);
+  assert.ok(onSpeakBody.includes("selectionLeftEdge(input.selectionStart, input.selectionEnd)"),
+    "onSpeak must read from the caret position");
+  assert.ok(/selectionSuffix\(full,\s*startIndex\)\s*\|\|\s*selectionSuffix\(full,\s*0\)/.test(onSpeakBody),
+    "onSpeak must fall back to the start when no readable suffix follows the caret");
+  assert.ok(/speakBtn"\)\.addEventListener\("mousedown",\s*\(event\)\s*=>\s*event\.preventDefault\(\)\)/.test(app),
+    "speakBtn mousedown must preserve editor focus and caret");
+  const prepareStart = app.indexOf("async function onPrepareChapter()");
+  const prepareEnd = app.indexOf("\n  }", prepareStart);
+  assert.ok(prepareStart > 0 && prepareEnd > prepareStart, "onPrepareChapter function missing");
+  assert.ok(app.slice(prepareStart, prepareEnd).includes("selectionSuffix(full, 0)"),
+    "Prepare text must keep preparing the whole text from 0");
+  assert.ok(/\.text-input\s*\{[^}]*caret-color:\s*var\(--danger\)/.test(css),
+    "text area must show a red caret via caret-color");
 
   for (const key of ["nav.files", "files.title", "files.hint", "files.empty", "files.loading",
     "files.play", "files.download", "files.delete", "files.deleteConfirm", "files.deleted", "files.error",
