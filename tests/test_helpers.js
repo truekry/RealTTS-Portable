@@ -1382,6 +1382,7 @@ test("static UI exposes icon transport, mode switch and files tab without audiob
   assert.equal(/id="pauseBtn"[\s\S]*?data-i18n="transport\.pause"/.test(transport), false);
   assert.equal(/id="stopBtn"[\s\S]*?data-i18n="transport\.stop"/.test(transport), false);
   assert.ok(transport.includes('data-i18n="chapter.prepare"'));
+  assert.ok(transport.includes('data-i18n="chapter.prepare">Render</button>'));
   assert.equal((html.match(/id="speakBtn"/g) || []).length, 1, "exactly one speakBtn expected");
   const speakStart = transport.indexOf('<button id="speakBtn"');
   const speakButton = transport.slice(speakStart, transport.indexOf("</button>", speakStart));
@@ -1407,7 +1408,7 @@ test("static UI exposes icon transport, mode switch and files tab without audiob
   const prepareEnd = app.indexOf("\n  }", prepareStart);
   assert.ok(prepareStart > 0 && prepareEnd > prepareStart, "onPrepareChapter function missing");
   assert.ok(app.slice(prepareStart, prepareEnd).includes("selectionSuffix(full, 0)"),
-    "Prepare text must keep preparing the whole text from 0");
+    "Render must keep rendering the whole text from 0");
   assert.ok(/\.text-input\s*\{[^}]*caret-color:\s*var\(--danger\)/.test(css),
     "text area must show a red caret via caret-color");
 
@@ -1424,7 +1425,14 @@ test("static UI exposes icon transport, mode switch and files tab without audiob
   assert.ok(app.includes('"advanced.hint": "Es werden nur geprüfte Optionen für das aktive Modell und Backend angezeigt. Seed leer lassen für einen zufälligen Seed bei jeder Generierung; eine Ganzzahl setzt einen festen Seed."'));
   assert.equal(app.includes('"advanced.seedPlaceholder": "Engine default"'), false);
   assert.equal(app.includes('"advanced.seedEffectiveDefault": "Effective: engine default"'), false);
-  assert.ok(app.includes('"chapter.prepare"') && app.includes('"chapter.preparing"'));
+  assert.ok(app.includes('"chapter.prepare": "Render"') && app.includes('"chapter.prepare": "Rendern"'),
+    "chapter.prepare must be EN Render / DE Rendern");
+  assert.ok(app.includes('"chapter.preparing": "Rendering …"') && app.includes('"chapter.preparing": "Wird gerendert …"'),
+    "chapter.preparing must be EN Rendering … / DE Wird gerendert …");
+  assert.ok(app.includes('"chapter.preparedToast": "Rendering started."') && app.includes('"chapter.preparedToast": "Rendern gestartet."'),
+    "chapter.preparedToast must be EN Rendering started. / DE Rendern gestartet.");
+  assert.equal(app.includes('"Prepare text"') || app.includes('"Text vorbereiten"'),
+    false, "old Prepare text labels must be removed");
   assert.ok(app.includes('data-i18n-aria-label'));
   assert.ok(app.includes("/api/files"));
   assert.ok(app.includes("/api/files/audio"));

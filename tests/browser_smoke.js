@@ -35,7 +35,7 @@ const SELECTORS = {
 const FINDERS = {
   prepareChapter: {
     selectors: SELECTORS.prepareChapter,
-    text: "prepare(\\s+(text|chapter|reading))?|vorbereiten|text\\s+vorber|chapter\\s+prepar|kapitel\\s+vorber",
+    text: "prepare(\\s+(text|chapter|reading))?|render(\\s+(text|chapter|reading))?|vorbereiten|text\\s+vorber|chapter\\s+prepar|kapitel\\s+vorber|rendern",
     flags: "i",
     tag: "button",
     exclude: "download|repair|delete|verify|activate|shutdown|quit|beenden",
@@ -2191,7 +2191,7 @@ async function main() {
       const hbMark = await marks();
       await clickSelector("#prepareBtn", { requireEnabled: true, timeout: 8000 });
       await pollUntil(async () => ({ info: await readInfo(), state: await apiState() }),
-        (v) => v.state.state === "loading" && (/vorber|prepar/i.test(v.info.statusText) || /vorber|prepar/i.test(v.info.prepareText)),
+        (v) => v.state.state === "loading" && (/vorber|prepar|render/i.test(v.info.statusText) || /vorber|prepar|render/i.test(v.info.prepareText)),
         8000, "long prepare rendering");
       await pollUntil(async () => ({ calls: await apiSince(hbMark), state: await apiState() }),
         (v) => v.calls.some((c) => c.path === "/api/chapters"), 9000, "heartbeat GET /api/chapters during prepare");
@@ -2215,7 +2215,7 @@ async function main() {
       const reloadMark = await marks();
       await clickSelector("#prepareBtn", { requireEnabled: true, timeout: 8000 });
       await pollUntil(async () => ({ info: await readInfo(), state: await apiState() }),
-        (v) => v.state.state === "loading" && (/vorber|prepar/i.test(v.info.statusText) || /vorber|prepar/i.test(v.info.prepareText)),
+        (v) => v.state.state === "loading" && (/vorber|prepar|render/i.test(v.info.statusText) || /vorber|prepar|render/i.test(v.info.prepareText)),
         8000, "second long prepare rendering");
       const reloadCalls = await apiSince(reloadMark);
       const cancelCall = reloadCalls.find((c) => c.path === "/api/prepare");
@@ -2497,7 +2497,7 @@ async function main() {
       })()`);
       expect(/Vorlesen/.test(labels.speak) && labels.speakText === "", "German speak icon label missing: " + JSON.stringify(labels));
       expectEqual(labels.oldReadHere, [], "old read-from-here button must be removed");
-      expect(/Stopp/.test(labels.stop) && /Text vorbereiten/.test(labels.prepare), "German stop/prepare labels missing: " + JSON.stringify(labels));
+      expect(/Stopp/.test(labels.stop) && /Rendern/.test(labels.prepare), "German stop/render labels missing: " + JSON.stringify(labels));
       expect(/Satzende/.test(labels.sentence) && /Zeilenende/.test(labels.line) && /Absatz/.test(labels.paragraph),
         "German pause labels missing: " + JSON.stringify(labels));
       expect(/Live/.test(labels.modeLabel) && /Wiedergabemodus/.test(labels.modeAria) && /Standardwiedergabe/.test(labels.modeTitle),
