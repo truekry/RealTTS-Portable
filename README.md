@@ -6,6 +6,7 @@
 
 <p align="center">
   Read text aloud and save narration as WAV files on Windows.<br>
+  Built on <a href="https://github.com/KoljaB/RealtimeTTS">RealtimeTTS</a> by KoljaB.<br>
   <strong>Offline after model download · No account · No telemetry</strong>
 </p>
 
@@ -138,10 +139,12 @@ Build releases with [`package_release.py`](package_release.py) from a clean Git 
 
 ## Licensing and credits
 
-The original RealTTS Portable source is [MIT licensed](LICENSE) and was created with AI assistance (DeepSeek). Models, voices and bundled components have their own terms.
+RealTTS Portable is based on [RealtimeTTS by KoljaB](https://github.com/KoljaB/RealtimeTTS), licensed under Apache 2.0. Thank you to KoljaB and the RealtimeTTS contributors for making this project possible.
+
+The original contributions to RealTTS Portable are [MIT licensed](LICENSE) and were created with AI assistance (DeepSeek). Models, voices and bundled components have their own terms.
 
 - **OmniVoice:** k2-fsa/OmniVoice and Serveurperso/OmniVoice-GGUF weights under **CC BY-NC 4.0**. [omnivoice.cpp](bin/licenses/omnivoice.txt) (`df5059a`) and [GGML](bin/licenses/ggml-omnivoice.txt) (`d5152bf4`, including the CUDA plugin) under MIT. Higgs Audio v2 tokenizer under Apache-2.0.
-- **Qwen3-TTS:** base models and Serveurperso/Qwen3-TTS-GGUF conversions under Apache-2.0. [qwentts.cpp](bin/licenses/qwentts.txt), RealtimeTTS and GGML under MIT.
+- **Qwen3-TTS:** base models and Serveurperso/Qwen3-TTS-GGUF conversions under Apache-2.0. [qwentts.cpp](bin/licenses/qwentts.txt) and GGML under MIT.
 - **Piper:** `piper-tts` / `piper1-gpl` under GPL-3.0-or-later. Voices from rhasspy/piper-voices have individual licenses, including Siwis under CC BY 4.0.
 - **Runtime:** Python 3.12 embeddable (PSF), ONNX Runtime and PyYAML (MIT), NVIDIA CUDA Runtime/cuBLAS/nvrtc 12.9 (NVIDIA CUDA Toolkit EULA; driver excluded), Mozilla CA bundle and dependencies including NumPy and SoundFile. See `python_embeded/Lib/site-packages/*.dist-info/` for package notices.
 - **Inspiration:** VoiceStudio by debpalash (AGPL-3.0), referenced for attribute taxonomy and presets. No assets included.
