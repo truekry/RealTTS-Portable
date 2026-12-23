@@ -391,6 +391,24 @@
                   <p class="small muted" data-i18n="files.hint">Prepared audio files are stored on the server and can be replayed or downloaded later.</p>
                 </div>
               </div>
+              <div id="filePlayer" class="file-player" role="group" aria-label="File playback" data-i18n-aria-label="files.player">
+                <div class="file-player-head">
+                  <span id="filePlayerTitle" class="file-player-title" aria-live="polite">No file playing</span>
+                  <div class="file-player-actions">
+                    <button id="filePauseBtn" class="btn small" type="button" disabled aria-label="Pause" title="Pause" data-i18n-aria-label="transport.pause" data-i18n-title="transport.pause">Pause</button>
+                    <button id="fileStopBtn" class="btn small ghost danger" type="button" disabled aria-label="Stop" title="Stop" data-i18n-aria-label="transport.stop" data-i18n-title="transport.stop">Stop</button>
+                  </div>
+                </div>
+                <div class="file-player-seek">
+                  <span id="fileTimeCurrent" class="file-player-time">0:00</span>
+                  <input id="fileSeek" type="range" min="0" step="0.01" max="0" value="0" disabled aria-label="Playback position" data-i18n-aria-label="files.seek">
+                  <span id="fileTimeTotal" class="file-player-time">0:00</span>
+                </div>
+                <div class="file-player-volume">
+                  <label for="fileVolume"><span data-i18n="options.volume">Volume</span> <output id="fileVolumeValue" for="fileVolume">100 %</output></label>
+                  <input id="fileVolume" type="range" min="0" max="100" step="5" value="100" aria-label="Volume" data-i18n-aria-label="options.volume">
+                </div>
+              </div>
               <div id="fileList" class="file-list" aria-live="polite"></div>
             </section>
           </div>

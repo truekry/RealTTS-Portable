@@ -3,7 +3,7 @@
   "use strict";
 
   const {
-    decodePcmBase64, isTextFile, formatBytes, formatSeconds, highlightRange, nextVoiceForLanguage,
+    decodePcmBase64, isTextFile, formatBytes, formatSeconds, formatMediaTime, highlightRange, nextVoiceForLanguage,
     translateMessage: translateMessageForLang, translateVerifyMessage: translateVerifyForLang,
     nextStateVersion, retryFinish, pollDelay, audioPumpAction, audioResponseAction,
     audioBufferDecision, playbackPauseDecision, snapshotPlayerAction, shouldSendFinish,
@@ -323,6 +323,9 @@
       "files.deleted": "Prepared file deleted.",
       "files.error": "File action failed: {error}",
       "files.unknownTitle": "Untitled",
+      "files.player": "File playback",
+      "files.playerIdle": "No file playing",
+      "files.seek": "Playback position",
     },
     de: {
       "auth.title": "Zugriff geschützt",
@@ -623,6 +626,9 @@
       "files.deleted": "Vorbereitete Datei gelöscht.",
       "files.error": "Dateiaktion fehlgeschlagen: {error}",
       "files.unknownTitle": "Ohne Titel",
+      "files.player": "Dateiwiedergabe",
+      "files.playerIdle": "Keine Datei wird abgespielt",
+      "files.seek": "Wiedergabeposition",
     },
   };
 
@@ -794,7 +800,7 @@
     filesLoading: false,
     filesReloadPending: false,
   };
-  const filePlayer = { audio: null, url: "", id: "", token: 0 };
+  const filePlayer = { audio: null, url: "", id: "", token: 0, title: "", paused: false, volume: 1, duration: 0 };
   try { ui.prebuffer = localStorage.getItem("realtts-prebuffer") !== "0"; } catch (err) { ui.prebuffer = true; }
   try {
     const storedBuffer = Number(localStorage.getItem("realtts-buffer-seconds"));
@@ -2920,12 +2926,62 @@
   }
 
   // ---------- persistent prepared files ----------
+  function filePlayerTime() {
+    const audio = filePlayer.audio;
+    let duration = audio ? Number(audio.duration) : 0;
+    if (!Number.isFinite(duration) || duration <= 0) duration = Number(filePlayer.duration) || 0;
+    if (!Number.isFinite(duration) || duration < 0) duration = 0;
+    let current = audio ? Number(audio.currentTime) : 0;
+    if (!Number.isFinite(current) || current < 0) current = 0;
+    if (duration > 0) current = Math.min(current, duration);
+    return { current, duration };
+  }
+
+  function renderFilePlayer() {
+    const title = $("filePlayerTitle");
+    if (!title) return;
+    const active = !!filePlayer.audio;
+    title.textContent = active && filePlayer.title ? filePlayer.title : t("files.playerIdle");
+    const pauseBtn = $("filePauseBtn");
+    const stopBtn = $("fileStopBtn");
+    if (pauseBtn) {
+      const label = active && filePlayer.paused ? t("transport.resume") : t("transport.pause");
+      pauseBtn.disabled = !active;
+      pauseBtn.textContent = label;
+      pauseBtn.setAttribute("aria-label", label);
+      pauseBtn.title = label;
+    }
+    if (stopBtn) stopBtn.disabled = !active;
+    const time = filePlayerTime();
+    const seek = $("fileSeek");
+    if (seek) {
+      seek.disabled = !active;
+      seek.max = String(time.duration > 0 ? time.duration : 0);
+      if (document.activeElement !== seek) seek.value = String(time.current);
+      const nowText = formatMediaTime(time.current);
+      const totalText = formatMediaTime(time.duration);
+      seek.setAttribute("aria-valuetext", `${nowText} / ${totalText}`);
+    }
+    const currentTime = $("fileTimeCurrent");
+    if (currentTime) currentTime.textContent = formatMediaTime(time.current);
+    const totalTime = $("fileTimeTotal");
+    if (totalTime) totalTime.textContent = formatMediaTime(time.duration);
+    const volume = $("fileVolume");
+    if (volume && document.activeElement !== volume) volume.value = String(Math.round(filePlayer.volume * 100));
+    const volumeValue = $("fileVolumeValue");
+    if (volumeValue) volumeValue.textContent = `${Math.round(filePlayer.volume * 100)} %`;
+  }
+
   function stopFilePlayback() {
     filePlayer.token += 1;
     const audio = filePlayer.audio;
     filePlayer.audio = null;
     if (audio) {
-      try { audio.onended = null; audio.onerror = null; } catch (err) { /* ignore */ }
+      try {
+        audio.onended = null; audio.onerror = null;
+        audio.onloadedmetadata = null; audio.ondurationchange = null;
+        audio.ontimeupdate = null; audio.onplay = null; audio.onpause = null;
+      } catch (err) { /* ignore */ }
       try { audio.pause(); } catch (err) { /* ignore */ }
       try { audio.removeAttribute("src"); audio.load(); } catch (err) { /* ignore */ }
     }
@@ -2934,6 +2990,57 @@
       filePlayer.url = "";
     }
     filePlayer.id = "";
+    filePlayer.title = "";
+    filePlayer.paused = false;
+    filePlayer.duration = 0;
+    renderFilePlayer();
+  }
+
+  function seekFilePlayback(value) {
+    const audio = filePlayer.audio;
+    if (!audio) return;
+    const time = filePlayerTime();
+    let target = Number(value);
+    if (!Number.isFinite(target)) target = 0;
+    target = Math.max(0, target);
+    if (time.duration > 0) target = Math.min(target, time.duration);
+    try { audio.currentTime = target; } catch (err) { /* ignore */ }
+    renderFilePlayer();
+  }
+
+  function setFileVolume(percent) {
+    let value = Number(percent);
+    if (!Number.isFinite(value)) value = 100;
+    value = Math.min(100, Math.max(0, Math.round(value)));
+    filePlayer.volume = value / 100;
+    if (filePlayer.audio) {
+      try { filePlayer.audio.volume = filePlayer.volume; } catch (err) { /* ignore */ }
+    }
+    renderFilePlayer();
+  }
+
+  function toggleFilePause() {
+    const audio = filePlayer.audio;
+    if (!audio) return;
+    const token = filePlayer.token;
+    if (filePlayer.paused || audio.paused) {
+      filePlayer.paused = false;
+      renderFilePlayer();
+      let result;
+      try { result = audio.play(); } catch (err) { result = Promise.reject(err); }
+      if (result && typeof result.catch === "function") {
+        result.catch((err) => {
+          if (filePlayer.audio !== audio || token !== filePlayer.token) return;
+          if (err && err.name === "AbortError") return;
+          stopFilePlayback();
+          showError(t("error.playback", { error: (err && err.message) ? err.message : t("files.play") }));
+        });
+      }
+    } else {
+      try { audio.pause(); } catch (err) { /* ignore */ }
+      filePlayer.paused = true;
+      renderFilePlayer();
+    }
   }
 
   function formatFileDate(value) {
@@ -2973,6 +3080,7 @@
   }
 
   function renderFiles() {
+    renderFilePlayer();
     const list = $("fileList");
     if (!list) return;
     list.replaceChildren();
@@ -3052,6 +3160,10 @@
       filePlayer.audio = audio;
       filePlayer.url = url;
       filePlayer.id = id;
+      filePlayer.title = String(file.filename || file.title || t("files.unknownTitle"));
+      filePlayer.paused = false;
+      filePlayer.duration = 0;
+      try { audio.volume = filePlayer.volume; } catch (err) { /* ignore */ }
       let failed = false;
       const failPlayback = (message) => {
         if (failed) return;
@@ -3059,11 +3171,31 @@
         if (filePlayer.audio === audio) stopFilePlayback();
         showError(message);
       };
+      const syncDuration = () => {
+        if (filePlayer.audio !== audio) return;
+        const duration = Number(audio.duration);
+        filePlayer.duration = Number.isFinite(duration) && duration > 0 ? duration : 0;
+        renderFilePlayer();
+      };
+      audio.onloadedmetadata = syncDuration;
+      audio.ondurationchange = syncDuration;
+      audio.ontimeupdate = () => { if (filePlayer.audio === audio) renderFilePlayer(); };
       audio.onended = () => { if (filePlayer.audio === audio) stopFilePlayback(); };
       audio.onerror = () => {
         if (filePlayer.audio !== audio) return;
         failPlayback(t("error.playback", { error: t("files.play") }));
       };
+      audio.onplay = () => {
+        if (filePlayer.audio !== audio) return;
+        filePlayer.paused = false;
+        renderFilePlayer();
+      };
+      audio.onpause = () => {
+        if (filePlayer.audio !== audio || audio.ended) return;
+        filePlayer.paused = true;
+        renderFilePlayer();
+      };
+      renderFilePlayer();
       try {
         await audio.play();
       } catch (err) {
@@ -3315,6 +3447,10 @@
   for (const btn of document.querySelectorAll(".tab-btn")) {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   }
+  $("filePauseBtn").addEventListener("click", toggleFilePause);
+  $("fileStopBtn").addEventListener("click", stopFilePlayback);
+  $("fileSeek").addEventListener("input", () => { seekFilePlayback($("fileSeek").value); });
+  $("fileVolume").addEventListener("input", () => { setFileVolume($("fileVolume").value); });
 
   // ---------- reading pauses and advanced seed controls ----------
   syncPauseInputs();
@@ -3735,6 +3871,7 @@
   }
   setAudioState("idle");
   applyI18n();
+  renderFilePlayer();
   $("uiLangSelect").value = UI_LANG;
   switchTab(ui.tab);
   initDesignBuilder();

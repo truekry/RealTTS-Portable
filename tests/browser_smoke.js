@@ -2322,10 +2322,20 @@ async function main() {
         };
         window.__origAudioCtor = window.Audio;
         window.Audio = class {
-          constructor(src) { this.src = src; }
+          constructor(src) {
+            this.src = src;
+            this.volume = 1;
+            this.paused = true;
+            this.currentTime = 0;
+            this.duration = 12.5;
+            this.ended = false;
+          }
           addEventListener() {}
-          play() { window.__filePlayed = this.src; return Promise.resolve(); }
-          pause() {}
+          removeEventListener() {}
+          removeAttribute(name) { if (name === 'src') this.src = ''; }
+          load() {}
+          play() { this.paused = false; window.__filePlayed = this.src; return Promise.resolve(); }
+          pause() { this.paused = true; }
         };
         window.__origAnchorClick = HTMLAnchorElement.prototype.click;
         HTMLAnchorElement.prototype.click = function () { window.__downloadInfo = { download: this.download, href: this.href }; };
@@ -2391,6 +2401,173 @@ async function main() {
       expect(/2026_01_02_0042\.wav/.test(fileResult.confirmText), "file delete confirmation missing filename: " + JSON.stringify(fileResult.confirmText));
       expect(/deleted/.test(fileResult.toast), "file delete toast missing: " + JSON.stringify(fileResult.toast));
       return { detail: `modeControls=none; files calls=${fileResult.calls} tokenHeader=${fileResult.allToken}; played=${fileResult.played}; download="${fileResult.download}"; confirm="${fileResult.confirmText}"; toast="${fileResult.toast}"` };
+    });
+
+    // ---- Files player controls (mocked audio) -----------------------------------------
+    await runScenario("files_player_controls_mock", "Files player bar offers seek, pause/resume, stop and volume with mocked audio", async () => {
+      await ensureReadTab();
+      const setup = await evalPage(`(() => {
+        window.__playerMock = {
+          files: [{ id: 'p1', filename: '2026_01_02_0042.wav', title: 'Kapitel', created_at: '2026-01-02T03:04:05Z', duration_seconds: 12.5, size_bytes: 2048 }],
+          plays: 0, pauses: 0, revoked: [], sources: [], current: null,
+        };
+        window.__smokeOrigPlayerFetch = window.fetch;
+        window.fetch = function (input, init) {
+          const raw = typeof input === 'string' ? input : (input && input.url) || '';
+          let url;
+          try { url = new URL(raw, location.href); } catch (_) { return window.__smokeOrigPlayerFetch.apply(this, arguments); }
+          const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+          if (url.pathname === '/api/files' && method === 'GET') {
+            return Promise.resolve(new Response(JSON.stringify({ ok: true, files: window.__playerMock.files }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+          }
+          if (url.pathname === '/api/files/audio' && method === 'GET') {
+            return Promise.resolve(new Response(new Blob(['RIFF'], { type: 'audio/wav' }), { status: 200, headers: { 'Content-Type': 'audio/wav' } }));
+          }
+          return window.__smokeOrigPlayerFetch.apply(this, arguments);
+        };
+        window.__origPlayerAudioCtor = window.Audio;
+        window.Audio = class {
+          constructor(src) {
+            this.src = src;
+            this.volume = 1;
+            this.paused = true;
+            this.currentTime = 0;
+            this.duration = 12.5;
+            this.ended = false;
+            window.__playerMock.sources.push(src);
+            window.__playerMock.current = this;
+          }
+          addEventListener() {}
+          removeEventListener() {}
+          removeAttribute(name) { if (name === 'src') this.src = ''; }
+          load() {}
+          play() { this.paused = false; window.__playerMock.plays += 1; return Promise.resolve(); }
+          pause() { this.paused = true; window.__playerMock.pauses += 1; }
+        };
+        window.__origPlayerRevoke = URL.revokeObjectURL;
+        URL.revokeObjectURL = function (url) {
+          try { window.__playerMock.revoked.push(url); } catch (_) {}
+          return window.__origPlayerRevoke.call(this, url);
+        };
+        return true;
+      })()`);
+      expect(setup, "player mock setup failed");
+      const playerState = async () => await evalPage(`(() => {
+        const text = (id) => { const el = document.getElementById(id); return el ? (el.textContent || '').trim() : ''; };
+        const disabled = (id) => { const el = document.getElementById(id); return el ? !!el.disabled : null; };
+        const attr = (id, name) => { const el = document.getElementById(id); return el ? (el.getAttribute(name) || '') : ''; };
+        const value = (id) => { const el = document.getElementById(id); return el ? String(el.value) : ''; };
+        const mock = window.__playerMock || {};
+        const cur = mock.current || null;
+        return {
+          title: text('filePlayerTitle'), pauseText: text('filePauseBtn'), stopText: text('fileStopBtn'),
+          pauseLabel: attr('filePauseBtn', 'aria-label'),
+          pauseDisabled: disabled('filePauseBtn'), stopDisabled: disabled('fileStopBtn'), seekDisabled: disabled('fileSeek'),
+          seekValue: value('fileSeek'), seekMax: (document.getElementById('fileSeek') || {}).max || '',
+          seekAria: attr('fileSeek', 'aria-valuetext'),
+          cur: text('fileTimeCurrent'), total: text('fileTimeTotal'),
+          volumeValue: text('fileVolumeValue'), volume: value('fileVolume'), volumeDisabled: disabled('fileVolume'),
+          groupLabel: attr('filePlayer', 'aria-label'),
+          audio: cur ? { volume: cur.volume, paused: cur.paused, currentTime: cur.currentTime, src: cur.src } : null,
+          plays: mock.plays || 0, pauses: mock.pauses || 0,
+          revoked: (mock.revoked || []).slice(), sources: (mock.sources || []).slice(),
+        };
+      })()`);
+      try {
+        await clickSelector("#tabBtnFiles", { requireEnabled: false });
+        await waitFilesRow("p1");
+        const initial = await playerState();
+        expect(initial.title === "No file playing", "idle player title wrong: " + JSON.stringify(initial));
+        expect(initial.pauseDisabled === true && initial.stopDisabled === true && initial.seekDisabled === true,
+          "seek/pause/stop must start disabled: " + JSON.stringify(initial));
+        expect(initial.volumeDisabled === false && initial.volume === "100" && initial.volumeValue === "100 %",
+          "volume must start enabled at 100 %: " + JSON.stringify(initial));
+        expect(initial.cur === "0:00" && initial.total === "0:00", "initial times must be 0:00: " + JSON.stringify(initial));
+        expect(initial.groupLabel === "File playback", "player group aria-label wrong: " + JSON.stringify(initial.groupLabel));
+
+        await clickFileAction("p1", "play");
+        const active = await pollUntil(playerState,
+          (v) => !v.pauseDisabled && !v.stopDisabled && !v.seekDisabled && /2026_01_02_0042\.wav/.test(v.title) && v.plays === 1,
+          5000, "player bar active after Play");
+        expect(active.pauseText === "Pause" && active.stopText === "Stop", "active player buttons wrong: " + JSON.stringify(active));
+        expect(active.audio && Math.abs(active.audio.volume - 1) < 0.001, "default file volume must be 1.0: " + JSON.stringify(active));
+        expect(active.total === "0:12" && active.seekMax === "12.5", "duration display/max wrong: " + JSON.stringify(active));
+
+        const seekApplied = await evalPage(`(() => {
+          const input = document.getElementById('fileSeek');
+          input.focus();
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setter.call(input, '5');
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.blur();
+          return { value: input.value, currentTime: window.__playerMock.current.currentTime };
+        })()`);
+        expect(Math.abs(seekApplied.currentTime - 5) < 0.001, "seek did not set audio.currentTime: " + JSON.stringify(seekApplied));
+        const seeked = await pollUntil(playerState,
+          (v) => v.cur === "0:05" && v.seekAria === "0:05 / 0:12" && v.seekValue === "5",
+          3000, "seek time display");
+        expect(seeked.cur === "0:05", "seek current time label wrong: " + JSON.stringify(seeked));
+
+        const volumeApplied = await evalPage(`(() => {
+          const input = document.getElementById('fileVolume');
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setter.call(input, '40');
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          return { value: input.value, volume: window.__playerMock.current.volume };
+        })()`);
+        expect(volumeApplied.value === "40", "volume slider value wrong: " + JSON.stringify(volumeApplied));
+        expect(Math.abs(volumeApplied.volume - 0.4) < 0.001, "volume did not set audio.volume to 0.4: " + JSON.stringify(volumeApplied));
+        const volState = await playerState();
+        expect(volState.volumeValue === "40 %", "volume output label wrong: " + JSON.stringify(volState));
+
+        await clickSelector("#filePauseBtn", { requireEnabled: true });
+        const paused = await pollUntil(playerState,
+          (v) => v.audio && v.audio.paused === true && v.pauseText === "Resume" && v.pauses === 1,
+          4000, "player paused");
+        expect(paused.title === "2026_01_02_0042.wav" && paused.pauseLabel === "Resume",
+          "paused player state wrong: " + JSON.stringify(paused));
+        expect(Math.abs(paused.audio.currentTime - 5) < 0.001, "pause changed playback position: " + JSON.stringify(paused));
+
+        await clickSelector("#filePauseBtn", { requireEnabled: true });
+        const resumed = await pollUntil(playerState,
+          (v) => v.audio && v.audio.paused === false && v.pauseText === "Pause" && v.pauseLabel === "Pause" && v.plays === 2,
+          4000, "player resumed");
+
+        await clickSelector("#fileStopBtn", { requireEnabled: true });
+        const stopped = await pollUntil(playerState,
+          (v) => v.title === "No file playing" && v.pauseDisabled === true && v.stopDisabled === true
+            && v.seekDisabled === true && v.revoked.length >= 1,
+          4000, "player stopped");
+        expect(stopped.cur === "0:00" && stopped.total === "0:00" && stopped.seekValue === "0",
+          "stopped player times/seek wrong: " + JSON.stringify(stopped));
+        expect(stopped.volume === "40" && stopped.volumeValue === "40 %",
+          "volume must persist after stop: " + JSON.stringify(stopped));
+        expect(stopped.sources.length >= 1 && stopped.revoked.includes(stopped.sources[0]),
+          "blob URL was not revoked on stop: " + JSON.stringify(stopped));
+        expect(stopped.pauses === 2, "stop must pause audio: " + JSON.stringify(stopped));
+
+        await clickFileAction("p1", "play");
+        const replay = await pollUntil(playerState,
+          (v) => v.audio && !v.seekDisabled && v.sources.length === 2 && v.plays === 3,
+          5000, "player replay with retained volume");
+        expect(Math.abs(replay.audio.volume - 0.4) < 0.001,
+          "volume must persist for a new playback: " + JSON.stringify(replay));
+        expect(/^blob:/.test(replay.audio.src || ""), "replay source must be a blob URL: " + JSON.stringify(replay));
+        await clickSelector("#fileStopBtn", { requireEnabled: true });
+        await pollUntil(playerState, (v) => v.title === "No file playing" && v.pauseDisabled === true,
+          4000, "player stop after replay");
+        return { detail: `initial=disabled seek/pause/stop volume=100%; seek=5s; volume=40% (audio.volume=${volumeApplied.volume}); pause/resume=ok; stop=idle+revoked; volume kept across stop/replay` };
+      } finally {
+        await evalPage(`(() => {
+          const stop = document.getElementById('fileStopBtn');
+          if (stop && !stop.disabled) stop.click();
+          if (window.__smokeOrigPlayerFetch) { window.fetch = window.__smokeOrigPlayerFetch; delete window.__smokeOrigPlayerFetch; }
+          if (window.__origPlayerAudioCtor) { window.Audio = window.__origPlayerAudioCtor; delete window.__origPlayerAudioCtor; }
+          if (window.__origPlayerRevoke) { URL.revokeObjectURL = window.__origPlayerRevoke; delete window.__origPlayerRevoke; }
+          delete window.__playerMock;
+          return true;
+        })()`).catch(() => {});
+      }
     });
 
     // ---- German localization ----------------------------------------------------------

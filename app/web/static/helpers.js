@@ -45,6 +45,17 @@
     if (v < 1) return `${Math.round(v * 1000)} ms`;
     return `${v.toFixed(2).replace(".", ",")} s`;
   }
+  function formatMediaTime(seconds) {
+    const value = Number(seconds);
+    if (!Number.isFinite(value) || value <= 0) return "0:00";
+    const total = Math.floor(value);
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    const ss = String(secs).padStart(2, "0");
+    if (hours > 0) return `${hours}:${String(minutes).padStart(2, "0")}:${ss}`;
+    return `${minutes}:${ss}`;
+  }
 
   // Server offsets count Python code points; JS string indices count UTF-16 units (non-BMP = 2).
   function cpToUtf16(text, base, offset) {
@@ -1073,7 +1084,7 @@
   }
 
   return {
-    decodePcmBase64, isTextFile, formatBytes, formatSeconds, highlightRange, nextVoiceForLanguage,
+    decodePcmBase64, isTextFile, formatBytes, formatSeconds, formatMediaTime, highlightRange, nextVoiceForLanguage,
     translateMessage, translateVerifyMessage, nextStateVersion, retryFinish,
     pollDelay, audioPumpAction, audioResponseAction, audioBufferDecision,
     playbackPauseDecision, snapshotPlayerAction, shouldSendFinish,

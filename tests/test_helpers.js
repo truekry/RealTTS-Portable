@@ -8,6 +8,7 @@ const {
   isTextFile,
   formatBytes,
   formatSeconds,
+  formatMediaTime,
   highlightRange,
   nextVoiceForLanguage,
   translateMessage,
@@ -102,6 +103,21 @@ test("formatSeconds formats sub-second and second values", () => {
   assert.equal(formatSeconds(0.25), "250 ms");
   assert.equal(formatSeconds(1), "1,00 s");
   assert.equal(formatSeconds(2.345), "2,35 s");
+});
+
+test("formatMediaTime formats player times and clamps invalid input to 0:00", () => {
+  assert.equal(formatMediaTime(-5), "0:00");
+  assert.equal(formatMediaTime(NaN), "0:00");
+  assert.equal(formatMediaTime("abc"), "0:00");
+  assert.equal(formatMediaTime(null), "0:00");
+  assert.equal(formatMediaTime(undefined), "0:00");
+  assert.equal(formatMediaTime(0), "0:00");
+  assert.equal(formatMediaTime(5), "0:05");
+  assert.equal(formatMediaTime(59.9), "0:59");
+  assert.equal(formatMediaTime(60), "1:00");
+  assert.equal(formatMediaTime(3599), "59:59");
+  assert.equal(formatMediaTime(3600), "1:00:00");
+  assert.equal(formatMediaTime(3725), "1:02:05");
 });
 
 test("isTextFile accepts text MIME types and known extensions", () => {
@@ -1403,12 +1419,56 @@ test("static UI exposes icon transport and files tab without audiobook or playba
   assert.ok(app.includes('"X-App-Token": TOKEN'));
   assert.ok(css.includes(".file-item") && css.includes(".btn.icon-only"));
   assert.equal(css.includes(".mode-toggle"), false, "styles.css still contains .mode-toggle");
+  // Files tab shared player bar (static, before the file list and outside the rows).
+  const filesStart = html.indexOf('id="tab-files"');
+  const fileListIndex = html.indexOf('id="fileList"');
+  const filesPlayerSlice = html.slice(filesStart, fileListIndex);
+  for (const id of ["filePlayer", "filePlayerTitle", "filePauseBtn", "fileStopBtn", "fileSeek",
+    "fileTimeCurrent", "fileTimeTotal", "fileVolume", "fileVolumeValue"]) {
+    assert.ok(filesPlayerSlice.includes(`id="${id}"`), `#tab-files player bar missing ${id}`);
+  }
+  assert.ok(filesPlayerSlice.includes('id="filePlayer"') && /id="filePlayer"[^>]*role="group"/.test(filesPlayerSlice),
+    "file player bar must be a role=group");
+  assert.ok(filesPlayerSlice.includes('data-i18n-aria-label="files.player"'), "file player aria-label key missing");
+  assert.ok(/id="fileSeek"[^>]*data-i18n-aria-label="files\.seek"/.test(filesPlayerSlice), "file seek aria-label key missing");
+  assert.ok(/id="fileSeek"[^>]*type="range"[^>]*min="0"/.test(filesPlayerSlice), "fileSeek must be a range input");
+  assert.ok(/id="fileSeek"[^>]*max="0"[^>]*value="0"[^>]*disabled/.test(filesPlayerSlice), "fileSeek must start disabled at 0");
+  assert.ok(/id="filePauseBtn"[^>]*disabled/.test(filesPlayerSlice), "filePauseBtn must start disabled");
+  assert.ok(/id="fileStopBtn"[^>]*disabled/.test(filesPlayerSlice), "fileStopBtn must start disabled");
+  assert.ok(/id="fileVolume"[^>]*min="0"[^>]*max="100"[^>]*step="5"[^>]*value="100"/.test(filesPlayerSlice),
+    "fileVolume must default to 100 % and start enabled");
+  assert.equal(/id="fileVolume"[^>]*disabled/.test(filesPlayerSlice), false, "fileVolume must start enabled");
+  assert.ok(css.includes(".file-player"), "styles.css missing .file-player styles");
+  for (const key of ["files.player", "files.playerIdle", "files.seek"]) {
+    assert.ok(app.includes(`"${key}"`), `missing i18n key ${key}`);
+  }
+  assert.ok(app.includes('"files.player": "File playback"') && app.includes('"files.player": "Dateiwiedergabe"'),
+    "files.player must be EN File playback / DE Dateiwiedergabe");
+  assert.ok(app.includes('"files.playerIdle": "No file playing"') && app.includes('"files.playerIdle": "Keine Datei wird abgespielt"'),
+    "files.playerIdle must be EN/DE");
+  assert.ok(app.includes('"files.seek": "Playback position"') && app.includes('"files.seek": "Wiedergabeposition"'),
+    "files.seek must be EN/DE");
+  for (const marker of ["filePauseBtn", "fileStopBtn", "fileSeek", "fileVolume", "renderFilePlayer", "seekFilePlayback",
+    "toggleFilePause", "setFileVolume"]) {
+    assert.ok(app.includes(marker), `app.js missing Files player wiring ${marker}`);
+  }
+  const renderFilesStart = app.indexOf("function renderFiles()");
+  const renderFilesBody = app.slice(renderFilesStart, app.indexOf("async function loadFiles()", renderFilesStart));
+  const actionOrder = ['t("files.play")', 't("files.download")', 't("files.delete")']
+    .map((needle) => renderFilesBody.indexOf(needle));
+  assert.ok(actionOrder.every((pos, i) => pos >= 0 && (i === 0 || pos > actionOrder[i - 1])),
+    "file rows must keep Play, Download, Delete order");
+  assert.equal((renderFilesBody.match(/t\("files\.play"\)/g) || []).length, 1,
+    "Play button must only be rendered in the file row");
   // Prepared WAVs already contain speed and pauses; the Files player must not re-scale them.
   assert.equal(app.includes("playbackRate"), false, "app.js must not set playbackRate");
   const playFileBody = app.slice(app.indexOf("async function playFile("), app.indexOf("async function downloadFile("));
   assert.ok(playFileBody.includes("/api/files/audio") || playFileBody.includes("fetchFileBlob"));
   assert.equal(/playbackRate|preservesPitch|pauses_ms|settings\.speed/.test(playFileBody), false,
     "playFile must play the stored WAV without speed/pause re-application");
+  assert.ok(playFileBody.includes("audio.volume") || playFileBody.includes("filePlayer.volume"),
+    "playFile must apply the file player volume");
+  assert.ok(playFileBody.includes("renderFilePlayer"), "playFile must update the player bar");
 });
 
 test("preparedFileName prefers server filename and falls back to safe title or id", () => {
