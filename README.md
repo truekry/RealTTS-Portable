@@ -65,7 +65,7 @@ RealTTS-Portable/
 
 Run with the bundled interpreter from the portable folder: `python_embeded\python.exe tests\test_*.py` (core, web, engines, updater, packaging, playback, chapter store) and `node --test tests\test_helpers.js`. Tests use temporary folders and skip model-dependent checks when weights are absent; optional benchmarks and smoke checks (native runtime, browser smoke, network download) live under `tests/`.
 
-Acceptance for 1.4.1: 548 Python tests, 65 Node tests, 26/26 headless Chrome scenarios, the offline upgrade check and the package build passed. Native GPU/model runs, loopback audio measurements and human listening checks remain open; see [`tests/VALIDATION.md`](tests/VALIDATION.md).
+Acceptance for 1.4.1: 548 Python tests, 65 Node tests, 26/26 headless Chrome scenarios, the offline upgrade check and the package build passed. Native GPU/model runs, loopback audio measurements and human listening checks remain open.
 
 ## Licensing, sources and third-party components
 
