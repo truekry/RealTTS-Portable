@@ -39,7 +39,7 @@ def _repair_flag(data: dict) -> bool:
 # Routes that receive the raw X-Chapter-Session header value as an extra argument.
 _OWNER_ROUTES = {
     "/api/speak", "/api/prepare", "/api/replay", "/api/stop",
-    "/api/audio/finished", "/api/feedback", "/api/chapter-compatible",
+    "/api/audio/finished", "/api/chapter-compatible",
     "/api/cancel-chapter", "/api/delete-chapter",
 }
 
@@ -52,11 +52,7 @@ def _exception_type(exc: BaseException) -> str:
 _POST_ROUTES = {
     "/api/speak": lambda s, d, o: s.speak(
         d.get("text"), d.get("voice_id"), d.get("instruct"), d.get("speed"), d.get("volume"),
-        d.get("mode"), d.get("pauses_ms"), d.get("generation"), d.get("request_id"), o,
-    ),
-    "/api/feedback": lambda s, d, o: s.feedback(
-        d.get("utterance_id"), d.get("report_seq"), d.get("lead"), d.get("pending"),
-        d.get("last_seq"), d.get("suspended"), d.get("gaps"), o,
+        d.get("pauses_ms"), d.get("generation"), d.get("request_id"), o,
     ),
     "/api/prepare": lambda s, d, o: s.prepare(
         o, d.get("text"), d.get("voice_id"), d.get("instruct"), d.get("speed"), d.get("volume"),

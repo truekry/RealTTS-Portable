@@ -21,7 +21,7 @@ from contextlib import nullcontext
 from types import MappingProxyType
 
 from engines.registry import create_engine
-from . import chapter_store, pacing, performance, prepared_files, pronunciation, segmentation
+from . import chapter_store, performance, prepared_files, pronunciation, segmentation
 from . import generation as generation_options
 from .audio import OUTPUT_RATE, ChunkProcessor
 from .paths import LOGS_DIR, METRICS_FILE, ROOT
@@ -475,12 +475,6 @@ class PlaybackController:
         self._shutdown_event = threading.Event()
         self._serial_lock = threading.Lock()
         self._latest_serial = 0
-        self._session_lock = threading.Lock()
-        self._session_uid: str | None = None
-        self._session_serial: int | None = None
-        self._pacer = None
-        self._last_report_seq = -1
-        self._pacer_lock = threading.RLock()
         self._thread = threading.Thread(target=self._run, name="tts-worker", daemon=True)
         self._thread.start()
 
@@ -607,10 +601,7 @@ class PlaybackController:
             self._discard_pending_command(command)
 
     def speak(self, model_id: str, text: str, voice_id: str, speed: float, instruct: str = "",
-              utterance_id: str | None = None, *, mode: str = "live", pauses_ms=None,
-              generation=None) -> str:
-        if not isinstance(mode, str) or mode not in ("live", "balanced"):
-            raise ValueError("Unbekannter Wiedergabemodus.")
+              utterance_id: str | None = None, *, pauses_ms=None, generation=None) -> str:
         pauses = _validate_pauses(pauses_ms)
         model = self._models.get(model_id)
         if model is None:
@@ -625,7 +616,6 @@ class PlaybackController:
         if not math.isfinite(speed_value):
             raise ValueError("Ungültige Geschwindigkeit.")
         utterance_id = str(utterance_id or f"u{int(time.time() * 1000)}")
-        pacer = self._make_pacer() if mode == "balanced" else None
         dictionary, pronunciation_seconds = _snapshot_dictionary()
         with self._submit_lock:
             if not self._commands.would_fit_replacing(_PLAYBACK_KINDS):
@@ -636,8 +626,8 @@ class PlaybackController:
             job = {
                 "model_id": model_id, "text": text, "voice_id": voice_id,
                 "speed": speed_value, "instruct": str(instruct or ""), "utterance_id": utterance_id,
-                "mode": mode, "pauses_ms": pauses, "generation": validated_generation,
-                "pacer": pacer, "serial": serial, "dictionary": dictionary,
+                "pauses_ms": pauses, "generation": validated_generation,
+                "serial": serial, "dictionary": dictionary,
                 "pronunciation_seconds": pronunciation_seconds, "cancel": cancel,
                 "queued_at": time.perf_counter(),
             }
@@ -652,33 +642,7 @@ class PlaybackController:
                 self._pending_utterance = utterance_id
             if previous_feed is not None:
                 previous_feed.cancel()
-            self._begin_session(utterance_id, serial, pacer)
         return utterance_id
-
-    def _make_pacer(self):
-        try:
-            return pacing.Pacer()
-        except Exception as exc:  # noqa: BLE001 - pacing is experimental; playback keeps working
-            _log_error("pacer", exc, level=logging.DEBUG)
-            return None
-
-    def _begin_session(self, utterance_id: str, serial: int, pacer) -> None:
-        with self._session_lock:
-            self._session_uid = utterance_id
-            self._session_serial = serial
-            self._pacer = pacer
-            self._last_report_seq = -1
-
-    def _end_session(self, job: dict) -> None:
-        serial = job.get("serial")
-        if serial is None:
-            return
-        with self._session_lock:
-            if self._session_serial == serial:
-                self._session_uid = None
-                self._session_serial = None
-                self._pacer = None
-                self._last_report_seq = -1
 
     # -- chapter preparation and replay ---------------------------------------------
     def prepare(self, owner, origin, model_id, text, voice_id, instruct="", generation=None,
@@ -828,7 +792,6 @@ class PlaybackController:
                     self._pending_utterance = utterance_id
                 if previous_feed is not None:
                     previous_feed.cancel()
-                self._begin_session(utterance_id, serial, None)
         except Exception:
             if not queued:
                 try:
@@ -837,41 +800,6 @@ class PlaybackController:
                     _log_error("replay-handle-close", close_exc, level=logging.DEBUG)
             raise
         return utterance_id
-
-    def feedback(self, utterance_id, report_seq, lead, pending, last_seq, suspended, gaps) -> bool:
-        if not isinstance(utterance_id, str) or not utterance_id.strip():
-            raise ValueError("utterance_id muss eine Zeichenkette sein.")
-        if isinstance(report_seq, bool) or not isinstance(report_seq, int) or report_seq < 0:
-            raise ValueError("Ungültige Berichtsfolge.")
-        for name, value in (("lead", lead), ("pending", pending), ("gaps", gaps)):
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError(f"Ungültiger Wert für {name}.")
-            if not math.isfinite(float(value)) or float(value) < 0:
-                raise ValueError(f"Ungültiger Wert für {name}.")
-        if isinstance(last_seq, bool) or not isinstance(last_seq, int) or last_seq < 0:
-            raise ValueError("Ungültiger Wert für last_seq.")
-        if not isinstance(suspended, bool):
-            raise ValueError("Ungültiger Wert für suspended.")
-        with self._session_lock:
-            if self._session_uid != utterance_id:
-                return False
-            if report_seq <= self._last_report_seq:
-                return False
-            pacer = self._pacer
-            if pacer is None:
-                self._last_report_seq = report_seq
-                return True
-            try:
-                with self._pacer_lock:
-                    accepted = bool(pacer.feedback(
-                        report_seq, float(lead), float(pending), last_seq, suspended, float(gaps)
-                    ))
-            except Exception as exc:  # noqa: BLE001 - feedback must never break browser scheduling
-                _log_error("pacing-feedback", exc, level=logging.DEBUG)
-                return False
-            if accepted:
-                self._last_report_seq = report_seq
-            return accepted
 
     def preload(self, model_id: str) -> None:
         # A stale Stop flag from an earlier job must not block a fresh activation; each
@@ -926,11 +854,6 @@ class PlaybackController:
             self._next_serial()
             self._cancel_live()
             self._cancel.set()
-            with self._session_lock:
-                self._session_uid = None
-                self._session_serial = None
-                self._pacer = None
-                self._last_report_seq = -1
             with self._cond:
                 was_paused = self._pause_flag
                 if was_paused:
@@ -956,14 +879,6 @@ class PlaybackController:
             self._speed = value
         if abs(previous - value) < 1e-9:
             return
-        with self._session_lock:
-            pacer = self._pacer
-        if pacer is not None:
-            try:
-                with self._pacer_lock:
-                    pacer.reset()
-            except Exception as exc:  # noqa: BLE001 - pacing must not break playback
-                _log_error("pacing-reset", exc, level=logging.DEBUG)
         with self._cond:
             self._cond.notify_all()
 
@@ -1010,11 +925,6 @@ class PlaybackController:
             for job in jobs:
                 job["cancel"].set()
             self._cancel_live()
-            with self._session_lock:
-                self._session_uid = None
-                self._session_serial = None
-                self._pacer = None
-                self._last_report_seq = -1
             self._cancel.set()
             with self._cond:
                 was_paused = self._pause_flag
@@ -1114,7 +1024,6 @@ class PlaybackController:
                     _log_error("playback", exc)
                     self._recover_worker_failure(job, exc)
                 finally:
-                    self._end_session(job)
                     self._forget_cancel(job.get("cancel"))
             elif kind == "replay":
                 job = command[1]
@@ -1125,7 +1034,6 @@ class PlaybackController:
                     _log_error("replay", exc)
                     self._recover_worker_failure(job, exc)
                 finally:
-                    self._end_session(job)
                     self._forget_cancel(job.get("cancel"))
             elif kind == "prepare":
                 job = command[1]
@@ -1291,7 +1199,7 @@ class PlaybackController:
         self.callbacks.on_status("Wiedergabe gestoppt.")
         self._emit_state("idle")
 
-    # -- pause, pacing and audio helpers ---------------------------------------------
+    # -- pause and audio helpers -----------------------------------------------------
     def _job_aborted(self, feed: AudioFeed, job: dict) -> bool:
         return (self._job_cancelled(job) or self._is_superseded(job)
                 or feed.cancelled or bool(feed.error))
@@ -1344,53 +1252,6 @@ class PlaybackController:
                 return False, waited
             remaining -= size
         return True, waited
-
-    def _pacer_should_wait(self, pacer, feed: AudioFeed, capacity_seconds: float, waiting: bool) -> bool:
-        if pacer is None:
-            return False
-        try:
-            with self._pacer_lock:
-                return bool(pacer.should_wait(
-                    feed.buffered_seconds(), capacity_seconds, waiting=waiting
-                ))
-        except Exception as exc:  # noqa: BLE001 - pacing must never break playback
-            _log_error("pacing-decision", exc, level=logging.DEBUG)
-            return False
-
-    def _wait_for_pacing(self, pacer, feed: AudioFeed, capacity_seconds: float, job: dict):
-        """Cancellable pre-request wait for Balanced playback; returns (proceed, waited)."""
-        started = time.perf_counter()
-        if pacer is None or not self._pacer_should_wait(pacer, feed, capacity_seconds, False):
-            return True, 0.0
-        while True:
-            if self._job_aborted(feed, job):
-                return False, time.perf_counter() - started
-            if not self._wait_while_paused(feed, job):
-                return False, time.perf_counter() - started
-            if self._job_aborted(feed, job):
-                return False, time.perf_counter() - started
-            if not self._pacer_should_wait(pacer, feed, capacity_seconds, True):
-                return True, time.perf_counter() - started
-            with self._cond:
-                if (self._job_cancelled(job) or self._is_superseded(job)
-                        or feed.cancelled or feed.error):
-                    return False, time.perf_counter() - started
-                self._cond.wait(0.25)
-
-    def _pacer_observe(self, pacer, active_seconds: float, speech_seconds: float,
-                       first_output_seconds: float, stall_seconds: float) -> None:
-        if pacer is None:
-            return
-        try:
-            with self._pacer_lock:
-                pacer.observe(
-                    max(0.0, float(active_seconds)),
-                    max(0.0, float(speech_seconds)),
-                    max(0.0, float(first_output_seconds)),
-                    max(0.0, float(stall_seconds)),
-                )
-        except Exception as exc:  # noqa: BLE001 - pacing must never break playback
-            _log_error("pacing-observe", exc, level=logging.DEBUG)
 
     def _stream_call(self, adapter, spoken_text: str, voice, cancel, instruct: str, generation):
         stream_kwargs = {"generation": generation} if generation else {}
@@ -1478,7 +1339,6 @@ class PlaybackController:
         speed = float(job["speed"])
         instruct = str(job.get("instruct", ""))
         utterance_id = str(job["utterance_id"])
-        mode = str(job.get("mode", "live"))
         queue_wait = _queue_wait_seconds(job)
         _record("playback.queue", utterance_id, seconds=queue_wait)
         pauses = job.get("pauses_ms")
@@ -1490,9 +1350,6 @@ class PlaybackController:
         else:
             pronunciation_seconds = float(job.get("pronunciation_seconds", 0.0))
         generation = job.get("generation")
-        pacer = job.get("pacer")
-        if mode == "balanced" and pacer is None:
-            pacer = self._make_pacer()
         self.set_speed(speed)
         model_config = self._models.get(model_id, {})
         buffer_seconds = float(model_config.get("playback_buffer_seconds", self.MAX_BUFFER_SECONDS))
@@ -1577,7 +1434,6 @@ class PlaybackController:
             "total_seconds": None,
             "cancelled": False,
             "playback": "browser",
-            "mode": mode,
         }
         processor = ChunkProcessor(self.current_speed())
         error: str | None = None
@@ -1593,11 +1449,7 @@ class PlaybackController:
                 if not self._wait_while_paused(feed, job):
                     aborted = True
                     break
-                proceed, pacing_wait = self._wait_for_pacing(pacer, feed, buffer_seconds, job)
-                if not proceed:
-                    aborted = True
-                    break
-                if not self._wait_while_paused(feed, job) or self._job_aborted(feed, job):
+                if self._job_aborted(feed, job):
                     aborted = True
                     break
                 last_meta = {"index": seg_index, "start": seg_start, "end": seg_end, "text": segment}
@@ -1691,7 +1543,6 @@ class PlaybackController:
                     first_output_seconds=first_output if first_output is not None else -1.0,
                     feed_wait_seconds=feed_wait,
                     pause_wait_seconds=segment_paused,
-                    pacing_wait_seconds=pacing_wait,
                     stall_seconds=inter_chunk_stall,
                     speech_seconds=segment_speech,
                     cancelled=1 if aborted else 0,
@@ -1699,11 +1550,6 @@ class PlaybackController:
                 self._prune_pause_intervals(segment_ended)
                 if aborted:
                     break
-                if segment_speech > 0:
-                    self._pacer_observe(
-                        pacer, active_seconds, segment_speech,
-                        first_output if first_output is not None else 0.0, inter_chunk_stall,
-                    )
                 if seg_index + 1 < len(segments):
                     boundary = ""
                     if pause_active:

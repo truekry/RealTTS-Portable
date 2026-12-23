@@ -66,46 +66,6 @@ class FakePerformance:
         return [(name, fields) for name, fields in self.records if name.startswith(prefix)]
 
 
-class FakePacer:
-    def __init__(self, state: dict) -> None:
-        self.state = state
-        self.should_calls: list[tuple[float, float, bool]] = []
-        self.feedback_calls: list[tuple] = []
-        self.observe_calls: list[tuple] = []
-        self.resets = 0
-
-    def should_wait(self, feed_seconds, capacity_seconds, waiting=False) -> bool:
-        self.should_calls.append((feed_seconds, capacity_seconds, waiting))
-        if "on_should_wait" in self.state:
-            self.state["on_should_wait"]()
-        func = self.state.get("should_wait")
-        return bool(func(self, feed_seconds, capacity_seconds, waiting)) if func else False
-
-    def feedback(self, report_seq, lead, pending, last_seq, suspended, gaps) -> bool:
-        self.feedback_calls.append((report_seq, lead, pending, last_seq, suspended, gaps))
-        func = self.state.get("on_feedback")
-        if func:
-            return bool(func(report_seq, lead, pending, last_seq, suspended, gaps))
-        return True
-
-    def observe(self, active_seconds, speech_seconds, first_output_seconds, stall_seconds) -> None:
-        self.observe_calls.append((active_seconds, speech_seconds, first_output_seconds, stall_seconds))
-
-    def reset(self) -> None:
-        self.resets += 1
-
-
-class FakePacingModule:
-    def __init__(self) -> None:
-        self.state: dict = {}
-        self.created: list[FakePacer] = []
-
-    def Pacer(self) -> FakePacer:
-        pacer = FakePacer(self.state)
-        self.created.append(pacer)
-        return pacer
-
-
 class FakeHandle:
     def __init__(self, store: "FakeChapterStore", chapter: dict, segment_index: int) -> None:
         self.store = store
@@ -523,7 +483,6 @@ class PlaybackFeatureTests(unittest.TestCase):
         root = Path(self._tmp.name)
         self.events: dict = {}
         self.performance = FakePerformance()
-        self.pacing = FakePacingModule()
         self.store = FakeChapterStore()
         self.identity_calls: list[tuple] = []
         fake_store_module = SimpleNamespace(
@@ -539,7 +498,6 @@ class PlaybackFeatureTests(unittest.TestCase):
             mock.patch.object(playback, "METRICS_FILE", root / "metrics.jsonl"),
             mock.patch("core.paths.CACHE_DIR", root / "cache"),
             mock.patch.object(playback, "performance", self.performance),
-            mock.patch.object(playback, "pacing", self.pacing),
             self._chapter_patch,
             mock.patch.object(playback.pronunciation, "list_entries", return_value=[]),
         ]
@@ -627,7 +585,7 @@ class PlaybackFeatureTests(unittest.TestCase):
     def _speech_chunks(chunks: list[dict]) -> list[dict]:
         return [c for c in chunks if c.get("meta") != {"silence": True}]
 
-    # -- validation / modes ----------------------------------------------------------
+    # -- validation ------------------------------------------------------------------
     def test_invalid_inputs_raise_value_error_before_queueing(self) -> None:
         controller = self._controller()
         bad_pauses = [
@@ -647,8 +605,6 @@ class PlaybackFeatureTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     controller.speak("fake", "Hallo.", "fake:de", 1.0, generation=generation)
         with self.assertRaises(ValueError):
-            controller.speak("fake", "Hallo.", "fake:de", 1.0, mode="turbo")
-        with self.assertRaises(ValueError):
             controller.speak("fake", "Hallo.", "fake:de", float("inf"))
         self.assertEqual(self.factory.instances, [], "invalid requests must not reach the engine")
         with self.assertRaises(ValueError):
@@ -663,12 +619,6 @@ class PlaybackFeatureTests(unittest.TestCase):
             controller.prepare("owner", {}, "fake", "Hallo.", "fake:de", pauses_ms={"sentence": -1})
         with self.assertRaises(ValueError):
             controller.replay("owner", "missing", 0, 1.0, None, "u1")
-        with self.assertRaises(ValueError):
-            controller.feedback("u1", -1, 0.0, 0.0, 0, False, 0)
-        with self.assertRaises(ValueError):
-            controller.feedback("u1", 0, float("nan"), 0.0, 0, False, 0)
-        with self.assertRaises(ValueError):
-            controller.feedback("u1", 0, 0.0, 0.0, 0, 1, 0)
 
     # -- live playback: pauses, diagnostics, original zero-pause path -----------------
     def test_zero_pauses_use_original_processing_path(self) -> None:
@@ -686,7 +636,6 @@ class PlaybackFeatureTests(unittest.TestCase):
         expected = b"".join(pcm for call in engine.calls for pcm, _rate in call["yielded"])
         self.assertEqual(b"".join(c["pcm"] for c in chunks), expected)
         metrics = self.events["metrics"][-1]
-        self.assertEqual(metrics["mode"], "live")
         self.assertEqual(metrics["silence_seconds"], 0.0)
         self.assertAlmostEqual(metrics["speech_seconds"], metrics["audio_seconds"], places=3)
         segment_events = self.performance.events("playback.segment")
@@ -806,103 +755,6 @@ class PlaybackFeatureTests(unittest.TestCase):
         self._drain(controller, uid3)
         self._wait_done(controller)
         self.assertFalse(engine.calls[2]["has_generation"])
-
-    # -- pacing + feedback -----------------------------------------------------------
-    def test_balanced_pacing_wait_is_cancelled_by_stop(self) -> None:
-        controller = self._controller()
-        self.pacing.state["should_wait"] = lambda *_args: True
-        uid = controller.speak("fake", "Hallo Welt.", "fake:de", 1.0, mode="balanced")
-        self._wait_for(lambda: self.pacing.created and self.pacing.created[-1].should_calls, 3.0, "pacer wait")
-        self.assertEqual(self._engine().calls, [])
-        started = time.monotonic()
-        controller.stop()
-        self._wait_done(controller, timeout=2.0)
-        self.assertLess(time.monotonic() - started, 1.5)
-        self.assertEqual(self._engine().calls, [])
-        self.assertTrue(self.events["metrics"][-1]["cancelled"])
-
-    def test_balanced_pacing_releases_observes_and_resets_on_speed_change(self) -> None:
-        controller = self._controller()
-        self.factory.config.update(chunk_frames=2400, chunks_per_call=2, base_fill=0x0077,
-                                   chunk_delay=0.04)
-        release = threading.Event()
-        self.pacing.state["should_wait"] = lambda _p, _f, _c, waiting: not release.is_set()
-        uid = controller.speak("fake", "Hallo Welt.", "fake:de", 1.0, mode="balanced")
-        pacer = self.pacing.created[-1]
-        self._wait_for(lambda: len(pacer.should_calls) >= 1, 3.0, "pacing wait entered")
-        self.assertFalse(pacer.should_calls[0][2])
-        controller.set_speed(1.25)
-        self.assertEqual(pacer.resets, 1)
-        controller.set_speed(1.25)
-        self.assertEqual(pacer.resets, 1)
-        release.set()
-        chunks = self._drain(controller, uid)
-        self._wait_done(controller)
-        self.assertGreaterEqual(len(self._speech_chunks(chunks)), 1)
-        self.assertGreater(self.events["metrics"][-1]["speech_seconds"], 0.05)
-        self.assertTrue(len(pacer.should_calls) >= 2)
-        self.assertTrue(pacer.should_calls[0][0] == 0.0)
-        self.assertEqual(pacer.should_calls[0][1], 5.0)
-        self.assertEqual(len(pacer.observe_calls), 1)
-        active, speech, first_output, stall = pacer.observe_calls[0]
-        self.assertGreaterEqual(active, 0.0)
-        self.assertGreater(speech, 0.0)
-        self.assertGreaterEqual(first_output, 0.0)
-        self.assertGreaterEqual(stall, 0.02)  # inter-chunk production wait, not feed wait
-
-    def test_feedback_accepts_ordered_reports_rejects_stale_and_out_of_order(self) -> None:
-        controller = self._controller()
-        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x0088)
-        gate = threading.Event()
-        self.factory.config["load_gate"] = gate
-        uid = controller.speak("fake", "Hallo Welt.", "fake:de", 1.0, mode="balanced")
-        pacer = self.pacing.created[-1]
-        self.assertTrue(controller.feedback(uid, 0, 0.5, 0.2, 10, False, 0))
-        self.assertEqual(pacer.feedback_calls, [(0, 0.5, 0.2, 10, False, 0.0)])
-        self.assertFalse(controller.feedback(uid, 0, 0.5, 0.2, 11, False, 0))  # duplicate/out-of-order
-        self.assertFalse(controller.feedback("other", 1, 0.5, 0.2, 12, False, 0))  # stale utterance
-        self.assertEqual(len(pacer.feedback_calls), 1)
-        self.assertTrue(controller.feedback(uid, 1, 0.4, 0.1, 14, True, 1))
-        self.assertEqual(pacer.feedback_calls[-1], (1, 0.4, 0.1, 14, True, 1.0))
-        self.assertTrue(controller.feedback(uid, 2, 0.3, 0.0, 16, False, 1))
-        gate.set()
-        self._drain(controller, uid)
-        self._wait_done(controller)
-        self.assertFalse(controller.feedback(uid, 3, 0.0, 0.0, 16, False, 0))  # session ended
-
-    def test_balanced_with_real_pacer_keeps_experimental_waits_locked(self) -> None:
-        from core import pacing as real_pacing
-
-        controller = self._controller()
-        self.factory.config.update(chunk_frames=1200, chunks_per_call=1, base_fill=0x009A)
-        gate = threading.Event()
-        self.factory.config["load_gate"] = gate
-        with mock.patch.object(playback, "pacing", real_pacing):
-            uid = controller.speak("fake", "Hallo Welt.", "fake:de", 1.0, mode="balanced")
-            pacer = controller._pacer
-            self.assertIsNotNone(pacer)
-            self.assertFalse(pacer.snapshot()["experimental"])
-            self.assertTrue(controller.feedback(uid, 0, 0.1, 0.0, 1, False, 0))
-            gate.set()
-            chunks = self._drain(controller, uid)
-            self._wait_done(controller)
-        self.assertGreaterEqual(len(self._speech_chunks(chunks)), 1)
-        self.assertIsNone(controller._pacer)
-
-    def test_feedback_rejected_by_pacer_does_not_advance_sequence(self) -> None:
-        controller = self._controller()
-        self.pacing.state["should_wait"] = lambda *_args: False
-        self.pacing.state["on_feedback"] = lambda *_args: False
-        self.factory.config.update(chunk_frames=480, chunks_per_call=1, base_fill=0x0089)
-        gate = threading.Event()
-        self.factory.config["load_gate"] = gate
-        uid = controller.speak("fake", "Hallo Welt.", "fake:de", 1.0, mode="balanced")
-        self.assertFalse(controller.feedback(uid, 5, 0.1, 0.0, 1, False, 0))
-        self.pacing.state["on_feedback"] = lambda *_args: True
-        self.assertTrue(controller.feedback(uid, 5, 0.1, 0.0, 1, False, 0))
-        gate.set()
-        self._drain(controller, uid)
-        self._wait_done(controller)
 
     # -- chapter preparation + replay -------------------------------------------------
     def test_prepare_stores_raw_chunks_and_replay_reuses_without_generation(self) -> None:

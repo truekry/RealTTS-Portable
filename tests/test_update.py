@@ -324,7 +324,7 @@ class UpdaterTests(unittest.TestCase):
     def test_plan_and_apply_new_modules_and_static_files(self) -> None:
         new_paths = [
             "app/core/chapter_store.py",
-            "app/core/pacing.py",
+            "app/core/prepared_files.py",
             "app/core/performance.py",
             "app/core/generation.py",
             "app/web/static/app.js",
@@ -360,7 +360,7 @@ class UpdaterTests(unittest.TestCase):
             "config/access_token.txt",
             "python_embeded/python.exe",
             ".realtts-commit",
-            "app/core/__pycache__/pacing.cpython-312.pyc",
+            "app/core/__pycache__/prepared_files.cpython-312.pyc",
             "tests/.pytest_cache/state",
             "app/core/tmp.part",
         ]

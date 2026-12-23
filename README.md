@@ -1,6 +1,6 @@
 # RealTTS Portable
 
-**Version 1.4.1** · Portable Windows x64 text-to-speech app with a browser UI, embedded Python runtime and client-side audio playback. Source: <https://github.com/truekry/RealTTS-Portable> · MIT License for the original source (see [`LICENSE`](LICENSE)).
+**Version 1.4.2** · Portable Windows x64 text-to-speech app with a browser UI, embedded Python runtime and client-side audio playback. Source: <https://github.com/truekry/RealTTS-Portable> · MIT License for the original source (see [`LICENSE`](LICENSE)).
 
 RealTTS Portable runs offline after models are downloaded, needs no account, and sends no telemetry. Audio is played in the browser of the client PC that has the UI open (Web Audio API), so the server needs no audio output device. The bundled runtime under `python_embeded/` means no system Python installation is required.
 
@@ -13,7 +13,6 @@ RealTTS Portable runs offline after models are downloaded, needs no account, and
   - **Pronunciation Dictionary** – server-side word/phrase replacements with optional case sensitivity, per-entry audio test, deletion and JSON export/import.
   - **Files** – persistent prepared WAV files under `cache/prepared_files` with preview, duration, size and date; **Play** plays the stored WAV unchanged, **Download**, **Delete** with confirmation.
   - **Settings** – interface language, playback pre-buffer switch and size, reading pauses for sentence/line/paragraph, and **Advanced voice settings** at the bottom of the tab (integer Seed or empty for a random seed per generation), shown only when the loaded model supports seeds (OmniVoice, Qwen).
-- **Playback modes** – **Live** (default on-demand synthesis) or **Balanced** (experimental); switching never happens silently.
 - **Render** – synthesizes the whole text from the start paragraph by paragraph and bakes speaking speed (WSOLA) and reading pauses into a persistent WAV named `YYYY_MM_DD_<first 4 seed digits>.wav` (e.g. `2026_12_22_1234.wav`); stored files are replayed unchanged.
 - **Engines and models** – OmniVoice (24 kHz; OmniVoice Fast runtime under `bin/omnivoice/runtime/` with shared runtime DLLs under `bin/omnivoice/shared/`; CUDA with Vulkan fallback, CPU only when explicitly selected, no automatic CPU fallback), Qwen3-TTS (CUDA 12 runtime under `bin/qwen/runtime/`), Piper (CPU backup). Model weights are not bundled; they are downloaded from pinned Hugging Face URLs and verified by SHA-256.
 - **Bundled native runtimes** – OmniVoice Fast (`bin/omnivoice/runtime/` with shared DLLs in `bin/omnivoice/shared/`) and the Qwen CUDA runtime (`bin/qwen/runtime/`) are the fixed defaults and need no environment switch; both are verified against pinned SHA-256 hashes and fail closed on missing, extra or tampered files. The OmniVoice CUDA plugin `bin/omnivoice/cuda/ggml-cuda.dll` is separately verified.
@@ -44,7 +43,7 @@ Requirements: Windows 10/11 x64 and a modern browser with Web Audio API. OmniVoi
 - `config/settings.json` – runtime settings (volume, speed, selections); unreadable files are backed up as `config/settings.json.corrupt-<timestamp>` before replacement.
 - `voices/` – uploaded reference voices, saved voice profiles and `pronunciation.json`; `models/` – downloaded weights and `.part` files for resumable downloads.
 - `logs/` and `cache/` – runtime logs and caches, single-instance lock `cache/realtts.lock`, persistent prepared files under `cache/prepared_files`; temporary session chapters under `cache/chapter_store/session-*` are removed on shutdown or at the next start.
-- `.realtts-commit` – commit marker of the last installed update; browser `localStorage` – UI preferences (language, theme, playback mode, pauses, buffer, access token in server mode).
+- `.realtts-commit` – commit marker of the last installed update; browser `localStorage` – UI preferences (language, theme, pauses, buffer, access token in server mode).
 
 ## Repository layout
 
@@ -64,7 +63,7 @@ RealTTS-Portable/
 
 ## Tests and acceptance
 
-Run with the bundled interpreter from the portable folder: `python_embeded\python.exe tests\test_*.py` (core, web, engines, updater, packaging, playback, pacing, chapter store) and `node --test tests\test_helpers.js`. Tests use temporary folders and skip model-dependent checks when weights are absent; optional benchmarks and smoke checks (native runtime, browser smoke, network download) live under `tests/`.
+Run with the bundled interpreter from the portable folder: `python_embeded\python.exe tests\test_*.py` (core, web, engines, updater, packaging, playback, chapter store) and `node --test tests\test_helpers.js`. Tests use temporary folders and skip model-dependent checks when weights are absent; optional benchmarks and smoke checks (native runtime, browser smoke, network download) live under `tests/`.
 
 Acceptance for 1.4.1: 548 Python tests, 65 Node tests, 26/26 headless Chrome scenarios, the offline upgrade check and the package build passed. Native GPU/model runs, loopback audio measurements and human listening checks remain open; see [`tests/VALIDATION.md`](tests/VALIDATION.md).
 

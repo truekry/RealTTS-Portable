@@ -684,13 +684,6 @@ class AppService:
         except ValueError as exc:
             raise ApiError(str(exc) or "Ungültige Pauseneinstellungen.") from exc
 
-    @classmethod
-    def _speak_options(cls, mode, pauses_ms) -> tuple[str, object]:
-        mode_value = "live" if mode is None else mode
-        if not isinstance(mode_value, str) or mode_value not in ("live", "balanced"):
-            raise ApiError("Ungültiger Wiedergabemodus (live oder balanced erwartet).")
-        return mode_value, cls._pauses_option(pauses_ms)
-
     @staticmethod
     def _generation_options(model: dict, value):
         try:
@@ -759,12 +752,12 @@ class AppService:
         self.error_message = ""
         return model_id, chosen, effective_instruct, resolved_generation
 
-    def speak(self, text, voice_id=None, instruct=None, speed=None, volume=None, mode=None,
+    def speak(self, text, voice_id=None, instruct=None, speed=None, volume=None,
               pauses_ms=None, generation=None, request_id=None, owner=None) -> dict:
         text = str(text or "").strip()
         if not text:
             raise ApiError("Bitte zuerst einen Text zum Vorlesen eingeben.")
-        mode_value, pauses = self._speak_options(mode, pauses_ms)
+        pauses = self._pauses_option(pauses_ms)
         request_id = _optional_request_id(request_id)
         if request_id is not None:
             owner = _require_owner(owner)
@@ -785,7 +778,7 @@ class AppService:
                 self.playback.speak(
                     model_id, text, chosen.id, float(self.settings.get("speed")),
                     effective_instruct, utterance_id,
-                    mode=mode_value, pauses_ms=pauses, generation=resolved_generation,
+                    pauses_ms=pauses, generation=resolved_generation,
                 )
             except ValueError as exc:
                 self._release_job_locked(job)
@@ -1065,33 +1058,6 @@ class AppService:
             effective = str(effective or utterance_id)
             self._remember_replay_utterance(effective, owner)
             return {"ok": True, "utterance_id": effective}
-
-    def feedback(self, utterance_id, report_seq, lead, pending, last_seq, suspended, gaps,
-                 owner=None) -> dict:
-        utterance_id = str(utterance_id or "").strip()
-        if not utterance_id:
-            raise ApiError("utterance_id fehlt.")
-        self._check_replay_access(utterance_id, owner)
-        if isinstance(report_seq, bool) or not isinstance(report_seq, int) or report_seq < 0:
-            raise ApiError("Ungültiger report_seq.")
-        if isinstance(last_seq, bool) or not isinstance(last_seq, int) or last_seq < 0:
-            raise ApiError("Ungültiger last_seq.")
-        if isinstance(gaps, bool) or not isinstance(gaps, int) or gaps < 0:
-            raise ApiError("Ungültiger gaps-Wert.")
-        for name, value in (("lead", lead), ("pending", pending)):
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ApiError(f"Ungültiger {name}-Wert.")
-            if not math.isfinite(float(value)) or float(value) < 0:
-                raise ApiError(f"Ungültiger {name}-Wert.")
-        if not isinstance(suspended, bool):
-            raise ApiError("Ungültiger suspended-Wert.")
-        try:
-            accepted = self.playback.feedback(
-                utterance_id, report_seq, float(lead), float(pending), last_seq, suspended, gaps,
-            )
-        except ValueError as exc:
-            raise ApiError(str(exc) or "Ungültiger Feedback-Bericht.") from exc
-        return {"accepted": bool(accepted)}
 
     def pause_playback(self) -> dict:
         with self._lock:

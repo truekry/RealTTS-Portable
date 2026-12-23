@@ -925,7 +925,7 @@ def _run_controller_utterance(controller, probe: Probe, model_id: str, voice_id:
     server_before_lines = server_tracker.read_new() if server_tracker is not None else []
     try:
         controller.speak(model_id, text, voice_id, SPEED, instruct="", utterance_id=uid,
-                         mode="live", pauses_ms=None)
+                         pauses_ms=None)
         while not probe.feed_ready.wait(0.05):
             monitor.raise_if_stop()
             if time.monotonic() >= deadline:
@@ -1080,7 +1080,7 @@ def _run_controller_abort(controller, probe: Probe, model_id: str, voice_id: str
     stop_called = False
     try:
         controller.speak(model_id, text, voice_id, SPEED, instruct="", utterance_id=uid,
-                         mode="live", pauses_ms=None)
+                         pauses_ms=None)
         if engine == "qwen":
             while True:
                 monitor.raise_if_stop()
@@ -1265,7 +1265,7 @@ def _summarize_warm(warm: list[dict], engine: str) -> dict:
 
 def _summarize_controller_events(warm: list[dict]) -> dict:
     keys = ("adapter_seconds", "process_seconds", "first_output_seconds", "feed_wait_seconds",
-            "pause_wait_seconds", "pacing_wait_seconds", "stall_seconds", "speech_seconds", "active_seconds")
+            "pause_wait_seconds", "stall_seconds", "speech_seconds", "active_seconds")
     collected = {key: [] for key in keys}
     for item in warm:
         for ev in item.get("perf_events") or []:

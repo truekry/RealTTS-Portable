@@ -10,15 +10,14 @@
     modelDetailSignature, editedVoiceSpeedTarget,
     utf16ToCp, normalizeNewlines, selectionLeftEdge, selectionSuffix, makeChapterSession,
     makeRequestId, modelCleanupState, preparedFileName,
-    playbackMode, parsePauseMillis, parsePauses, serializePauseSettings, parseStoredPauseSettings,
+    parsePauseMillis, parsePauses, serializePauseSettings, parseStoredPauseSettings,
     generationCapabilitiesFor, visibleAdvancedControls, validateGeneration,
-    startupPlan, feedbackReport, scheduleGap,
+    startupPlan, scheduleGap,
   } = globalThis.RealTTSHelpers;
 
   let TOKEN = "";
   const TOKEN_KEY = "realtts-token";
   const LANG_KEY = "realtts-ui-lang";
-  const MODE_KEY = "realtts-playback-mode";
   const PAUSE_KEY = "realtts-pauses-v1";
   // Tab-only chapter session (32 hex chars); never persisted.
   const CHAPTER_SESSION = makeChapterSession(globalThis.crypto);
@@ -287,11 +286,6 @@
       "model.cleanupToast": "Partial download of “{name}” removed.",
       "error.playback": "Audio playback failed: {error}",
       "editor.pauseSummary": "Pauses: sentence {sentence} ms · line {line} ms · paragraph {paragraph} ms",
-      "mode.liveShort": "Live",
-      "mode.balancedShort": "Balanced",
-      "mode.toggleAria": "Playback mode: {mode}. Activate to switch.",
-      "mode.hintLive": "Standard playback with existing buffering and on-demand synthesis.",
-      "mode.hintBalanced": "Experimental adaptive startup and safe GPU pacing when telemetry is available. Unknown voices keep the configured buffer.",
       "advanced.title": "Advanced voice settings",
       "advanced.hint": "Only options verified for the active model and backend are shown. Leave the seed empty to use a random seed for each generation; enter an integer to send a fixed seed.",
       "advanced.reset": "Reset",
@@ -592,11 +586,6 @@
       "model.cleanupToast": "Teil-Download von „{name}“ entfernt.",
       "error.playback": "Audiowiedergabe fehlgeschlagen: {error}",
       "editor.pauseSummary": "Pausen: Satz {sentence} ms · Zeile {line} ms · Absatz {paragraph} ms",
-      "mode.liveShort": "Live",
-      "mode.balancedShort": "Ausgewogen",
-      "mode.toggleAria": "Wiedergabemodus: {mode}. Aktivieren zum Umschalten.",
-      "mode.hintLive": "Standardwiedergabe mit vorhandener Pufferung und Synthese bei Bedarf.",
-      "mode.hintBalanced": "Experimenteller adaptiver Start und sichere GPU-Taktung, wenn Telemetrie verfügbar ist. Unbekannte Stimmen behalten den eingestellten Puffer.",
       "advanced.title": "Erweiterte Stimm-Einstellungen",
       "advanced.hint": "Es werden nur geprüfte Optionen für das aktive Modell und Backend angezeigt. Seed leer lassen für einen zufälligen Seed bei jeder Generierung; eine Ganzzahl setzt einen festen Seed.",
       "advanced.reset": "Zurücksetzen",
@@ -789,7 +778,6 @@
     design: { gender: "", age: "", pitch: "", style: "", accent: "", dialect: "" },
     spokenFullText: "",
     spokenBase: 0,
-    playbackMode: "live",
     pauses: { sentence: 0, line: 0, paragraph: 0 },
     chapters: [],
     chaptersLoaded: false,
@@ -816,7 +804,6 @@
     const storedTab = localStorage.getItem("realtts-tab");
     if (storedTab === "read" || storedTab === "models" || storedTab === "voices" || storedTab === "pronunciation" || storedTab === "files" || storedTab === "settings") ui.tab = storedTab;
   } catch (err) { /* ignore */ }
-  try { ui.playbackMode = playbackMode(localStorage.getItem(MODE_KEY)); } catch (err) { ui.playbackMode = "live"; }
   try { ui.pauses = parseStoredPauseSettings(localStorage.getItem(PAUSE_KEY)); } catch (err) {
     ui.pauses = { sentence: 0, line: 0, paragraph: 0 };
   }
@@ -2052,7 +2039,6 @@
       updateInstructExampleState(ui.snapshot.state === "idle");
       renderFiles();
     } else {
-      renderModeHint();
       renderPauseSummary();
       renderFiles();
     }
@@ -2345,47 +2331,7 @@
   };
   window.realttsPlaybackEvents = () => playbackEvents.map((entry) => ({ ...entry }));
 
-  function stopFeedback(st) {
-    if (st && st.feedbackTimer) {
-      clearInterval(st.feedbackTimer);
-      st.feedbackTimer = null;
-    }
-  }
-
-  function feedbackState(st) {
-    const ctx = player.ctx;
-    const lead = ctx && st.nextTime > 0 ? Math.max(0, st.nextTime - ctx.currentTime) : 0;
-    const queued = Array.isArray(st.pendingBuffers)
-      ? st.pendingBuffers.reduce((sum, item) => sum + Number(item.buffer?.duration || 0), 0)
-      : 0;
-    return {
-      utterance_id: st.id,
-      report_seq: (Number(st.reportSeq) || 0) + 1,
-      lead,
-      pending: Number(st.bufferedSeconds) > 0 ? Number(st.bufferedSeconds) : queued,
-      last_seq: Number(st.lastScheduledSeq) || 0,
-      suspended: !!player.pausedFlag || !!(ctx && ctx.state !== "running"),
-      gaps: Number(st.gaps) || 0,
-    };
-  }
-
-  async function sendPlaybackFeedback(st) {
-    if (!st || player.current !== st || st.aborted || !st.feedbackEnabled || st.feedbackInFlight) return;
-    const payload = feedbackReport(feedbackState(st));
-    st.reportSeq = payload.report_seq;
-    st.feedbackInFlight = true;
-    try {
-      await api("/api/feedback", payload);
-    } catch (err) {
-      if (err && err.status === 403) handleAuthExpired();
-      // Feedback failure never interrupts scheduling.
-    } finally {
-      st.feedbackInFlight = false;
-    }
-  }
-
   function cleanupPlayer(st) {
-    stopFeedback(st);
     for (const src of Array.from(st.sources)) {
       try { src.onended = null; src.stop(); } catch (err) { /* may already be stopped */ }
     }
@@ -2397,7 +2343,6 @@
     if (st) {
       st.aborted = true;
       stopHighlightLoop(st);
-      stopFeedback(st);
       try { st.controller.abort(); } catch (err) { /* ignore */ }
       cleanupPlayer(st);
     } else {
@@ -2414,7 +2359,6 @@
   const FINISH_RETRY_DELAYS = [400, 1200];
   function clearFinishedPlayer(st) {
     stopHighlightLoop(st);
-    stopFeedback(st);
     player.current = null;
     player.pausedFlag = false;
     setAudioState("idle");
@@ -2448,14 +2392,10 @@
     const ctx = ensureAudio();
     if (ctx.state === "suspended") ctx.resume().catch(() => {});
     const engine = activeInfo()?.engine;
-    const mode = playbackMode(options.mode || "live");
-    // shortcut: Balanced has no verified fast-voice latency probe, so startup stays at the configured buffer until measurement exists.
     const plan = startupPlan({
-      mode,
       engine,
       prebuffer: ui.prebuffer,
       bufferSeconds: ui.bufferSeconds,
-      knownFast: false,
     });
     const highlightFull = options.highlightFull !== undefined
       ? String(options.highlightFull) : (ui.spokenFullText || $("textInput").value);
@@ -2488,11 +2428,6 @@
       highlightFull,
       highlightBase,
       highlightTimer: null,
-      mode,
-      feedbackEnabled: !!options.feedback && mode === "balanced",
-      reportSeq: 0,
-      feedbackInFlight: false,
-      feedbackTimer: null,
       gaps: 0,
       gapSeconds: 0,
       submittedCp: submittedText ? utf16ToCp(submittedText, submittedText.length) : 0,
@@ -2504,9 +2439,6 @@
     player.current = st;
     player.pausedFlag = false;
     setAudioState("playing");
-    if (st.feedbackEnabled) {
-      st.feedbackTimer = setInterval(() => { sendPlaybackFeedback(st); }, 1000);
-    }
     if (highlight) {
       st.highlightTimer = setInterval(() => updateSentenceHighlight(st), 80);
     } else {
@@ -2657,27 +2589,7 @@
     }
   }
 
-  // ---------- playback mode, reading pauses, advanced generation ----------
-  function setPlaybackMode(mode, persist = true) {
-    ui.playbackMode = playbackMode(mode);
-    if (persist) { try { localStorage.setItem(MODE_KEY, ui.playbackMode); } catch (err) { /* ignore */ } }
-    renderModeHint();
-    if (ui.snapshot) renderTransport(ui.snapshot);
-  }
-
-  function renderModeHint() {
-    const toggle = $("modeToggle");
-    if (!toggle) return;
-    const balanced = ui.playbackMode === "balanced";
-    const label = t(balanced ? "mode.balancedShort" : "mode.liveShort");
-    const hint = t(balanced ? "mode.hintBalanced" : "mode.hintLive");
-    toggle.setAttribute("aria-checked", balanced ? "true" : "false");
-    toggle.setAttribute("aria-label", t("mode.toggleAria", { mode: label }));
-    toggle.title = `${label} – ${hint}`;
-    const labelNode = $("modeToggleLabel");
-    if (labelNode) labelNode.textContent = label;
-  }
-
+  // ---------- reading pauses, advanced generation ----------
   function syncPauseInputs() {
     for (const [id, key] of [["pauseSentence", "sentence"], ["pauseLine", "line"], ["pauseParagraph", "paragraph"]]) {
       const input = $(id);
@@ -2877,8 +2789,6 @@
       if (!gen.ok) return { ok: false, error: gen.message };
       generation = gen.generation;
     }
-    const mode = options.preview ? "live"
-      : playbackMode(options.mode || (ui.playbackMode === "balanced" ? "balanced" : "live"));
     return {
       ok: true,
       info,
@@ -2886,7 +2796,6 @@
       instruct: instr,
       pauses,
       generation,
-      mode,
       speed: Number($("speedSlider").value) / 100,
       volume: Number($("volumeSlider").value) / 100,
       model_id: String(snap.active_model || info.id || ""),
@@ -3218,9 +3127,6 @@
       $("prepareBtn").disabled = prepareDisabled;
       $("prepareBtn").textContent = ui.preparingChapter ? t("chapter.preparing") : t("chapter.prepare");
     }
-    if ($("modeToggle")) {
-      $("modeToggle").disabled = !idle;
-    }
     const pauseBtn = $("pauseBtn");
     pauseBtn.disabled = snap.state !== "playing";
     const pauseText = snap.paused ? t("transport.resume") : t("transport.pause");
@@ -3249,7 +3155,6 @@
     if (player.gain && player.ctx && document.activeElement !== volumeSlider) {
       player.gain.gain.value = volumeSlider.value / 100;
     }
-    renderModeHint();
     renderPauseSummary();
     renderAdvancedPanel();
   }
@@ -3260,7 +3165,7 @@
     const info = activeInfo();
     if (!info) return;
     const preview = !!options.preview;
-    const settings = collectSpeakSettings({ preview, mode: options.mode });
+    const settings = collectSpeakSettings({ preview });
     if (!settings.ok) {
       if (settings.error) showError(settings.error);
       return;
@@ -3268,7 +3173,7 @@
     let ctx;
     try { ctx = ensureAudio(); } catch (err) { showError(err.message); return; }
     const requestStart = performance.now();
-    recordPlaybackEvent("play_click", "", { source: preview ? "pronunciation" : "read", mode: settings.mode });
+    recordPlaybackEvent("play_click", "", { source: preview ? "pronunciation" : "read" });
     try { if (ctx.state === "suspended") await ctx.resume(); } catch (err) { /* ignore */ }
     stopFilePlayback();
     stopLocalPlayback(false);
@@ -3281,7 +3186,6 @@
       instruct: settings.instruct,
       speed: settings.speed,
       volume: settings.volume,
-      mode: settings.mode,
       pauses_ms: settings.pauses,
       generation: settings.generation,
       request_id: start.request_id,
@@ -3304,8 +3208,6 @@
       }
       const highlight = sourceFull !== null && !preview;
       startClientPlayback(result.utterance_id, highlight, {
-        mode: settings.mode,
-        feedback: settings.mode === "balanced" && !preview,
         highlightFull: ui.spokenFullText,
         highlightBase: ui.spokenBase,
         submittedText: text,
@@ -3326,9 +3228,7 @@
     // Play reads from the caret; an empty suffix at the end falls back to the whole text.
     const suffix = selectionSuffix(full, startIndex) || selectionSuffix(full, 0);
     if (!suffix) { showError("Bitte zuerst einen Text zum Vorlesen eingeben."); return; }
-    await speakText(suffix.text, full, suffix.base, {
-      mode: ui.playbackMode === "balanced" ? "balanced" : "live",
-    });
+    await speakText(suffix.text, full, suffix.base);
   }
 
   async function playPronunciation(entry) {
@@ -3416,14 +3316,8 @@
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   }
 
-  // ---------- playback mode, reading pauses and advanced seed controls ----------
-  const modeToggle = $("modeToggle");
-  modeToggle.addEventListener("click", () => {
-    if (ui.snapshot && ui.snapshot.state !== "idle") return;
-    setPlaybackMode(ui.playbackMode === "balanced" ? "live" : "balanced");
-  });
+  // ---------- reading pauses and advanced seed controls ----------
   syncPauseInputs();
-  renderModeHint();
   renderPauseSummary();
   for (const id of ["pauseSentence", "pauseLine", "pauseParagraph"]) {
     $(id).addEventListener("input", () => updatePausesFromInputs(true));

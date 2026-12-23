@@ -49,7 +49,6 @@ REQUIRED_FILES = (
     "app/update.py",
     "app/cacert.pem",
     "app/core/chapter_store.py",
-    "app/core/pacing.py",
     "app/core/performance.py",
     "app/core/generation.py",
     "app/web/static/app.js",

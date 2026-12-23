@@ -33,7 +33,6 @@ const {
   isChapterCompatibleResponse,
   modelCleanupState,
   preparedFileName,
-  playbackMode,
   parsePauseMillis,
   parsePauses,
   pausesAreZero,
@@ -44,7 +43,6 @@ const {
   validateGeneration,
   canonicalGeneration,
   startupPlan,
-  feedbackReport,
   scheduleGap,
   shouldOfferPreparation,
   estimateRemainingSeconds,
@@ -806,16 +804,6 @@ test("modelCleanupState shows cleanup for installed models and leftover partial 
     { visible: false, partial: false, installed: false, have: 0, partFiles: 0 });
 });
 
-test("playbackMode defaults unknown values to live", () => {
-  assert.equal(playbackMode("live"), "live");
-  assert.equal(playbackMode("balanced"), "balanced");
-  assert.equal(playbackMode("audiobook"), "live");
-  assert.equal(playbackMode("other"), "live");
-  assert.equal(playbackMode(" Balanced "), "live");
-  assert.equal(playbackMode(null), "live");
-  assert.equal(playbackMode(""), "live");
-});
-
 test("pause parsing validates integers, missing fields, unknown keys and range", () => {
   assert.equal(parsePauseMillis(0), 0);
   assert.equal(parsePauseMillis(10000), 10000);
@@ -902,70 +890,34 @@ test("canonicalGeneration produces stable identities and generationCapabilitiesF
   assert.deepEqual(generationCapabilitiesFor(null, "modelA"), {});
 });
 
-test("startupPlan keeps Live and unknown Balanced paths unchanged and bounds verified trial targets", () => {
-  const live = startupPlan({ mode: "live", engine: "qwen", prebuffer: true, bufferSeconds: 4 });
-  assert.deepEqual(live, {
-    mode: "live", useBuffer: true, preBufferTarget: 4, leadLimit: 5, trial: false, reason: "configured",
-  });
-  const omni = startupPlan({ mode: "live", engine: "omnivoice", prebuffer: true, bufferSeconds: 8 });
+test("startupPlan enables the prebuffer only for OmniVoice and Qwen", () => {
+  const qwen = startupPlan({ engine: "qwen", prebuffer: true, bufferSeconds: 4 });
+  assert.deepEqual(qwen, { useBuffer: true, preBufferTarget: 4, leadLimit: 5 });
+  const omni = startupPlan({ engine: "omnivoice", prebuffer: true, bufferSeconds: 8 });
   assert.equal(omni.useBuffer, true);
   assert.equal(omni.preBufferTarget, 8);
   assert.equal(omni.leadLimit, 9);
-  const piper = startupPlan({ mode: "balanced", engine: "piper", prebuffer: true, bufferSeconds: 4, knownFast: true, nextOutputSeconds: 0.6 });
-  assert.equal(piper.useBuffer, false);
-  assert.equal(piper.preBufferTarget, 0);
-  assert.equal(piper.leadLimit, 2);
-  assert.equal(piper.trial, false);
-
-  const unknown = startupPlan({ mode: "balanced", engine: "qwen", prebuffer: true, bufferSeconds: 4, knownFast: false, nextOutputSeconds: 0.6 });
-  assert.equal(unknown.preBufferTarget, 4);
-  assert.equal(unknown.trial, false);
-  assert.equal(unknown.reason, "unknown");
-
-  const fast = startupPlan({ mode: "balanced", engine: "qwen", prebuffer: true, bufferSeconds: 4, knownFast: true, nextOutputSeconds: 0.6 });
-  assert.equal(fast.preBufferTarget, 0.75);
-  assert.equal(fast.leadLimit, 5);
-  assert.equal(fast.trial, true);
-  assert.equal(fast.reason, "known-fast");
-  assert.equal(startupPlan({ mode: "balanced", engine: "qwen", prebuffer: true, bufferSeconds: 4, knownFast: true, nextOutputSeconds: 0.1 }).preBufferTarget, 0.5);
-  assert.equal(startupPlan({ mode: "balanced", engine: "qwen", prebuffer: true, bufferSeconds: 4, knownFast: true, nextOutputSeconds: 0.85, jitterSeconds: 0.15 }).preBufferTarget, 1.0);
-  const tooSlow = startupPlan({ mode: "balanced", engine: "qwen", prebuffer: true, bufferSeconds: 4, knownFast: true, nextOutputSeconds: 0.9 });
-  assert.equal(tooSlow.preBufferTarget, 4);
-  assert.equal(tooSlow.trial, false);
-  assert.equal(tooSlow.reason, "latency-too-high");
-  const noBuffer = startupPlan({ mode: "balanced", engine: "qwen", prebuffer: false, bufferSeconds: 4, knownFast: true, nextOutputSeconds: 0.6 });
-  assert.equal(noBuffer.preBufferTarget, 0);
-  assert.equal(noBuffer.useBuffer, false);
-  const legacyMode = startupPlan({ mode: "audiobook", engine: "qwen", prebuffer: true, bufferSeconds: 4, knownFast: true, nextOutputSeconds: 0.6 });
-  assert.equal(legacyMode.mode, "live");
-  assert.equal(legacyMode.preBufferTarget, 4);
-  assert.equal(legacyMode.trial, false);
-  const clamped = startupPlan({ mode: "live", engine: "qwen", prebuffer: true, bufferSeconds: 30 });
-  assert.equal(clamped.preBufferTarget, 12);
-  assert.equal(clamped.leadLimit, 13);
-});
-
-test("feedbackReport normalizes one-second scheduling feedback in seconds", () => {
-  const report = feedbackReport({
-    utterance_id: "u1", report_seq: 3, lead: 1.25, pending: 0.5,
-    last_seq: 7, suspended: true, gaps: 2,
-  });
-  assert.deepEqual(report, {
-    utterance_id: "u1", report_seq: 3, lead: 1.25, pending: 0.5,
-    last_seq: 7, suspended: true, gaps: 2,
-  });
-  assert.deepEqual(feedbackReport({}), {
-    utterance_id: "", report_seq: 0, lead: 0, pending: 0, last_seq: 0, suspended: false, gaps: 0,
-  });
-  const sanitized = feedbackReport({
-    report_seq: -2, lead: -1, pending: NaN, last_seq: 2.9, gaps: 3.8, suspended: 1,
-  });
-  assert.equal(sanitized.report_seq, 0);
-  assert.equal(sanitized.lead, 0);
-  assert.equal(sanitized.pending, 0);
-  assert.equal(sanitized.last_seq, 2);
-  assert.equal(sanitized.gaps, 3);
-  assert.equal(sanitized.suspended, true);
+  // OmniVoice keeps its 8 s base lead even with a smaller buffer.
+  const omniSmall = startupPlan({ engine: "omnivoice", prebuffer: true, bufferSeconds: 4 });
+  assert.equal(omniSmall.preBufferTarget, 4);
+  assert.equal(omniSmall.leadLimit, 8);
+  const piper = startupPlan({ engine: "piper", prebuffer: true, bufferSeconds: 4 });
+  assert.deepEqual(piper, { useBuffer: false, preBufferTarget: 0, leadLimit: 2 });
+  const other = startupPlan({ engine: "other", prebuffer: true, bufferSeconds: 4 });
+  assert.deepEqual(other, { useBuffer: false, preBufferTarget: 0, leadLimit: 2 });
+  const noBuffer = startupPlan({ engine: "qwen", prebuffer: false, bufferSeconds: 4 });
+  assert.deepEqual(noBuffer, { useBuffer: false, preBufferTarget: 0, leadLimit: 2 });
+  // Buffer seconds are rounded and clamped to 4..12.
+  const clampedHigh = startupPlan({ engine: "qwen", prebuffer: true, bufferSeconds: 30 });
+  assert.equal(clampedHigh.preBufferTarget, 12);
+  assert.equal(clampedHigh.leadLimit, 13);
+  const clampedLow = startupPlan({ engine: "qwen", prebuffer: true, bufferSeconds: 1 });
+  assert.equal(clampedLow.preBufferTarget, 4);
+  assert.equal(clampedLow.leadLimit, 5);
+  const rounded = startupPlan({ engine: "qwen", prebuffer: true, bufferSeconds: 6.6 });
+  assert.equal(rounded.preBufferTarget, 7);
+  assert.equal(rounded.leadLimit, 8);
+  assert.deepEqual(startupPlan(null), { useBuffer: false, preBufferTarget: 0, leadLimit: 2 });
 });
 
 test("scheduleGap reports real shortfalls including the scheduling margin but not silence", () => {
@@ -1142,8 +1094,6 @@ test("translateMessage covers new chapter, pause and generation validation messa
     "Pause “sentence” must be an integer in milliseconds.");
   assert.equal(translateMessage("Pause „line“ muss zwischen 0 und 10000 ms liegen.", "en"),
     "Pause “line” must be between 0 and 10000 ms.");
-  assert.equal(translateMessage("Ungültiger Wiedergabemodus (live oder balanced erwartet).", "en"),
-    "Invalid playback mode (live or balanced expected).");
   assert.equal(translateMessage("Ungültiger Ursprung (origin muss eine nichtnegative ganze Zahl sein).", "en"),
     "Invalid origin (origin must be a non-negative integer).");
   assert.equal(translateMessage("Unbekannte Generierungseinstellung: 'steps'", "en"),
@@ -1260,13 +1210,14 @@ test("staleChapterSnapshotIds releases evicted, cancelled and failed texts but k
     ["cancelled", "evicted-new", "evicted-old", "failed", "queued", "ready", "rendering"]);
 });
 
-test("static UI exposes icon transport, mode switch and files tab without audiobook remnants", () => {
+test("static UI exposes icon transport and files tab without audiobook or playback-mode remnants", () => {
   const fs = require("node:fs");
   const path = require("node:path");
   const dir = path.join(__dirname, "..", "app", "web", "static");
   const html = fs.readFileSync(path.join(dir, "index.html"), "utf8");
   const app = fs.readFileSync(path.join(dir, "app.js"), "utf8");
   const css = fs.readFileSync(path.join(dir, "styles.css"), "utf8");
+  const helpers = fs.readFileSync(path.join(dir, "helpers.js"), "utf8");
 
   for (const selector of ["chapterCard", "chapterList", "chapterOffer", "chapterStatus"]) {
     assert.equal(html.includes(selector), false, `index.html still contains ${selector}`);
@@ -1364,10 +1315,14 @@ test("static UI exposes icon transport, mode switch and files tab without audiob
   assert.equal(css.includes("#modeField"), false);
   assert.equal(html.includes("pauseLabel"), false);
 
-  const modeIdx = html.indexOf('id="modeToggle"');
-  const themeIdx = html.indexOf('id="themeToggle"');
-  assert.ok(modeIdx > 0 && themeIdx > modeIdx, "modeToggle must sit left of themeToggle");
-  assert.ok(html.includes('role="switch"') && html.includes('aria-checked="false"'));
+  for (const dead of ["modeToggle", "realtts-playback-mode", "mode.liveShort", "mode.balancedShort",
+    "balanced", "feedbackReport", "/api/feedback"]) {
+    assert.equal(html.includes(dead), false, `index.html still contains ${dead}`);
+    assert.equal(app.includes(dead), false, `app.js still contains ${dead}`);
+    assert.equal(helpers.includes(dead), false, `helpers.js still contains ${dead}`);
+  }
+  assert.equal(html.includes('role="switch"'), false, "index.html still contains role=switch");
+  assert.ok(html.includes('id="themeToggle"'), "themeToggle missing from topbar");
   assert.ok(html.includes('data-tab="files"') && html.includes('id="tab-files"') && html.includes('id="fileList"'));
 
   const transportStart = html.indexOf('<div class="transport">');
@@ -1422,7 +1377,7 @@ test("static UI exposes icon transport, mode switch and files tab without audiob
 
   for (const key of ["nav.files", "files.title", "files.hint", "files.empty", "files.loading",
     "files.play", "files.download", "files.delete", "files.deleteConfirm", "files.deleted", "files.error",
-    "mode.liveShort", "mode.balancedShort", "advanced.title", "advanced.seedRange"]) {
+    "advanced.title", "advanced.seedRange"]) {
     assert.ok(app.includes(`"${key}"`), `missing i18n key ${key}`);
   }
   assert.ok(app.includes('"advanced.seedPlaceholder": "Random (each generation)"'));
@@ -1446,7 +1401,8 @@ test("static UI exposes icon transport, mode switch and files tab without audiob
   assert.ok(app.includes("/api/files/audio"));
   assert.ok(app.includes("/api/files/delete"));
   assert.ok(app.includes('"X-App-Token": TOKEN'));
-  assert.ok(css.includes(".mode-toggle") && css.includes(".file-item") && css.includes(".btn.icon-only"));
+  assert.ok(css.includes(".file-item") && css.includes(".btn.icon-only"));
+  assert.equal(css.includes(".mode-toggle"), false, "styles.css still contains .mode-toggle");
   // Prepared WAVs already contain speed and pauses; the Files player must not re-scale them.
   assert.equal(app.includes("playbackRate"), false, "app.js must not set playbackRate");
   const playFileBody = app.slice(app.indexOf("async function playFile("), app.indexOf("async function downloadFile("));

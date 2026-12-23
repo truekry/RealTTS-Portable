@@ -18,7 +18,6 @@ const SELECTORS = {
   speakBtn: "#speakBtn",
   pauseBtn: "#pauseBtn",
   stopBtn: "#stopBtn",
-  modeToggle: "#modeToggle",
   tabRead: "#tabBtnRead",
   tabModels: "#tabBtnModels",
   tabFiles: "#tabBtnFiles",
@@ -488,7 +487,6 @@ function instrumentationSource() {
     const toast = document.getElementById('toast');
     const banner = document.getElementById('errorBanner');
     const pauseLabel = pause ? (pause.getAttribute('aria-label') || pause.title || '') : '';
-    const modeToggle = document.getElementById('modeToggle');
     const errText = document.getElementById('errorText');
     const prepBtn = document.getElementById('prepareBtn');
     const hl = readHighlight();
@@ -500,9 +498,6 @@ function instrumentationSource() {
       speakDisabled: speak ? !!speak.disabled : true,
       speakLabel: speak ? (speak.getAttribute('aria-label') || speak.title || '') : '',
       stopLabel: stop ? (stop.getAttribute('aria-label') || stop.title || '') : '',
-      modeDisabled: modeToggle ? !!modeToggle.disabled : true,
-      modeChecked: modeToggle ? modeToggle.getAttribute('aria-checked') : '',
-      modeLabel: textOf('modeToggleLabel'),
       prepareText: prepBtn ? (prepBtn.textContent || '').trim() : '',
       prepareDisabled: prepBtn ? !!prepBtn.disabled : true,
       deleteHidden: deleteBtn ? !!deleteBtn.hidden : true,
@@ -1006,36 +1001,6 @@ async function main() {
       const tab = SELECTORS.tabRead;
       const exists = await evalPage(`!!document.querySelector(${JSON.stringify(tab)})`);
       if (exists) { await clickSelector(tab, { requireEnabled: false }); await sleep(150); }
-    };
-
-    const setMode = async (value) => {
-      if (value !== "live" && value !== "balanced") {
-        throw new Error("unsupported playback mode: " + JSON.stringify(value));
-      }
-      let res = null;
-      const deadline = Date.now() + 6000;
-      while (Date.now() < deadline) {
-        res = await evalPage(`(() => {
-          const toggle = document.getElementById('modeToggle');
-          if (!toggle) return { ok: false, error: 'modeToggle missing' };
-          if (toggle.disabled) return { ok: false, error: 'modeToggle disabled' };
-          const want = ${JSON.stringify(value)} === 'balanced';
-          if ((toggle.getAttribute('aria-checked') === 'true') !== want) toggle.click();
-          return {
-            ok: true,
-            checked: toggle.getAttribute('aria-checked'),
-            label: (document.getElementById('modeToggleLabel') || {}).textContent || '',
-            stored: localStorage.getItem('realtts-playback-mode'),
-          };
-        })()`);
-        if (res && res.ok) break;
-        await sleep(80);
-      }
-      if (!res || !res.ok || (res.checked === "true") !== (value === "balanced")) {
-        throw new Error("could not set playback mode: " + JSON.stringify(res));
-      }
-      await sleep(220);
-      return res;
     };
 
     const ensurePauseInputs = async () => {
@@ -1566,11 +1531,10 @@ async function main() {
       const mark = await marks();
       const em = engineMark();
       await clickSelector(SELECTORS.speakBtn);
-      const startInfo = await pollUntil(async () => {
+      await pollUntil(async () => {
         const info = await readInfo();
         return { ...info, newBuffers: info.bufferCount - mark.buffers };
       }, (v) => v.newBuffers > 0 && v.audio === "playing", 8000, "pause scenario: playback start");
-      expect(startInfo.modeDisabled === true, "mode toggle was not locked during playback");
       await pollUntil(async () => ({ eps: highlightEpisodes(await samplesSince(mark.samples)), info: await readInfo() }),
         (v) => v.eps.some((e) => e.start === 0 && e.end === 5), 5000, "pause scenario: first highlight");
       await sleep(180);
@@ -1589,9 +1553,8 @@ async function main() {
       await clickSelector(SELECTORS.pauseBtn, { requireEnabled: true });
       await pollUntil(async () => readInfo(), (i) => i.ctxState === "running", 4000, "resume: AudioContext running");
       await waitPlaybackCycle(mark, 20000, { label: "resume" });
-      const idleInfo = await pollUntil(async () => readInfo(),
-        (i) => i.audio === "idle" && i.modeDisabled === false, 3000, "mode toggle unlocked after playback");
-      expect(idleInfo.modeDisabled === false, "mode toggle stayed locked after playback ended");
+      await pollUntil(async () => readInfo(),
+        (i) => i.audio === "idle", 3000, "playback idle after resume");
       const samples = await samplesSince(mark.samples);
       const buffers = await buffersSince(mark.buffers);
       const texts = synthTextsSince(em);
@@ -1651,7 +1614,6 @@ async function main() {
     // ---- Prepare + Play file ----------------------------------------------------------
     await runScenario("prepare_replay", "Prepared file appears in Files and plays without new engine calls", async () => {
       await ensureReadTab();
-      await setMode("live");
       const prepareText = "Kapitel eins. Kapitel zwei.";
       await setEditorText(prepareText, 0, 0);
       await sleep(150);
@@ -1689,8 +1651,6 @@ async function main() {
     // ---- Configured reading pauses (live) ----------------------------------------------
     await runScenario("reading_pauses", "Configured pauses insert 6000/2400/4800 zero frames", async () => {
       await ensureReadTab();
-      // A previous scenario may have left the app in Audiobook mode (Prepare/Replay instead of live Play).
-      await setMode("live");
       const inputs = await ensurePauseInputs();
       const setValues = await applyPauseValues({ sentence: 250, line: 100, paragraph: 200 });
       const fixture = "Dr. Meyer kommt. Dann geht er.\nNeue Zeile.\n  \nLetzter Absatz.";
@@ -1716,7 +1676,6 @@ async function main() {
     // ---- Cross-feature: Files playback with changed pauses ----------------------------
     await runScenario("replay_changed_pauses", "Files playback uses stored WAV unaffected by changed pauses and without engine calls", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       const fixture = "Dr. Meyer kommt. Dann geht er.\nNeue Zeile.\n  \nLetzter Absatz.";
       await setEditorText(fixture, 0, 0);
@@ -1748,7 +1707,6 @@ async function main() {
     // ---- Cross-feature: Prepare with speed 2.0 + paragraph pause ----------------------
     await runScenario("prepare_speed_pauses_file", "Prepared WAV stores speed 2.0 and paragraph pause; Files plays it unchanged", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setSpeed(2.0);
       await setPauses({ sentence: 0, line: 0, paragraph: 200 });
       const fixture = "Erster Absatz.\n\nZweiter Absatz.";
@@ -1791,7 +1749,6 @@ async function main() {
     // ---- Cross-feature: Play from second sentence after emoji synthesizes fresh suffix --
     await runScenario("read_from_here_after_emoji", "Play at second sentence after emoji synthesizes the suffix fresh", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       const text = "😀 Echo. Echo.";
       const first = text.indexOf("Echo.");
@@ -1825,7 +1782,6 @@ async function main() {
     // ---- Cross-feature: mid-sentence start with prepared file (fresh suffix) ---------
     await runScenario("start_mid_sentence_fresh", "Mid-sentence start synthesizes fresh suffix and keeps prepared file playable", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       const text = "Alpha Beta. Gamma Delta.";
       const cursor = text.indexOf("Beta.") + 2; // inside "Beta": Be|ta
@@ -1880,7 +1836,6 @@ async function main() {
     // ---- Cross-feature: Stop + immediate restart with delayed old audio/next ----------
     await runScenario("stop_restart_stale_next", "Stop and immediate restart ignore a delayed stale audio/next", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       await setEditorText("Alt. Alt. Alt.", 0, 0);
       await waitSpeakEnabled();
@@ -1941,7 +1896,6 @@ async function main() {
     // ---- Regression 11: Stop/restart vs delayed /api/speak response -------------------
     await runScenario("stale_speak_stop_restart", "Stop before a delayed /api/speak response ignores the stale reply and keeps restarted playback", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       await setEditorText("Alt. Alt. Alt.", 0, 0);
       await waitSpeakEnabled();
@@ -2035,7 +1989,6 @@ async function main() {
     // ---- Regression 11/20: leaving Files tab before delayed audio fetch --------------
     await runScenario("stale_replay_stop", "Leaving Files tab before a delayed audio fetch ignores the stale file playback", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       const text = "Replay alt. Replay zwei.";
       await setEditorText(text, 0, 0);
@@ -2073,7 +2026,6 @@ async function main() {
     // ---- Regression 11/12: unrelated tab pagehide + manual global stop ------------------
     await runScenario("unrelated_tab_pagehide_keeps_playback", "Closing or reloading a non-playing tab keeps playback; manual empty stop still stops globally", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       await setEditorText(Array(14).fill("Echo.").join(" "), 0, 0);
       await waitSpeakEnabled();
@@ -2126,7 +2078,6 @@ async function main() {
     // ---- Regression 12/13: pagehide pending speak and active prepare -------------------
     await runScenario("pending_speak_pagehide_scoped_stop", "Reload during pending /api/speak sends keepalive stop with request_id and session", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       await setEditorText("Ausstehend. Satz.", 0, 0);
       await waitSpeakEnabled();
@@ -2155,7 +2106,6 @@ async function main() {
 
     await runScenario("active_speak_pagehide_scoped_stop", "Reload during own active playback sends keepalive stop with request_id and leaves server idle", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       await setEditorText("Aktiv. Test.", 0, 0);
       await waitSpeakEnabled();
@@ -2183,7 +2133,6 @@ async function main() {
 
     await runScenario("prepare_heartbeat_reload_cancel", "Own prepare keeps heartbeat GET /api/chapters; reload cancels via scoped pagehide stop", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       const heartbeatText = Array.from({ length: 60 }, (_, i) => `Satz ${i + 1} für den Herzschlag.`).join(" ");
       await setEditorText(heartbeatText, 0, 0);
@@ -2254,7 +2203,6 @@ async function main() {
     // ---- Prepared file: manual Files playback; Read aloud always synthesizes live --
     await runScenario("prepared_chapter_manual_replay_only", "Prepared file plays from Files tab without engine calls; Read aloud synthesizes live", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       const text = "Kompatibel eins. Kompatibel zwei.";
       await setEditorText(text, 0, 0);
@@ -2301,7 +2249,6 @@ async function main() {
     // ---- Real Blob WAV playback under CSP ---------------------------------------------
     await runScenario("files_play_real_wav", "Files tab plays a real prepared WAV blob under CSP without errors", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       const text = "Datei eins. Datei zwei.";
       await setEditorText(text, 0, 0);
@@ -2335,26 +2282,16 @@ async function main() {
       return { detail: `file=${prep.fileId}; title="${prep.file.title}"; blobPlay=true; playing/ended observed; duration=${Number(ended.duration).toFixed(2)}s; errorBanner=none; blobRevoked=true; search="${audioGet.search}"` };
     });
 
-    // ---- Mode switch + files tab (mocked API) -----------------------------------------
-    await runScenario("mode_toggle_and_files_mock", "Mode switch toggles Live/Balanced; Files tab lists, plays, downloads and deletes via mocked API", async () => {
+    // ---- Files tab (mocked API) -------------------------------------------------------
+    await runScenario("files_mock_api", "Playback-mode switch is gone; Files tab lists, plays, downloads and deletes via mocked API", async () => {
       await ensureReadTab();
-      const noModeSelect = await evalPage("document.getElementById('modeSelect') === null");
-      expect(noModeSelect, "legacy modeSelect still present");
-      await setMode("live");
-      const toggle = await evalPage(`(() => {
-        const t = document.getElementById('modeToggle');
-        if (!t) return { ok: false };
-        return { ok: true, role: t.getAttribute('role'), checked: t.getAttribute('aria-checked'),
-          label: (document.getElementById('modeToggleLabel') || {}).textContent || '', title: t.title || '',
-          stored: localStorage.getItem('realtts-playback-mode') };
-      })()`);
-      expect(toggle.ok && toggle.role === "switch" && toggle.checked === "false" && /Live/.test(toggle.label) && /Standard/.test(toggle.title),
-        "Live mode toggle state wrong: " + JSON.stringify(toggle));
-      const balanced = await setMode("balanced");
-      expect(balanced.checked === "true" && /Balanced/.test(balanced.label) && balanced.stored === "balanced",
-        "Balanced mode toggle state wrong: " + JSON.stringify(balanced));
-      const live = await setMode("live");
-      expect(live.checked === "false" && live.stored === "live", "Live mode toggle persistence wrong: " + JSON.stringify(live));
+      const noModeUi = await evalPage(`(() => ({
+        modeSelect: document.getElementById('modeSelect') === null,
+        modeToggle: document.getElementById('modeToggle') === null,
+        switches: document.querySelectorAll('[role="switch"]').length,
+      }))()`);
+      expect(noModeUi.modeSelect && noModeUi.modeToggle && noModeUi.switches === 0,
+        "legacy playback mode controls still present: " + JSON.stringify(noModeUi));
 
       const mockSetup = await evalPage(`(() => {
         window.__filesMock = { files: [{ id: 'f1', filename: '2026_01_02_0042.wav', title: 'Mein Kapitel', preview: 'Vorschau text', created_at: '2026-01-02T03:04:05Z', duration_seconds: 12.5, size_bytes: 2048 }], calls: [], confirmText: '' };
@@ -2453,13 +2390,12 @@ async function main() {
       expect(fileResult.noTokenInUrl, "files API URL contained a token");
       expect(/2026_01_02_0042\.wav/.test(fileResult.confirmText), "file delete confirmation missing filename: " + JSON.stringify(fileResult.confirmText));
       expect(/deleted/.test(fileResult.toast), "file delete toast missing: " + JSON.stringify(fileResult.toast));
-      return { detail: `modeToggle role=switch persisted; files calls=${fileResult.calls} tokenHeader=${fileResult.allToken}; played=${fileResult.played}; download="${fileResult.download}"; confirm="${fileResult.confirmText}"; toast="${fileResult.toast}"` };
+      return { detail: `modeControls=none; files calls=${fileResult.calls} tokenHeader=${fileResult.allToken}; played=${fileResult.played}; download="${fileResult.download}"; confirm="${fileResult.confirmText}"; toast="${fileResult.toast}"` };
     });
 
     // ---- German localization ----------------------------------------------------------
     await runScenario("ui_german", "German labels and playback status with correct highlights", async () => {
       await ensureReadTab();
-      await setMode("live");
       await setPauses({ sentence: 0, line: 0, paragraph: 0 });
       await clickSelector("#tabBtnSettings", { requireEnabled: false });
       await sleep(150);
@@ -2478,7 +2414,6 @@ async function main() {
         const text = (id) => { const el = document.getElementById(id); return el ? (el.textContent || '').replace(/\\s+/g, ' ').trim() : ''; };
         const label = (id) => { const el = document.querySelector('label[for="' + id + '"]'); return el ? (el.textContent || '').replace(/\\s+/g, ' ').trim() : ''; };
         const aria = (id) => { const el = document.getElementById(id); return el ? (el.getAttribute('aria-label') || el.title || '') : ''; };
-        const modeToggle = document.getElementById('modeToggle');
         return {
           speak: aria('speakBtn'), speakText: text('speakBtn'),
           oldReadHere: Array.from(document.querySelectorAll('button')).filter((b) =>
@@ -2491,8 +2426,8 @@ async function main() {
           readTab: text('tabBtnRead'), modelsTab: text('tabBtnModels'),
           filters: Array.from(document.querySelectorAll('#tab-models .chip')).map((c) => (c.textContent || '').replace(/\\s+/g, ' ').trim()),
           sentence: label('pauseSentence'), line: label('pauseLine'), paragraph: label('pauseParagraph'),
-          modeLabel: text('modeToggleLabel'), modeAria: aria('modeToggle'),
-          modeTitle: modeToggle ? (modeToggle.title || '') : '', filesTab: text('tabBtnFiles'),
+          modeSwitches: document.querySelectorAll('#modeToggle, [role="switch"]').length,
+          filesTab: text('tabBtnFiles'),
         };
       })()`);
       expect(/Vorlesen/.test(labels.speak) && labels.speakText === "", "German speak icon label missing: " + JSON.stringify(labels));
@@ -2500,8 +2435,7 @@ async function main() {
       expect(/Stopp/.test(labels.stop) && /Rendern/.test(labels.prepare), "German stop/render labels missing: " + JSON.stringify(labels));
       expect(/Satzende/.test(labels.sentence) && /Zeilenende/.test(labels.line) && /Absatz/.test(labels.paragraph),
         "German pause labels missing: " + JSON.stringify(labels));
-      expect(/Live/.test(labels.modeLabel) && /Wiedergabemodus/.test(labels.modeAria) && /Standardwiedergabe/.test(labels.modeTitle),
-        "German mode switch labels missing: " + JSON.stringify(labels));
+      expect(labels.modeSwitches === 0, "playback mode switch still present: " + JSON.stringify(labels.modeSwitches));
       expect(/Dateien/.test(labels.filesTab), "German files tab label missing: " + JSON.stringify(labels.filesTab));
       expect(/Pausen:/.test(labels.pauseSummary), "German pause summary missing: " + JSON.stringify(labels.pauseSummary));
       expect(/Erweiterte Stimm-Einstellungen/.test(labels.advancedTitle), "German advanced settings title missing: " + JSON.stringify(labels.advancedTitle));
@@ -2530,7 +2464,7 @@ async function main() {
       const stateTexts = [...new Set(samples.map((s) => s.stateText).filter(Boolean))];
       expect(stateTexts.some((t) => /Wiedergabe/.test(t)), "German playing state not observed: " + JSON.stringify(stateTexts));
       expectEqual(synthTextsSince(em), ["Hallo Welt.", "Noch ein Satz."], "German playback segments");
-      return { detail: `labels: read="${labels.speak}" (text="${labels.speakText}", oldReadHere=${labels.oldReadHere.length}), pause="${labels.pause}", stop="${labels.stop}", prepare="${labels.prepare}", mode="${labels.modeLabel}"/"${labels.modeAria}", files="${labels.filesTab}", pauses="${labels.sentence}"/"${labels.line}"/"${labels.paragraph}"; finish="${info.stateText}" / "${info.statusText}"; highlights=${episodes.map((e) => `${e.start}-${e.end}`).join(" -> ")}` };
+      return { detail: `labels: read="${labels.speak}" (text="${labels.speakText}", oldReadHere=${labels.oldReadHere.length}), pause="${labels.pause}", stop="${labels.stop}", prepare="${labels.prepare}", modeSwitches=${labels.modeSwitches}, files="${labels.filesTab}", pauses="${labels.sentence}"/"${labels.line}"/"${labels.paragraph}"; finish="${info.stateText}" / "${info.statusText}"; highlights=${episodes.map((e) => `${e.start}-${e.end}`).join(" -> ")}` };
     });
 
     // ---- Regression 15: partial download cleanup in English and German ----------------

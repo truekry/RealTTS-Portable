@@ -349,48 +349,6 @@ class WebApiTests(unittest.TestCase):
         )
         self.assertEqual(status, 403)
 
-    def test_feedback_validation_without_active_utterance(self) -> None:
-        valid = {
-            "utterance_id": "gibtesnicht", "report_seq": 1, "lead": 0.5, "pending": 0.0,
-            "last_seq": 0, "suspended": False, "gaps": 0,
-        }
-        status, payload, _ = self.json_request(
-            "POST", "/api/feedback", valid, token=None, origin=self.base,
-        )
-        self.assertEqual(status, 403)
-        status, payload, _ = self.json_request(
-            "POST", "/api/feedback", valid, origin="https://evil.example",
-        )
-        self.assertEqual(status, 403)
-        status, payload, _ = self.json_request(
-            "POST", "/api/feedback", valid, content_type="text/plain", raw_body=b'{"report_seq":1}',
-        )
-        self.assertEqual(status, 415)
-        status, payload, _ = self.json_request("POST", "/api/feedback", valid, origin=self.base)
-        self.assertEqual(status, 200, payload)
-        self.assertTrue(payload["ok"])
-        self.assertFalse(payload["accepted"])
-        bad_payloads = [
-            {**valid, "utterance_id": ""},
-            {**valid, "report_seq": -1},
-            {**valid, "report_seq": True},
-            {**valid, "report_seq": 1.5},
-            {**valid, "last_seq": -1},
-            {**valid, "last_seq": False},
-            {**valid, "gaps": -1},
-            {**valid, "gaps": 1.5},
-            {**valid, "gaps": True},
-            {**valid, "lead": -0.1},
-            {**valid, "lead": "0.5"},
-            {**valid, "pending": True},
-            {**valid, "suspended": "false"},
-        ]
-        for bad in bad_payloads:
-            with self.subTest(bad=bad):
-                status, payload, _ = self.json_request("POST", "/api/feedback", bad, origin=self.base)
-                self.assertEqual(status, 400, payload)
-                self.assertFalse(payload["ok"])
-
     # -- POST protection -------------------------------------------------------------
     def test_post_requires_token_origin_and_content_type(self) -> None:
         status, payload, _ = self.json_request("POST", "/api/speak", {"text": "Hallo"}, token=None)
@@ -443,6 +401,8 @@ class WebApiTests(unittest.TestCase):
         status, payload, _ = self.json_request("GET", "/api/does-not-exist", content_type="")
         self.assertEqual(status, 404)
         status, payload, _ = self.json_request("POST", "/api/nope", {})
+        self.assertEqual(status, 404)
+        status, payload, _ = self.json_request("POST", "/api/feedback", {"utterance_id": "x"})
         self.assertEqual(status, 404)
         status, payload, _ = self.json_request("POST", "/api/models/activate", {"model_id": "gibt-es-nicht"})
         self.assertEqual(status, 404)
@@ -956,10 +916,7 @@ class PlaybackApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.wait_for(lambda: self.service.state == "idle")
 
-    def test_speak_mode_pauses_and_generation_validation(self) -> None:
-        for bad in ("live2", 1, True, []):
-            status, payload, _ = self.post("/api/speak", {"text": "Hallo Welt.", "mode": bad})
-            self.assertEqual(status, 400, payload)
+    def test_speak_pauses_and_generation_validation(self) -> None:
         for bad in (
             {"sentence": -1}, {"line": 10001}, {"paragraph": 1.5}, {"sentence": True},
             {"unbekannt": 10}, {"sentence": "100"}, [],
@@ -977,9 +934,9 @@ class PlaybackApiTests(unittest.TestCase):
         for bad in ({"seed": True}, {"seed": -1}, {"seed": "7"}, {"seed": 2 ** 31}, {"foo": 1}, []):
             status, payload, _ = self.post("/api/speak", {"text": "Hallo Welt.", "generation": bad})
             self.assertEqual(status, 400, payload)
-        # Valid mode, partial pauses and empty generation are accepted.
+        # Partial pauses and empty generation are accepted without a mode field.
         status, payload, _ = self.post("/api/speak", {
-            "text": "Hallo Welt.", "mode": "balanced", "pauses_ms": {"line": 100},
+            "text": "Hallo Welt.", "pauses_ms": {"line": 100},
             "generation": {},
         })
         self.assertEqual(status, 200, payload)
@@ -988,44 +945,14 @@ class PlaybackApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.wait_for(lambda: self.service.state == "idle")
 
-    def test_feedback_accepts_ordered_reports_and_rejects_stale(self) -> None:
-        utterance_id = self.speak("Hallo Welt.")
+    def test_state_snapshot_does_not_leak_utterance_id(self) -> None:
+        self.speak("Hallo Welt.")
         self.wait_for(lambda: self.service.state == "playing")
-        base = {
-            "utterance_id": utterance_id, "report_seq": 1, "lead": 0.5, "pending": 0.1,
-            "last_seq": 0, "suspended": False, "gaps": 0,
-        }
-        status, payload, _ = self.post("/api/feedback", base)
-        self.assertEqual(status, 200, payload)
-        self.assertTrue(payload["accepted"])
-        # Same or older report_seq is out of order.
-        status, payload, _ = self.post("/api/feedback", base)
-        self.assertEqual(status, 200, payload)
-        self.assertFalse(payload["accepted"])
-        status, payload, _ = self.post("/api/feedback", {**base, "report_seq": 0})
-        self.assertFalse(payload["accepted"])
-        status, payload, _ = self.post("/api/feedback", {
-            **base, "report_seq": 2, "lead": 0.25, "pending": 0.0, "last_seq": 1,
-            "suspended": True, "gaps": 1,
-        })
-        self.assertEqual(status, 200, payload)
-        self.assertTrue(payload["accepted"])
-        # Invalid types/values are rejected with 400 even for an active utterance.
-        for bad in (
-            {"lead": -1}, {"pending": -0.5}, {"gaps": -1}, {"gaps": 1.5},
-            {"report_seq": -1}, {"last_seq": -1}, {"suspended": 1},
-        ):
-            status, payload, _ = self.post("/api/feedback", {**base, "report_seq": 9, **bad})
-            self.assertEqual(status, 400, payload)
-        # Never leak the utterance id through the shared state snapshot.
         _status, snap, _ = _http_json(self.base, "GET", "/api/state", token=self.token, content_type="")
         self.assertNotIn("utterance_id", json.dumps(snap))
         status, _payload, _ = self.post("/api/stop", {})
         self.assertEqual(status, 200)
         self.wait_for(lambda: self.service.state == "idle")
-        status, payload, _ = self.post("/api/feedback", {**base, "report_seq": 3})
-        self.assertEqual(status, 200, payload)
-        self.assertFalse(payload["accepted"])
 
 
 class _ChapterFakeEngine(_FakeEngine):

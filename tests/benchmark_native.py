@@ -321,7 +321,7 @@ def _measure_model(repo: Path, runtime: Path, model_id: str, repeats: int,
         def start_live(uid: str) -> None:
             controller.speak(
                 model_id, PHRASE, voice_id, SPEED,
-                utterance_id=uid, mode="live", pauses_ms=None,
+                utterance_id=uid, pauses_ms=None,
             )
 
         cold = _run_utterance(controller, probe, start_live, timeout)
@@ -420,7 +420,7 @@ def _worker_main(args: argparse.Namespace) -> int:
 
 
 def _print_report(report: dict) -> None:
-    print("RealTTS native benchmark (live, no pacing, isolated settings; synthetic phrase)")
+    print("RealTTS native benchmark (live, isolated settings; synthetic phrase)")
     print(
         f"repeats={report['repeats']} speed={report['speed']} "
         f"phrase_chars={report['phrase_chars']} timeout_s={report['timeout_s']} "

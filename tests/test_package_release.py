@@ -56,7 +56,7 @@ class PackageReleaseTests(unittest.TestCase):
         _write(self.repo / "app/main.py", "print('ok')\n")
         _write(self.repo / "app/update.py", "# updater\n")
         _write(self.repo / "app/cacert.pem", "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n")
-        for name in ("chapter_store", "pacing", "performance", "generation"):
+        for name in ("chapter_store", "prepared_files", "performance", "generation"):
             _write(self.repo / f"app/core/{name}.py", f"# {name}\n")
         for name in ("app.js", "helpers.js", "index.html", "styles.css", "favicon.svg"):
             _write(self.repo / f"app/web/static/{name}", f"/* {name} */\n")
@@ -141,7 +141,7 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         for rel in (
             "app/main.py", "app/update.py", "app/cacert.pem",
-            "app/core/chapter_store.py", "app/core/pacing.py",
+            "app/core/chapter_store.py", "app/core/prepared_files.py",
             "app/core/performance.py", "app/core/generation.py",
             "app/web/static/app.js", "app/web/static/helpers.js",
             "app/web/static/index.html", "app/web/static/styles.css",
@@ -173,7 +173,7 @@ class PackageReleaseTests(unittest.TestCase):
         self.assertIn("RealTTS-Portable/.realtts-commit", names)
         self.assertIn("RealTTS-Portable/app/cacert.pem", names)
         self.assertIn("RealTTS-Portable/app/core/chapter_store.py", names)
-        self.assertIn("RealTTS-Portable/app/core/pacing.py", names)
+        self.assertIn("RealTTS-Portable/app/core/prepared_files.py", names)
         self.assertIn("RealTTS-Portable/app/core/performance.py", names)
         self.assertIn("RealTTS-Portable/app/core/generation.py", names)
         self.assertIn("RealTTS-Portable/app/web/static/helpers.js", names)
@@ -387,12 +387,12 @@ class PackageReleaseTests(unittest.TestCase):
             "git", "-C", str(self.repo),
             "-c", "user.email=test@example.invalid", "-c", "user.name=Test", "-c", "commit.gpgsign=false",
         ]
-        subprocess.run(["git", "-C", str(self.repo), "rm", "-q", "app/core/pacing.py"], check=True)
-        subprocess.run(git + ["commit", "-q", "-m", "remove pacing"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "rm", "-q", "app/core/generation.py"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "remove generation"], check=True)
         dest = self.base / "out" / "RealTTS-Portable"
         with self.assertRaises(package_release.PackageError) as ctx:
             package_release.build_package(self.repo, dest)
-        self.assertIn("app/core/pacing.py", str(ctx.exception))
+        self.assertIn("app/core/generation.py", str(ctx.exception))
         self.assertFalse(dest.exists())
 
     def test_tracked_runtime_and_private_data_never_packaged(self) -> None:
@@ -407,7 +407,7 @@ class PackageReleaseTests(unittest.TestCase):
             "voices/qwen/clones.json",
             "voices/private.wav",
             "models/weights.bin",
-            "app/core/__pycache__/pacing.cpython-312.pyc",
+            "app/core/__pycache__/prepared_files.cpython-312.pyc",
             "tests/.pytest_cache/state",
             "app/core/tmp.part",
         )

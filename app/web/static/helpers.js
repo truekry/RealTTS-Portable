@@ -469,7 +469,7 @@
       "The pronunciation dictionary is corrupted (invalid JSON): $1"],
     [/^Das Aussprache-Wörterbuch hat ein ungültiges Format\.$/,
       "The pronunciation dictionary has an invalid format."],
-    // chapter preparation, replay, generation options and feedback validation
+    // chapter preparation, replay and generation options validation
     [/^Ungültige Kapitel-Sitzung \(X-Chapter-Session muss aus genau 32 Hexzeichen bestehen\)\.$/,
       "Invalid chapter session (X-Chapter-Session must be exactly 32 hex characters)."],
     [/^Kapitel ist noch nicht fertig vorbereitet\.$/, "The chapter is not fully prepared yet."],
@@ -504,8 +504,6 @@
     [/^Unbekannte Generierungseinstellung: '(.+?)'$/, "Unknown generation setting: '$1'"],
     [/^seed muss eine ganze Zahl sein$/, "seed must be an integer"],
     [/^seed muss zwischen (-?\d+) und (-?\d+) liegen$/, "seed must be between $1 and $2"],
-    [/^Ungültiger Wiedergabemodus \(live oder balanced erwartet\)\.$/,
-      "Invalid playback mode (live or balanced expected)."],
     [/^Ungültiger Ursprung \(origin muss eine nichtnegative ganze Zahl sein\)\.$/,
       "Invalid origin (origin must be a non-negative integer)."],
     [/^Ungültiger Segmentindex\.$/, "Invalid segment index."],
@@ -756,11 +754,6 @@
     return { visible: installed || partial, partial, installed, have, partFiles };
   }
 
-  function playbackMode(value) {
-    const mode = String(value || "");
-    return mode === "balanced" ? "balanced" : "live";
-  }
-
   function parsePauseMillis(raw) {
     if (typeof raw === "number") {
       if (!Number.isFinite(raw) || !Number.isInteger(raw)) return null;
@@ -875,63 +868,19 @@
     return JSON.stringify(sorted);
   }
 
-  // Startup policy: Live/unknown keeps the configured path; Balanced can shorten only a verified fast path.
+  // Startup policy: OmniVoice/Qwen use the configured prebuffer when enabled; other engines ignore it.
   function startupPlan(input) {
     const st = input || {};
-    const mode = playbackMode(st.mode);
     const engine = String(st.engine || "");
     const supportsPrebuffer = engine === "omnivoice" || engine === "qwen";
     const prebuffer = !!st.prebuffer;
     const bufferSeconds = Math.min(12, Math.max(4, Math.round(Number(st.bufferSeconds) || 4)));
     const baseLead = engine === "omnivoice" ? 8.0 : 2.0;
     const useBuffer = supportsPrebuffer && prebuffer;
-    const existing = {
-      mode,
+    return {
       useBuffer,
-      preBufferTarget: useBuffer ? bufferSeconds : 0.0,
+      preBufferTarget: useBuffer ? bufferSeconds : 0,
       leadLimit: useBuffer ? Math.max(baseLead, bufferSeconds + 1.0) : baseLead,
-      trial: false,
-      reason: mode === "balanced" ? "unknown" : "configured",
-    };
-    if (mode !== "balanced" || !supportsPrebuffer || !prebuffer) return existing;
-    if (st.knownFast !== true) return existing;
-    const nextOutput = Number(st.nextOutputSeconds);
-    const rawJitter = st.jitterSeconds === undefined || st.jitterSeconds === null ? 0.15 : Number(st.jitterSeconds);
-    const jitter = Number.isFinite(rawJitter) ? Math.max(0, rawJitter) : 0.15;
-    if (!Number.isFinite(nextOutput) || nextOutput <= 0) return { ...existing, reason: "unknown" };
-    const estimate = nextOutput + jitter;
-    if (estimate > 1.0) return { ...existing, reason: "latency-too-high" };
-    const target = Math.min(1.0, Math.max(0.5, estimate));
-    if (target >= bufferSeconds) return existing;
-    return {
-      mode,
-      useBuffer: true,
-      preBufferTarget: target,
-      leadLimit: existing.leadLimit,
-      trial: true,
-      reason: "known-fast",
-    };
-  }
-
-  // All fields in seconds except cumulative gap count and sequence numbers.
-  function feedbackReport(input) {
-    const st = input || {};
-    const seconds = (value) => {
-      const n = Number(value);
-      return Number.isFinite(n) && n > 0 ? n : 0;
-    };
-    const count = (value) => {
-      const n = Number(value);
-      return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
-    };
-    return {
-      utterance_id: String(st.utterance_id || ""),
-      report_seq: count(st.report_seq),
-      lead: seconds(st.lead),
-      pending: seconds(st.pending),
-      last_seq: count(st.last_seq),
-      suspended: !!st.suspended,
-      gaps: count(st.gaps),
     };
   }
 
@@ -1132,10 +1081,10 @@
     cpToUtf16, utf16ToCp, normalizeNewlines, selectionLeftEdge, selectionSuffix,
     makeChapterSession, makeRequestId, isChapterCompatibleResponse, modelCleanupState,
     preparedFileName,
-    playbackMode, parsePauseMillis, parsePauses, pausesAreZero,
+    parsePauseMillis, parsePauses, pausesAreZero,
     serializePauseSettings, parseStoredPauseSettings,
     generationCapabilitiesFor, visibleAdvancedControls, validateGeneration, canonicalGeneration,
-    startupPlan, feedbackReport, scheduleGap, shouldOfferPreparation, estimateRemainingSeconds,
+    startupPlan, scheduleGap, shouldOfferPreparation, estimateRemainingSeconds,
     chapterRequestKey, chapterMatchesRequest, chapterSnapshot, chapterUsable, findChapterSegment,
     cursorChapterOffset, findChapterForCursor, chapterMetaRange,
     normalizePronunciation, staleChapterSnapshotIds,
