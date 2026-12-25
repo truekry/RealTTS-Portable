@@ -499,6 +499,9 @@ def export_book(title, author, chapters, format, output_dir, checkpoint) -> Path
     clean_author = " ".join(str(author).split()) if author is not None else ""
     safe_title = safe_name(book_title, "Ohne_Titel")
     extension = ".zip" if canonical == FORMAT_WAV_ZIP else ".m4b"
+    room = MAX_WAV_FILENAME_CHARS - len(extension)
+    if len(safe_title) > room:
+        safe_title = safe_title[:room].rstrip(" .") or "Titel"
     final_path = out_dir / f"{safe_title}{extension}"
     if final_path.exists() or is_link_path(final_path):
         raise ExportError(

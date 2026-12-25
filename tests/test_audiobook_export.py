@@ -121,12 +121,12 @@ class ZipExportTests(unittest.TestCase):
         result = exporter.export_book(
             "Die Reise: Größe", "Autorin", chapters, "wav_zip", self.out_dir, lambda: None,
         )
-        self.assertEqual(result, self.out_dir / "Die Reise_ Größe.zip")
+        self.assertEqual(result, self.out_dir / "Die Reise Größe.zip")
         self.assertEqual(sorted(p.name for p in self.out_dir.iterdir()), [result.name])
         expected = [
-            "Die Reise_ Größe_Kapitel 1.wav",
-            "Die Reise_ Größe_Kapitel 1_2.wav",
-            "Die Reise_ Größe_Kapitel_003.wav",
+            "Die Reise Größe_Kapitel 1.wav",
+            "Die Reise Größe_Kapitel 1_2.wav",
+            "Die Reise Größe_Kapitel_003.wav",
         ]
         with zipfile.ZipFile(result) as archive:
             self.assertIsNone(archive.testzip())
@@ -178,7 +178,7 @@ class ZipExportTests(unittest.TestCase):
         title = "Ü" * 120
         chapters = [("K" * 120, self.wavs[0]), ("K" * 120, self.wavs[1])]
         result = exporter.export_book(title, "", chapters, "zip", self.out_dir, None)
-        self.assertLessEqual(len(result.name), 84)
+        self.assertLessEqual(len(result.name), exporter.MAX_WAV_FILENAME_CHARS)
         with zipfile.ZipFile(result) as archive:
             names = archive.namelist()
         self.assertEqual(len(names), 2)
