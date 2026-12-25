@@ -52,6 +52,8 @@ REQUIRED_FILES = (
     "app/core/chapter_store.py",
     "app/core/audiobook_export.py",
     "app/core/audiobook_files.py",
+    "app/core/audiobook_jobs.py",
+    "app/core/audiobook_manifest.py",
     "app/core/epub.py",
     "app/core/performance.py",
     "app/core/generation.py",
