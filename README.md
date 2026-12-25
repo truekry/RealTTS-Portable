@@ -20,11 +20,11 @@
 
 ![RealTTS Portable reading a short story with OmniVoice and highlighting the current sentence](docs/screenshots/read.png)
 
-**Version 1.4.3** focuses on reliable playback, long renders and protecting saved audio. The planned feature set is complete. Future updates will focus on significant bugs and features requested by users.
+**Version 1.5** adds the Audiobook tab for converting EPUB books into chaptered audio and a global host temperature guard that pauses heavy CPU and GPU work at the configured limit.
 
 ## Quick start
 
-1. Download **`RealTTS-Portable-1.4.3-win64.zip`** from [Releases](https://github.com/truekry/RealTTS-Portable/releases/latest). Choose the Windows asset: GitHub's automatic source archives omit the embedded Python runtime.
+1. Download **`RealTTS-Portable-1.5-win64.zip`** from [Releases](https://github.com/truekry/RealTTS-Portable/releases/latest). Choose the Windows asset: GitHub's automatic source archives omit the embedded Python runtime.
 2. Extract the ZIP to a writable folder and double-click **`Start.bat`**. Keep the console open. Your browser opens at `http://127.0.0.1:8765/` by default.
 3. Open **Model Library**, choose a model, click **Download**, then **Load as active**. On later launches, pick an installed model from **Active model** in **Read**.
 4. Paste text or drop a text file into the editor. Press **Ctrl + Enter** to listen, or choose **Render** to save a WAV in **Files**.
@@ -66,7 +66,7 @@ Close RealTTS and back up your data before updating. For an exact release and ea
 
 | Installed version | How to update |
 | --- | --- |
-| **1.3.1, 1.4, 1.4.1 or 1.4.2** | Run **`Update.bat`** for the latest commit on `main`. It shows download progress, checks integrity and rolls back failed updates. It preserves user data and the embedded Python runtime. |
+| **1.3.1, 1.4, 1.4.1, 1.4.2 or 1.4.3** | Run **`Update.bat`** for the latest commit on `main`. It shows download progress, checks integrity and rolls back failed updates. It preserves user data and the embedded Python runtime. |
 | **1.2 or 1.3** | **Use a fresh ZIP.** The old updater could fall back to an unverified TLS connection. |
 
 For a fresh installation, copy the following from the closed app. To roll back, reopen the previous folder. Keep the new `config/models.json` with its corresponding program version.

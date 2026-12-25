@@ -16,7 +16,7 @@ _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _MIN_TOKEN_LENGTH = 12
 
 DEFAULT_YAML_TEXT = """\
-# RealTTS Portable 1.4 - Konfiguration
+# RealTTS Portable 1.5 - Konfiguration
 #
 # server-mode: false
 #   Die Weboberfläche ist nur auf diesem PC erreichbar (127.0.0.1). Der Browser öffnet

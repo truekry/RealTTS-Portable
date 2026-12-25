@@ -1,4 +1,4 @@
-# RealTTS Portable 1.4 - configuration
+# RealTTS Portable 1.5 - configuration
 #
 # server-mode: false
 #   The web interface is only reachable on this PC (127.0.0.1). The browser opens

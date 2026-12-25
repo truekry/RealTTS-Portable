@@ -305,7 +305,7 @@ class ModelManager:
                 offset = 0
             if offset == size:
                 return
-            headers = {"User-Agent": "RealTTS-Portable/1.4", "Accept-Encoding": "identity"}
+            headers = {"User-Agent": "RealTTS-Portable/1.5", "Accept-Encoding": "identity"}
             if offset > 0:
                 headers["Range"] = f"bytes={offset}-"
             try:
