@@ -264,16 +264,6 @@
                     <button id="audiobookOpenFilesBtn" class="btn small" type="button" data-i18n="audiobook.openFiles">Open Files</button>
                   </div>
 
-                  <div class="studio-subhead audiobook-section-head">
-                    <h3 data-i18n="audiobook.chapters">Chapters</h3>
-                    <div class="studio-actions">
-                      <button id="audiobookSelectAllBtn" class="btn small ghost" type="button" data-i18n="audiobook.selectAll">Select all</button>
-                      <button id="audiobookSelectNoneBtn" class="btn small ghost" type="button" data-i18n="audiobook.selectNone">Select none</button>
-                    </div>
-                  </div>
-                  <p id="audiobookChaptersHint" class="small muted" data-i18n="audiobook.chaptersHint">Deselect chapters you do not want to synthesize. Empty chapters are marked and cannot be selected.</p>
-                  <div id="audiobookChapters" class="audiobook-chapters"></div>
-
                   <div class="options-card audiobook-options">
                     <div class="studio-subhead">
                       <h3 data-i18n="audiobook.settingsTitle">Voice and output</h3>
@@ -323,6 +313,18 @@
                     <p class="small muted" data-i18n="audiobook.settingsNote">Voice model, voice and parameters are fixed for the job when it starts.</p>
                     <p id="audiobookStartError" class="small pause-error" role="alert" hidden></p>
                   </div>
+
+                  <section class="audiobook-chapters-section" aria-labelledby="audiobookChaptersHeading">
+                    <div class="studio-subhead audiobook-section-head">
+                      <h3 id="audiobookChaptersHeading" data-i18n="audiobook.chapters">Chapters</h3>
+                      <div class="studio-actions">
+                        <button id="audiobookSelectAllBtn" class="btn small ghost" type="button" data-i18n="audiobook.selectAll">Select all</button>
+                        <button id="audiobookSelectNoneBtn" class="btn small ghost" type="button" data-i18n="audiobook.selectNone">Select none</button>
+                      </div>
+                    </div>
+                    <p id="audiobookChaptersHint" class="small muted" data-i18n="audiobook.chaptersHint">Deselect chapters you do not want to synthesize. Empty chapters are marked and cannot be selected.</p>
+                    <div id="audiobookChapters" class="audiobook-chapters"></div>
+                  </section>
                 </div>
               </div>
             </section>

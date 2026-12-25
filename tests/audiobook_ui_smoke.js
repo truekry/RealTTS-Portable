@@ -138,6 +138,35 @@ window.addEventListener("load", async () => {
     check("empty chapter disabled+unchecked", boxes[1].disabled && !boxes[1].checked, JSON.stringify({ d: boxes[1].disabled, c: boxes[1].checked }));
     check("non-empty selected by default", boxes[0].checked && boxes[2].checked);
     check("empty badge visible", document.querySelectorAll("#audiobookChapters .badge").length === 1);
+    // Voice/output settings must precede chapters; chapters stay scrollable and flexible.
+    const optionsCard = document.querySelector("#audiobookDetail .audiobook-options");
+    const chaptersNode = document.querySelector("#audiobookChapters");
+    const chaptersHead = document.querySelector(".audiobook-section-head");
+    check("voice/output section before chapters", !!optionsCard && !!chaptersHead &&
+      !!(optionsCard.compareDocumentPosition(chaptersHead) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+      !!(optionsCard.compareDocumentPosition(chaptersNode) & Node.DOCUMENT_POSITION_FOLLOWING),
+      "options must precede chapters");
+    const chaptersStyle = getComputedStyle(chaptersNode);
+    const chaptersSection = chaptersNode.closest(".audiobook-chapters-section");
+    const chaptersSectionStyle = chaptersSection ? getComputedStyle(chaptersSection) : null;
+    check("chapters list scrolls inside its section", ["auto", "scroll"].includes(chaptersStyle.overflowY),
+      chaptersStyle.overflowY);
+    check("chapters section is flexible", !!chaptersSectionStyle && chaptersSectionStyle.display === "flex" &&
+      chaptersSectionStyle.flexDirection === "column" && Number(chaptersSectionStyle.flexGrow) >= 1,
+      chaptersSectionStyle && JSON.stringify({ display: chaptersSectionStyle.display, dir: chaptersSectionStyle.flexDirection, grow: chaptersSectionStyle.flexGrow }));
+    const chapterRow = chaptersNode.querySelector(".audiobook-chapter");
+    if (chapterRow) {
+      const extras = [];
+      for (let i = 0; i < 40; i++) {
+        const clone = chapterRow.cloneNode(true);
+        chaptersNode.append(clone);
+        extras.push(clone);
+      }
+      check("many chapters scroll within the chapter box",
+        chaptersNode.scrollHeight > chaptersNode.clientHeight,
+        JSON.stringify({ scrollHeight: chaptersNode.scrollHeight, clientHeight: chaptersNode.clientHeight }));
+      for (const extra of extras) extra.remove();
+    }
     // select none -> start error
     document.querySelector("#audiobookSelectNoneBtn").click();
     document.querySelector("#audiobookStartBtn").click();

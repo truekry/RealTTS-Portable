@@ -257,6 +257,30 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("/api/settings", body.group(1))
         self.assertNotIn("pushSettingsDebounced", body.group(1))
 
+    def test_audiobook_places_voice_settings_before_scrollable_chapters(self) -> None:
+        status, _headers, raw = self.request("GET", "/", token=None, content_type="")
+        self.assertEqual(status, 200)
+        html = raw.decode("utf-8")
+        detail = html.index('id="audiobookDetail"')
+        options = html.index('class="options-card audiobook-options"')
+        chapters = html.index('id="audiobookChapters"')
+        self.assertLess(detail, options)
+        self.assertLess(options, chapters)
+        self.assertIn('class="audiobook-chapters-section"', html)
+        _status, _headers, css = self.request("GET", "/static/styles.css", token=None, content_type="")
+        css_text = css.decode("utf-8")
+        chapters_rule = re.search(r"\.audiobook-chapters\s*\{[^}]*\}", css_text)
+        self.assertIsNotNone(chapters_rule)
+        self.assertRegex(chapters_rule.group(0), r"overflow-y:\s*(?:auto|scroll)")
+        self.assertRegex(chapters_rule.group(0), r"flex:\s*1")
+        self.assertRegex(chapters_rule.group(0), r"min-height:")
+        section_rule = re.search(r"\.audiobook-chapters-section\s*\{[^}]*\}", css_text)
+        self.assertIsNotNone(section_rule)
+        self.assertRegex(section_rule.group(0), r"display:\s*flex")
+        self.assertRegex(section_rule.group(0), r"flex-direction:\s*column")
+        self.assertRegex(section_rule.group(0), r"flex:\s*1")
+        self.assertRegex(section_rule.group(0), r"min-height:\s*0")
+
     def test_no_path_traversal(self) -> None:
         for path in ("/static/../server.py", "/static/%2e%2e/server.py", "/static/../../app/main.py", "/server.py"):
             status, _headers, _raw = self.request("GET", path, token=None, content_type="")

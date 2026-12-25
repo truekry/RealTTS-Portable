@@ -1714,6 +1714,12 @@ test("static UI wires Audiobook tab, host thermal status, temperature limit and 
   }
   assert.ok(/<input id="audiobookFileInput"[^>]*accept="\.epub,application\/epub\+zip"[^>]*multiple/.test(html));
   assert.ok(html.includes('option value="zip"') && html.includes('option value="m4b"'));
+  const audiobookOptionsIndex = html.indexOf('class="options-card audiobook-options"');
+  const audiobookChaptersIndex = html.indexOf('id="audiobookChapters"');
+  assert.ok(audiobookOptionsIndex > 0 && audiobookChaptersIndex > 0 &&
+    html.indexOf('id="audiobookDropZone"') < audiobookOptionsIndex &&
+    audiobookOptionsIndex < audiobookChaptersIndex,
+    "Voice and output settings must come after the EPUB area and before the chapter list");
   assert.ok(html.includes('id="thermalPill"') && html.includes('id="thermalText"'));
   assert.ok(html.includes("Host-CPU") && html.includes("Host-GPU"));
   const settingsStart = html.indexOf('id="tab-settings"');
@@ -1763,6 +1769,15 @@ test("static UI wires Audiobook tab, host thermal status, temperature limit and 
   assert.ok(app.includes("saveTemperatureLimit(TEMPERATURE_LIMIT_DEFAULT)"));
   assert.ok(app.includes('t("thermal.labelCpu")') && app.includes('t("thermal.labelGpu")'));
   assert.ok(css.includes(".audiobook-item") && css.includes(".audiobook-chapters") && css.includes(".thermal-pill"));
+  const audiobookChaptersRule = css.match(/\.audiobook-chapters\s*\{[^}]*\}/);
+  assert.ok(audiobookChaptersRule && /overflow-y:\s*(?:auto|scroll)/.test(audiobookChaptersRule[0]) &&
+    /flex:\s*1/.test(audiobookChaptersRule[0]) && /min-height:/.test(audiobookChaptersRule[0]),
+    "chapter list must stay flexible and scrollable");
+  const audiobookChaptersSectionRule = css.match(/\.audiobook-chapters-section\s*\{[^}]*\}/);
+  assert.ok(audiobookChaptersSectionRule && /display:\s*flex/.test(audiobookChaptersSectionRule[0]) &&
+    /flex-direction:\s*column/.test(audiobookChaptersSectionRule[0]) &&
+    /flex:\s*1/.test(audiobookChaptersSectionRule[0]) && /min-height:\s*0/.test(audiobookChaptersSectionRule[0]),
+    "chapter section must use the available flex space without pushing out settings");
   assert.ok(css.includes(".pill.danger .dot"));
   // Temperature monitoring toggle with a real confirmation dialog and liability warning.
   for (const id of [

@@ -941,8 +941,17 @@ input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: var(--focu
 .audiobook-item-main { min-width: 0; flex: 1 1 220px; display: flex; flex-direction: column; gap: 2px; }
 .audiobook-item-title { font-weight: 650; font-size: 13.5px; overflow-wrap: anywhere; }
 .audiobook-item-sub { overflow-wrap: anywhere; }
-.audiobook-detail-card { padding: 18px; display: flex; flex-direction: column; gap: 12px; }
-#audiobookDetail { display: flex; flex-direction: column; gap: 12px; }
+.audiobook-detail-card {
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+#audiobookDetail { display: flex; flex-direction: column; gap: 12px; flex: 1 1 auto; min-height: 0; }
 .audiobook-actions { justify-content: flex-end; }
 .audiobook-status {
   display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap;
@@ -958,8 +967,27 @@ input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: var(--focu
   padding: 9px 11px; border: 1px solid color-mix(in srgb, var(--success) 35%, transparent);
   border-radius: 12px; background: var(--success-soft); font-size: 13px;
 }
-.audiobook-section-head { margin-top: 4px; }
-.audiobook-chapters { display: flex; flex-direction: column; gap: 4px; max-height: 320px; overflow: auto; padding-right: 4px; }
+.audiobook-section-head { margin-top: 0; }
+.audiobook-chapters-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.audiobook-chapters {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-height: 140px;
+  overflow-y: auto;
+  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.audiobook-chapters::-webkit-scrollbar { width: 7px; }
+.audiobook-chapters::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
 .audiobook-chapter {
   display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 10px;
   border: 1px solid transparent; cursor: pointer; font-size: 13.5px;
