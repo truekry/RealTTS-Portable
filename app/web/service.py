@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import importlib
 import logging
 import math
 import os
@@ -11,11 +12,13 @@ import re
 import threading
 import time
 import uuid
+from pathlib import Path
 
 from core import clones, designs, generation, paths, pronunciation, segmentation
 from core.audiobook_files import (
     AudiobookFileIndexError, AudiobookFileStore, ID_PREFIX as AUDIOBOOK_FILE_ID_PREFIX,
 )
+from core.audiobook_jobs import AudiobookJobError, AudiobookJobManager
 from core.clones import CloneError
 from core.designs import DesignError
 from core.pronunciation import PronunciationError
@@ -199,6 +202,7 @@ class AppService:
         self._loading_for_speak = False
         self._loading_for_prepare = False
         self._model_reservation: str | None = None
+        self._engine_reservation: str | None = None
         self._active_job: dict | None = None
         self._job_serial = 0
         self._prepare_timer: threading.Timer | None = None
@@ -227,6 +231,13 @@ class AppService:
         self.playback = PlaybackController(self.manager.models(), playback_callbacks)
         self.audiobook_files = AudiobookFileStore()
         self.tasks = TaskController(self.manager, task_callbacks)
+        self._audiobook_jobs = AudiobookJobManager(
+            try_acquire_engine=self._try_acquire_audiobook_engine,
+            release_engine=self._release_audiobook_engine,
+            thermal_checkpoint=self._thermal_checkpoint,
+            output_dir=self._audiobook_output_dir,
+            register_output=self._register_audiobook_output,
+        )
 
     # -- startup -----------------------------------------------------------------
     def _initial_active_model(self) -> str | None:
@@ -247,6 +258,10 @@ class AppService:
             self.tasks.cancel_download()
         except Exception as exc:  # noqa: BLE001
             logging.debug("Download-Abbruch beim Beenden fehlgeschlagen (%s)", _exception_type(exc))
+        try:
+            self._audiobook_jobs.shutdown()
+        except Exception as exc:  # noqa: BLE001
+            logging.error("Hörbuchaufträge konnten beim Beenden nicht gestoppt werden (%s)", _exception_type(exc))
         self.playback.shutdown()
 
     # -- active job / prepare lease (lock held) ----------------------------------------
@@ -268,7 +283,96 @@ class AppService:
         self.paused = False
         self._loading_for_speak = False
         self._loading_for_prepare = False
+        self._kick_audiobooks()
         return True
+
+    # -- audiobook job hooks -----------------------------------------------------------
+    def _audiobook_output_dir(self) -> Path:
+        try:
+            module = importlib.import_module("core.audiobook_files")
+            fn = getattr(module, "output_dir", None)
+            if callable(fn):
+                return Path(fn())
+        except Exception as exc:  # noqa: BLE001 - output module may be absent before integration
+            logging.debug("Hörbuch-Ausgabeverzeichnis nicht direkt ermittelbar (%s)", _exception_type(exc))
+        return Path(paths.CACHE_DIR) / "audiobook_files"
+
+    def _register_audiobook_output(self, path, *, title, author="", format="wav_zip",
+                                   duration_seconds=0.0) -> dict:
+        store = getattr(self, "audiobook_files", None)
+        if store is None:
+            try:
+                module = importlib.import_module("core.audiobook_files")
+                store_class = getattr(module, "AudiobookFileStore")
+                store = store_class()
+                self.audiobook_files = store
+            except Exception as exc:  # noqa: BLE001
+                logging.error("Hörbuch-Dateispeicher nicht verfügbar (%s)", _exception_type(exc))
+                raise RuntimeError("Hörbuch-Dateispeicher ist nicht verfügbar.") from exc
+        filename = Path(path).name
+        try:
+            entries = store.list()
+        except Exception:  # noqa: BLE001 - let register() report index errors consistently
+            entries = None
+        if entries is not None:
+            existing = next((entry for entry in entries if entry.get("filename") == filename), None)
+            try:
+                size_matches = existing is not None and int(existing.get("size_bytes", -1)) == Path(path).stat().st_size
+            except (OSError, TypeError, ValueError):
+                size_matches = False
+            if existing is not None and size_matches:
+                # Crash between successful registration and manifest update: idempotent.
+                return dict(existing)
+        return store.register(
+            path, title=title, author=author, format=format, duration_seconds=duration_seconds,
+        )
+
+    def _thermal_checkpoint(self, cancelled=None) -> None:
+        thermal = getattr(self, "thermal", None)
+        if thermal is None:
+            return
+        checkpoint = getattr(thermal, "checkpoint", None)
+        if callable(checkpoint):
+            checkpoint(gpu_ids=(), cancelled=cancelled)
+
+    def _try_acquire_audiobook_engine(self, job_id: str) -> bool:
+        with self._lock:
+            if self._shutting_down or self._engine_reservation is not None:
+                return False
+            if self._model_reservation is not None or self.tasks.running_kind() is not None:
+                return False
+            if self.state != "idle" or self._active_job is not None:
+                return False
+            self._engine_reservation = job_id
+            return True
+
+    def _release_audiobook_engine(self, job_id: str) -> None:
+        with self._lock:
+            if self._engine_reservation == job_id:
+                self._engine_reservation = None
+
+    def _kick_audiobooks(self) -> None:
+        manager = getattr(self, "_audiobook_jobs", None)
+        if manager is None:
+            return
+        try:
+            manager.kick()
+        except Exception as exc:  # noqa: BLE001 - scheduler must never break playback/task paths
+            logging.error("Hörbuch-Steuerung fehlgeschlagen (%s)", _exception_type(exc))
+
+    def _audiobook_public(self, job: dict) -> dict:
+        return {
+            "id": str(job.get("id", "")),
+            "title": str(job.get("title", "")),
+            "author": str(job.get("author", "")),
+            "chapters": list(job.get("chapters") or []),
+            "empty_chapters": list(job.get("empty_chapters") or []),
+            "state": str(job.get("state", "error")),
+            "chapter": int(job.get("chapter", -1)),
+            "segment": int(job.get("segment", 0)),
+            "segments": int(job.get("segments", 0)),
+            "error": _sanitize_shared_error(str(job.get("error") or "")),
+        }
 
     def _cancel_prepare_timer_locked(self) -> None:
         timer = self._prepare_timer
@@ -356,6 +460,8 @@ class AppService:
                 if job.get("kind") == "prepare":
                     self._finalize_prepare_locked(job)
                 self._release_job_locked(job)
+            if state == "idle":
+                self._kick_audiobooks()
 
     def _on_status(self, message: str) -> None:
         with self._lock:
@@ -401,6 +507,7 @@ class AppService:
         # worker callback cannot deadlock with start_download/snapshot holding _lock.
         if not running:
             self._invalidate_status()
+            self._kick_audiobooks()
 
     def _invalidate_status(self) -> None:
         self._status_cache = None
@@ -686,6 +793,9 @@ class AppService:
                 last_metrics.pop("utterance_id", None)
                 last_metrics.pop("chapter_id", None)
             can_stop = self.state == "playing" or (self.state == "loading" and self._loading_for_speak)
+            audiobooks = [
+                self._audiobook_public(job) for job in self._audiobook_jobs.list_public()
+            ]
             return {
                 "version": VERSION,
                 "boot_id": BOOT_ID,
@@ -719,6 +829,7 @@ class AppService:
                 "task_active": self.tasks.running_kind() is not None,
                 "verify_result": dict(self.verify_result) if self.verify_result else None,
                 "models": models,
+                "audiobooks": audiobooks,
                 "voice_library_error": self._voice_library_error_locked(),
                 "language_labels": LANGUAGE_LABELS,
                 "language_labels_en": LANGUAGE_LABELS_EN,
@@ -739,9 +850,14 @@ class AppService:
         except ValueError as exc:
             raise ApiError(str(exc) or "Ungültige Generierungseinstellungen.") from exc
 
-    def _ensure_idle_locked(self) -> None:
+    def _ensure_idle_locked(self, allow_audiobook: bool = False) -> None:
         if self._model_reservation is not None:
             raise ApiError("Ein Modell wird gerade entladen. Bitte warten, bis der Vorgang beendet ist.", 409)
+        if not allow_audiobook and self._engine_reservation is not None:
+            raise ApiError(
+                "Ein Hörbuchauftrag nutzt gerade die Engine. Bitte warten, bis er beendet, "
+                "pausiert oder abgebrochen ist.", 409,
+            )
         if self.state != "idle":
             if self._loading_for_prepare:
                 raise ApiError(
@@ -749,7 +865,13 @@ class AppService:
                 )
             raise ApiError("Es läuft bereits eine Wiedergabe oder ein Modell wird geladen.", 409)
 
-    def _ensure_no_model_task_locked(self, own_reservation: str | None = None) -> None:
+    def _ensure_no_model_task_locked(self, own_reservation: str | None = None,
+                                     allow_audiobook: bool = False) -> None:
+        if not allow_audiobook and self._engine_reservation is not None:
+            raise ApiError(
+                "Ein Hörbuchauftrag nutzt gerade die Engine. Bitte warten, bis er beendet, "
+                "pausiert oder abgebrochen ist.", 409,
+            )
         if self._model_reservation is not None and self._model_reservation != own_reservation:
             raise ApiError(
                 "Es läuft bereits ein Download oder eine Integritätsprüfung. Bitte abwarten oder abbrechen.", 409,
@@ -757,9 +879,10 @@ class AppService:
         if self.tasks.running_kind() is not None:
             raise ApiError("Es läuft bereits ein Download oder eine Integritätsprüfung. Bitte abwarten oder abbrechen.", 409)
 
-    def _resolve_job_locked(self, voice_id, instruct, speed, volume, generation):
+    def _resolve_job_locked(self, voice_id, instruct, speed, volume, generation,
+                            allow_audiobook: bool = False):
         """Shared speak/prepare checks, voice selection and settings persistence (lock held)."""
-        self._ensure_idle_locked()
+        self._ensure_idle_locked(allow_audiobook=allow_audiobook)
         model_id = self.active_model_id
         if (self.tasks.running_kind() == "download" and self.task
                 and self.task.get("model_id") == model_id):
@@ -979,6 +1102,134 @@ class AppService:
         if not deleted:
             raise ApiError("Datei nicht gefunden.", 404)
         return {"ok": True}
+
+    # -- audiobook jobs ------------------------------------------------------------------
+    def _validate_export_format(self, fmt) -> str:
+        if not isinstance(fmt, str) or not fmt.strip():
+            raise ApiError("Ausgabeformat fehlt (zip oder m4b).")
+        raw = fmt.strip().lower()
+        try:
+            module = importlib.import_module("core.audiobook_export")
+        except Exception as exc:  # noqa: BLE001
+            logging.error("Exportmodul nicht verfügbar (%s)", _exception_type(exc))
+            raise ApiError("Exportmodul ist nicht verfügbar.", 500) from None
+        checker = getattr(module, "check_format", None)
+        if not callable(checker):
+            raise ApiError("Exportmodul ist nicht verfügbar.", 500)
+        try:
+            result = checker(raw)
+        except Exception as exc:  # noqa: BLE001 - user-facing export validation
+            message = _sanitize_shared_error(str(exc).strip()) or "Ungültiges Ausgabeformat (zip oder m4b)."
+            raise ApiError(message, 400) from None
+        if result is False:
+            raise ApiError("Ungültiges Ausgabeformat (zip oder m4b).")
+        canonical = result.strip().lower() if isinstance(result, str) and result.strip() else raw
+        canonical = {"zip": "wav_zip", "wav": "wav_zip", "wav-zip": "wav_zip"}.get(canonical, canonical)
+        if canonical not in ("wav_zip", "m4b"):
+            raise ApiError("Ungültiges Ausgabeformat (zip oder m4b).")
+        return canonical
+
+    def audiobook_import(self, path, filename=None) -> dict:
+        try:
+            job = self._audiobook_jobs.import_job(path, filename)
+        except AudiobookJobError as exc:
+            message = _sanitize_shared_error(str(exc).strip()) or "EPUB konnte nicht importiert werden."
+            raise ApiError(message, exc.status) from None
+        return self._audiobook_public(job)
+
+    def audiobook_start(self, data) -> dict:
+        if not isinstance(data, dict):
+            raise ApiError("Ungültige Auftragsdaten.")
+        job_id = str(data.get("id") or "").strip()
+        if not job_id:
+            raise ApiError("Auftrags-ID fehlt.")
+        try:
+            current = self._audiobook_jobs.job_public(job_id)
+        except AudiobookJobError as exc:
+            raise ApiError(str(exc), exc.status) from None
+        if current.get("state") != "imported":
+            raise ApiError("Dieser Auftrag wurde bereits gestartet.", 409)
+        chapter_titles = list(current.get("chapters") or [])
+        total_chapters = len(chapter_titles)
+        raw_chapters = data.get("chapters")
+        if raw_chapters is None:
+            selected_all = list(range(total_chapters))
+        elif isinstance(raw_chapters, (list, tuple)):
+            selected_all = []
+            seen: set[int] = set()
+            for item in raw_chapters:
+                if isinstance(item, bool) or not isinstance(item, int):
+                    raise ApiError("Ungültige Kapitelauswahl (0-basierte Indizes erwartet).")
+                if item < 0 or item >= total_chapters:
+                    raise ApiError("Kapitelindex liegt außerhalb des Buches.")
+                if item not in seen:
+                    seen.add(item)
+                    selected_all.append(item)
+            selected_all.sort()
+        else:
+            raise ApiError("Ungültige Kapitelauswahl (Liste 0-basierter Indizes erwartet).")
+        if not selected_all:
+            raise ApiError("Bitte mindestens ein Kapitel auswählen.")
+        empty = {int(index) for index in (current.get("empty_chapters") or [])}
+        for index in selected_all:
+            if index in empty:
+                raise ApiError(
+                    f"Kapitel „{chapter_titles[index]}“ enthält keinen Text und kann nicht "
+                    "synthetisiert werden."
+                )
+        fmt = self._validate_export_format(data.get("format"))
+        try:
+            pauses = dict(self._pauses_option(data.get("pauses_ms")))
+        except ApiError:
+            raise
+        with self._lock:
+            self._ensure_no_model_task_locked(allow_audiobook=True)
+            model_id, chosen, effective_instruct, resolved_generation = self._resolve_job_locked(
+                data.get("voice_id"), data.get("instruct"), data.get("speed"), data.get("volume"),
+                data.get("generation"), allow_audiobook=True,
+            )
+            model = self.manager.get(model_id)
+            settings = {
+                "chapters": selected_all,
+                "format": fmt,
+                "model_id": model_id,
+                "model": dict(model),
+                "voice_id": chosen.id,
+                "instruct": effective_instruct,
+                "language": chosen.language,
+                "speed": clamp(float(self.settings.get("speed")), 0.5, 2.0),
+                "volume": clamp(float(self.settings.get("volume")), 0.0, 1.0),
+                "pauses_ms": pauses,
+                "generation": dict(resolved_generation) if resolved_generation else {},
+            }
+            try:
+                public = self._audiobook_jobs.configure_start(job_id, settings, selected_all, fmt)
+            except AudiobookJobError as exc:
+                raise ApiError(str(exc), exc.status) from None
+        self._kick_audiobooks()
+        return self._audiobook_public(public)
+
+    def audiobook_action(self, data) -> dict:
+        if not isinstance(data, dict):
+            raise ApiError("Ungültige Auftragsdaten.")
+        job_id = str(data.get("id") or "").strip()
+        if not job_id:
+            raise ApiError("Auftrags-ID fehlt.")
+        action = data.get("action")
+        if not isinstance(action, str) or not action.strip():
+            raise ApiError("Aktion fehlt.")
+        action = action.strip().lower()
+        if action not in ("pause", "resume", "cancel", "retry"):
+            raise ApiError("Unbekannte Aktion.")
+        if "keep" in data and not isinstance(data.get("keep"), bool):
+            raise ApiError("Ungültiger keep-Wert (true oder false erwartet).")
+        keep = bool(data.get("keep", False))
+        try:
+            public = self._audiobook_jobs.action(job_id, action, keep)
+        except AudiobookJobError as exc:
+            raise ApiError(str(exc), exc.status) from None
+        self._kick_audiobooks()
+        return self._audiobook_public(public)
 
     def pause_playback(self) -> dict:
         with self._lock:
