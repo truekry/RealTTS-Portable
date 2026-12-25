@@ -8,25 +8,73 @@ import logging
 import os
 import shutil
 import socket
+import ssl
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from core.paths import CATALOG_FILE, MODELS_DIR, ROOT, resolve_relative
+from core.paths import APP_DIR, CATALOG_FILE, MODELS_DIR, ROOT, resolve_relative
 from core.util import format_bytes, is_link_path
 from .catalog import load_catalog
 
 ProgressCallback = Callable[[int, int, str], None]
 
+CACERT_FILE = APP_DIR / "cacert.pem"
 _HASH_CHUNK = 1024 * 1024
 _NET_CHUNK = 128 * 1024
 _MIN_FREE_MARGIN = 16 * 1024 * 1024
 _MAX_ATTEMPTS = 4
 _SOCKET_TIMEOUT = 20.0
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """Windows trust store plus bundled Mozilla CA bundle; verification always on."""
+    context = ssl.create_default_context()
+    if CACERT_FILE.is_file():
+        try:
+            context.load_verify_locations(cafile=str(CACERT_FILE))
+        except (OSError, ssl.SSLError) as exc:
+            raise DownloadError(
+                f"Mitgeliefertes CA-Bundle konnte nicht geladen werden ({CACERT_FILE}): {exc}."
+            ) from exc
+    if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
+        raise DownloadError(
+            "TLS-Zertifikats- und Hostnamenprüfung sind nicht aktiv; es wird nichts geladen."
+        )
+    return context
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow HTTPS redirects only, never downgrade to HTTP or another scheme."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        if urllib.parse.urlsplit(target).scheme.lower() != "https":
+            raise DownloadError(
+                f"Weiterleitung auf eine unsichere Adresse wurde blockiert (nur HTTPS erlaubt): {target}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _urlopen_https(request: urllib.request.Request, timeout: float, context: ssl.SSLContext):
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=context),
+        _HttpsOnlyRedirectHandler(),
+    )
+    return opener.open(request, timeout=timeout)
+
+
+def _open_url(request: urllib.request.Request, timeout: float):
+    if urllib.parse.urlsplit(request.full_url).scheme.lower() == "https":
+        return _urlopen_https(request, timeout, _ssl_context())
+    return urlopen(request, timeout=timeout)
 
 
 class DownloadError(RuntimeError):
@@ -580,7 +628,7 @@ class ModelManager:
             if offset > 0:
                 headers["Range"] = f"bytes={offset}-"
             try:
-                response = urlopen(Request(url, headers=headers), timeout=_SOCKET_TIMEOUT)
+                response = _open_url(Request(url, headers=headers), _SOCKET_TIMEOUT)
             except HTTPError as exc:
                 if exc.code == 416 and offset > 0:
                     try:

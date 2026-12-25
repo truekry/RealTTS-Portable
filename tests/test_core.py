@@ -12,12 +12,14 @@ import os
 import random
 import re
 import shutil
+import ssl
 import struct
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 import wave
 import zipfile
 from pathlib import Path
@@ -1289,6 +1291,64 @@ class DownloadTests(_TempModelsTestCase):
                     manager.download("selftest")
         self.assertIn("SHA-256", str(ctx.exception))
         self.assertTrue(self.part.exists())
+
+
+class DownloadTlsTests(unittest.TestCase):
+    def test_ssl_context_enforces_verification_and_loads_bundled_bundle(self) -> None:
+        context = manager_module._ssl_context()
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertTrue(manager_module.CACERT_FILE.is_file())
+        self.assertEqual(manager_module.CACERT_FILE.resolve(), (paths.APP_DIR / "cacert.pem").resolve())
+        self.assertGreater(context.cert_store_stats()["x509_ca"], 100)
+        text = manager_module.CACERT_FILE.read_text(encoding="utf-8", errors="replace")
+        self.assertIn("BEGIN CERTIFICATE", text)
+        self.assertGreaterEqual(text.count("BEGIN CERTIFICATE"), 100)
+
+    def test_ssl_context_without_bundle_still_verifies_and_rejects_broken_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing-ca.pem"
+            with mock.patch.object(manager_module, "CACERT_FILE", missing):
+                context = manager_module._ssl_context()
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(context.check_hostname)
+            broken = Path(tmp) / "broken-ca.pem"
+            broken.write_text("not a certificate\n", encoding="ascii")
+            with mock.patch.object(manager_module, "CACERT_FILE", broken):
+                with self.assertRaises(DownloadError) as ctx:
+                    manager_module._ssl_context()
+            self.assertIn("CA-Bundle", str(ctx.exception))
+
+    def test_open_url_uses_tls_context_for_https_and_plain_urlopen_for_http(self) -> None:
+        sentinel_context = object()
+        response = object()
+        https_req = urllib.request.Request("https://github.com/example/file.zip")
+        with mock.patch.object(manager_module, "_ssl_context", return_value=sentinel_context) as ctx, \
+                mock.patch.object(manager_module, "_urlopen_https", return_value=response) as secure, \
+                mock.patch.object(manager_module, "urlopen") as plain:
+            self.assertIs(manager_module._open_url(https_req, 7.5), response)
+            ctx.assert_called_once_with()
+            secure.assert_called_once_with(https_req, 7.5, sentinel_context)
+            plain.assert_not_called()
+        http_req = urllib.request.Request("http://127.0.0.1:1234/blob.bin")
+        with mock.patch.object(manager_module, "_ssl_context",
+                               side_effect=AssertionError("no TLS context for http")), \
+                mock.patch.object(manager_module, "urlopen", return_value=response) as plain:
+            self.assertIs(manager_module._open_url(http_req, 6.0), response)
+            plain.assert_called_once_with(http_req, timeout=6.0)
+
+    def test_https_redirect_handler_blocks_http_and_allows_https(self) -> None:
+        handler = manager_module._HttpsOnlyRedirectHandler()
+        req = urllib.request.Request("https://github.com/example/file.zip")
+        with self.assertRaises(DownloadError) as ctx:
+            handler.redirect_request(req, None, 302, "Found", {}, "http://example.test/file.zip")
+        self.assertIn("HTTPS", str(ctx.exception))
+        redirected = handler.redirect_request(
+            req, None, 302, "Found", {},
+            "https://objects.githubusercontent.com/example/file.zip",
+        )
+        self.assertIsNotNone(redirected)
+        self.assertEqual(redirected.full_url, "https://objects.githubusercontent.com/example/file.zip")
 
 
 class ArchiveModelTests(_TempModelsTestCase):
