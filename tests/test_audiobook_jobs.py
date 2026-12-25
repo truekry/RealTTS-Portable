@@ -99,19 +99,29 @@ def _make_fake_export() -> types.ModuleType:
     def export_book(title, author, chapters, format, output_dir, checkpoint):
         state = module.state
         pairs = [(str(chapter_title), str(path)) for chapter_title, path in chapters]
-        state["calls"].append({
+        call = {
             "title": title, "author": author, "chapters": pairs,
             "format": format, "output_dir": str(output_dir),
-        })
+        }
+        state["calls"].append(call)
         if callable(checkpoint):
             checkpoint()
         if state["fail_remaining"] > 0:
             state["fail_remaining"] -= 1
             raise ExportError(state["fail_message"])
+        chapter_wavs = []
         for chapter_title, raw_path in pairs:
             path = Path(raw_path)
             if not path.is_file() or path.stat().st_size <= 44:
                 raise ExportError(f"Kapitel {chapter_title!r} fehlt oder ist leer.")
+            with wave.open(str(path), "rb") as reader:
+                chapter_wavs.append({
+                    "channels": reader.getnchannels(),
+                    "sampwidth": reader.getsampwidth(),
+                    "framerate": reader.getframerate(),
+                    "frames": reader.getnframes(),
+                })
+        call["chapter_wavs"] = chapter_wavs
         epub_module = importlib.import_module("core.epub")
         safe = epub_module.safe_name(title or "Ohne_Titel", "Ohne_Titel")
         extension = ".zip" if format == "wav_zip" else ".m4b"
@@ -510,6 +520,8 @@ class AudiobookJobsTests(unittest.TestCase):
         output_dir = self.fake_files.output_dir()
         final_path = output_dir / "Testbuch.zip"
         self.assertTrue(final_path.is_file())
+        job_dir = self.service._audiobook_jobs._store.job_dir(job["id"])
+        self.assertFalse(job_dir.exists(), "Auftragsordner muss nach done entfernt sein")
         entries = self.service.audiobook_files.list()
         self.assertEqual(len(entries), 1)
         entry = entries[0]
@@ -519,13 +531,16 @@ class AudiobookJobsTests(unittest.TestCase):
         self.assertEqual(entry["format"], "wav_zip")
         # Three 0.1 s segments plus one 0.5 s paragraph pause.
         self.assertAlmostEqual(entry["duration_seconds"], 0.8, places=2)
-        # Assembled chapter WAVs have consistent audio properties and the inserted pause.
-        chapter_a = Path(export_call["chapters"][0][1])
-        with wave.open(str(chapter_a), "rb") as reader:
-            self.assertEqual(reader.getnchannels(), 1)
-            self.assertEqual(reader.getsampwidth(), 2)
-            self.assertEqual(reader.getframerate(), 24000)
-            self.assertEqual(reader.getnframes(), 2400 + 2400 + 12000)
+        info = self.service.get_file_info(entry["id"])
+        self.assertEqual(Path(info["path"]), final_path)
+        self.assertEqual(info["size_bytes"], final_path.stat().st_size)
+        # Assembled chapter WAVs had consistent audio properties and the inserted pause.
+        chapter_wavs = export_call["chapter_wavs"]
+        self.assertEqual(len(chapter_wavs), 2)
+        self.assertEqual(chapter_wavs[0]["channels"], 1)
+        self.assertEqual(chapter_wavs[0]["sampwidth"], 2)
+        self.assertEqual(chapter_wavs[0]["framerate"], 24000)
+        self.assertEqual(chapter_wavs[0]["frames"], 2400 + 2400 + 12000)
         # Thermal guard was consulted with the documented signature.
         self.assertTrue(self.thermal.calls)
         for call in self.thermal.calls:
@@ -566,6 +581,15 @@ class AudiobookJobsTests(unittest.TestCase):
                 self.assertEqual(
                     [call["text"] for call in FakeEngine.synth_calls[before:]], expected,
                 )
+                extension = ".zip" if fmt == "zip" else ".m4b"
+                final_path = self.fake_files.output_dir() / f"Segmentbuch {fmt}{extension}"
+                self.assertTrue(final_path.is_file())
+                job_dir = self.service._audiobook_jobs._store.job_dir(job["id"])
+                self.assertFalse(job_dir.exists())
+                self.assertFalse((job_dir / "source.epub").exists())
+                entries = [entry for entry in self.service.audiobook_files.list()
+                           if entry["filename"] == final_path.name]
+                self.assertEqual(len(entries), 1)
 
     def test_engine_reservation_blocks_read_and_queues_second_job(self) -> None:
         gate = threading.Event()
@@ -739,8 +763,8 @@ class AudiobookJobsTests(unittest.TestCase):
         self._wait_state(self.service, job["id"], "done")
         self.assertEqual(len(FakeEngine.synth_calls) - calls_before, 3)
 
-    # -- restart / export / registration windows -------------------------------------
-    def test_restart_after_export_failure_finalizes_without_new_synthesis(self) -> None:
+    # -- export / registration retries (no resume across restart) ---------------------
+    def test_export_failure_retry_finalizes_without_new_synthesis(self) -> None:
         self.fake_export.state["fail_remaining"] = 1
         source = self._source([
             {"title": "Eins", "text": "Erster Satz.\n\nZweiter Satz."},
@@ -752,22 +776,21 @@ class AudiobookJobsTests(unittest.TestCase):
         self._wait_runtime_free(self.service, job["id"])
         calls_after_failure = len(FakeEngine.synth_calls)
         self.assertEqual(calls_after_failure, 2)
-        self._safe_shutdown(self.service)
+        job_dir = self.service._audiobook_jobs._store.job_dir(job["id"])
+        self.assertTrue((job_dir / "source.epub").is_file())
 
         FakeEngine.reset()
-        new_service = self._new_service()
-        loaded = self._snapshot_job(new_service, job["id"])
-        self.assertEqual(loaded["state"], "error")
-        retried = new_service.audiobook_action({"id": job["id"], "action": "retry"})
+        retried = self.service.audiobook_action({"id": job["id"], "action": "retry"})
         self.assertEqual(retried["state"], "queued")
-        done = self._wait_state(new_service, job["id"], "done")
+        done = self._wait_state(self.service, job["id"], "done")
         self.assertEqual(done["state"], "done")
         self.assertEqual(FakeEngine.load_count, 0)
         self.assertEqual(FakeEngine.synth_calls, [])
         self.assertEqual(len(self.fake_export.state["calls"]), 2)  # failed + retried export
-        self.assertEqual(len(new_service.audiobook_files.list()), 1)
+        self.assertEqual(len(self.service.audiobook_files.list()), 1)
+        self.assertFalse(job_dir.exists())
 
-    def test_restart_between_publication_and_registration_skips_export(self) -> None:
+    def test_registration_failure_retry_skips_second_export(self) -> None:
         self.fake_files.state["fail_register"] = True
         source = self._source([
             {"title": "Eins", "text": "Erster Satz."},
@@ -781,20 +804,20 @@ class AudiobookJobsTests(unittest.TestCase):
         self.assertTrue(output_path.is_file())
         self.assertEqual(self.service.audiobook_files.list(), [])
         self.assertEqual(len(self.fake_export.state["calls"]), 1)
-        self._safe_shutdown(self.service)
 
         self.fake_files.state["fail_register"] = False
-        new_service = self._new_service()
         FakeEngine.reset()
-        new_service.audiobook_action({"id": job["id"], "action": "retry"})
-        done = self._wait_state(new_service, job["id"], "done")
+        self.service.audiobook_action({"id": job["id"], "action": "retry"})
+        done = self._wait_state(self.service, job["id"], "done")
         self.assertEqual(done["state"], "done")
         # Export is not repeated because the published file already exists.
         self.assertEqual(len(self.fake_export.state["calls"]), 1)
-        entries = new_service.audiobook_files.list()
+        entries = self.service.audiobook_files.list()
         self.assertEqual([entry["filename"] for entry in entries], ["Registrierbuch.zip"])
+        job_dir = self.service._audiobook_jobs._store.job_dir(job["id"])
+        self.assertFalse(job_dir.exists())
 
-    def test_restart_after_register_before_manifest_update_is_idempotent(self) -> None:
+    def test_register_after_index_write_retry_is_idempotent(self) -> None:
         self.fake_files.state["raise_after_register"] = True
         source = self._source([
             {"title": "Eins", "text": "Erster Satz."},
@@ -806,17 +829,18 @@ class AudiobookJobsTests(unittest.TestCase):
         self._wait_runtime_free(self.service, job["id"])
         self.assertEqual(len(self.service.audiobook_files.list()), 1)
         self.assertEqual(len(self.fake_files.state["register_calls"]), 1)
-        self._safe_shutdown(self.service)
 
         self.fake_files.state["raise_after_register"] = False
-        new_service = self._new_service()
-        new_service.audiobook_action({"id": job["id"], "action": "retry"})
-        self._wait_state(new_service, job["id"], "done")
+        self.service.audiobook_action({"id": job["id"], "action": "retry"})
+        self._wait_state(self.service, job["id"], "done")
         self.assertEqual(len(self.fake_export.state["calls"]), 1)
         self.assertEqual(len(self.fake_files.state["register_calls"]), 1)
-        self.assertEqual(len(new_service.audiobook_files.list()), 1)
+        self.assertEqual(len(self.service.audiobook_files.list()), 1)
+        job_dir = self.service._audiobook_jobs._store.job_dir(job["id"])
+        self.assertFalse(job_dir.exists())
 
-    def test_shutdown_during_generation_resumes_after_restart_without_duplicates(self) -> None:
+    # -- scratch cleanup / startup discard --------------------------------------------
+    def test_shutdown_during_generation_discards_scratch_on_next_start(self) -> None:
         gate = threading.Event()
         self.addCleanup(gate.set)
         entered_second = threading.Event()
@@ -836,23 +860,119 @@ class AudiobookJobsTests(unittest.TestCase):
         job = self.service.audiobook_import(source, "neustart.epub")
         self.service.audiobook_start({"id": job["id"], "chapters": [0], "format": "zip"})
         self._wait(entered_second.is_set, message="Zweites Segment nicht erreicht")
-        gate.set()
         self._safe_shutdown(self.service)
+        gate.set()
         job_dir = self.service._audiobook_jobs._store.job_dir(job["id"])
-        self.assertFalse((job_dir / "chapters").exists() and list((job_dir / "chapters").glob("*.wav")))
+        self.assertTrue((job_dir / "source.epub").is_file())
+        manifest = job_dir / "manifest.json"
+        if manifest.is_file():
+            payload = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertNotEqual(payload.get("state"), "paused")
+            self.assertFalse(payload.get("resume_state"))
 
         FakeEngine.reset()
         new_service = self._new_service()
-        restored = self._snapshot_job(new_service, job["id"])
-        self.assertEqual(restored["state"], "paused")
-        new_service.audiobook_action({"id": job["id"], "action": "resume"})
-        done = self._wait_state(new_service, job["id"], "done")
-        self.assertEqual(done["error"], "")
-        # First segment was already validated before shutdown; only the remaining two run.
-        self.assertEqual(
-            [call["text"] for call in FakeEngine.synth_calls],
-            ["Zweiter Satz.", "Dritter Satz."],
+        self.assertFalse(job_dir.exists())
+        self.assertEqual(new_service.snapshot()["audiobooks"], [])
+        self.assertEqual(new_service.audiobook_files.list(), [])
+
+    def test_startup_discards_old_job_folders_and_keeps_finished_files(self) -> None:
+        finished_dir = self.fake_files.output_dir()
+        finished_dir.mkdir(parents=True, exist_ok=True)
+        finished = finished_dir / "Fertig.zip"
+        finished.write_bytes(b"PK-fertig")
+        finished_entry = {
+            "id": "book-" + secrets.token_hex(8),
+            "filename": "Fertig.zip",
+            "title": "Fertig",
+            "author": "",
+            "format": "wav_zip",
+            "duration_seconds": 1.0,
+            "size_bytes": finished.stat().st_size,
+            "sample_rate": 0,
+            "playable": False,
+        }
+        index_path = finished_dir / "index.json"
+        index_path.write_text(
+            json.dumps({"version": 1, "files": [finished_entry]}, ensure_ascii=False),
+            encoding="utf-8",
         )
+        file_bytes = finished.read_bytes()
+        index_bytes = index_path.read_bytes()
+
+        root = self.service._audiobook_jobs._store.root
+        root.mkdir(parents=True, exist_ok=True)
+        states = ["imported", "queued", "generating", "paused", "exporting", "error", "cancelled", "done"]
+        job_ids = []
+        for number, state in enumerate(states):
+            job_id = "ab-" + f"{number:016x}"
+            job_ids.append(job_id)
+            job_dir = root / job_id
+            (job_dir / "segments" / "000").mkdir(parents=True)
+            (job_dir / "chapters").mkdir()
+            (job_dir / "source.epub").write_bytes(b"epub-alt")
+            (job_dir / "segments" / "000" / "00000.wav").write_bytes(b"RIFFalt")
+            (job_dir / "chapters" / "000.wav").write_bytes(b"RIFFalt")
+            manifest = {
+                "version": 1,
+                "id": job_id,
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "updated_at": "2026-01-01T00:00:00+00:00",
+                "title": f"Alt {state}",
+                "author": "",
+                "chapter_titles": ["Eins"],
+                "chapter_chars": [4],
+                "empty_chapters": [],
+                "state": state,
+                "pause_reason": "restart" if state == "paused" else "",
+                "resume_state": "generating" if state in ("generating", "paused") else "",
+                "settings": None,
+                "segments": {},
+                "chapter_files": {},
+                "output": None,
+                "progress": {"chapter": 0, "segment": 0, "segments": 1},
+            }
+            (job_dir / "manifest.json").write_text(
+                json.dumps(manifest, ensure_ascii=False), encoding="utf-8",
+            )
+        unrelated = root / "keep-me.txt"
+        unrelated.write_text("bleibt", encoding="utf-8")
+
+        new_service = self._new_service()
+        for job_id in job_ids:
+            self.assertFalse((root / job_id).exists(), f"Alter Auftrag {job_id} nicht gelöscht")
+        self.assertTrue(unrelated.is_file())
+        self.assertEqual(new_service.snapshot()["audiobooks"], [])
+        entries = new_service.audiobook_files.list()
+        self.assertEqual([entry["filename"] for entry in entries], ["Fertig.zip"])
+        self.assertTrue(finished.is_file())
+        self.assertEqual(finished.read_bytes(), file_bytes)
+        self.assertEqual(index_path.read_bytes(), index_bytes)
+
+    def test_done_cleanup_failure_keeps_done_and_retries_on_restart(self) -> None:
+        source = self._source([
+            {"title": "Eins", "text": "Erster Satz."},
+        ], title="Gesperrtbuch")
+        job = self.service.audiobook_import(source, "gesperrt.epub")
+        self.service.audiobook_start({"id": job["id"], "chapters": [0], "format": "zip"})
+        with mock.patch("core.audiobook_manifest.shutil.rmtree", side_effect=PermissionError("Datei gesperrt")):
+            done = self._wait_state(self.service, job["id"], "done")
+            self._wait_runtime_free(self.service, job["id"])
+        self.assertEqual(done["state"], "done")
+        self.assertEqual(done["error"], "")
+        output_path = self.fake_files.output_dir() / "Gesperrtbuch.zip"
+        self.assertTrue(output_path.is_file())
+        entries = self.service.audiobook_files.list()
+        self.assertEqual([entry["filename"] for entry in entries], ["Gesperrtbuch.zip"])
+        job_dir = self.service._audiobook_jobs._store.job_dir(job["id"])
+        self.assertTrue(job_dir.exists())
+
+        new_service = self._new_service()
+        self.assertFalse(job_dir.exists())
+        self.assertEqual(new_service.snapshot()["audiobooks"], [])
+        entries = new_service.audiobook_files.list()
+        self.assertEqual([entry["filename"] for entry in entries], ["Gesperrtbuch.zip"])
+        self.assertTrue(output_path.is_file())
 
     # -- thermal guard ---------------------------------------------------------------
     def test_thermal_checkpoint_pauses_job_and_cancel_is_respected(self) -> None:

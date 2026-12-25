@@ -6,13 +6,14 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
 
 from . import paths
-from .util import is_link_path
+from .util import exception_type, is_link_path
 
 MANIFEST_VERSION = 1
 MANIFEST_NAME = "manifest.json"
@@ -86,33 +87,41 @@ class JobStore:
             directory.mkdir(parents=True, exist_ok=True)
             atomic_write_json(directory / MANIFEST_NAME, record)
 
-    def load_all(self) -> list[dict]:
+    def discard(self, job_id: str) -> bool:
+        """Best-effort removal of one job folder; True when nothing remains."""
+        job_id = str(job_id)
+        if not valid_job_id(job_id):
+            return False
+        directory = self._root / job_id
+        try:
+            if is_link_path(directory):
+                return False
+            if not directory.exists():
+                return True
+            if not directory.is_dir():
+                return False
+            shutil.rmtree(directory, ignore_errors=True)
+            if directory.exists():
+                logging.warning("Hörbuch-Auftragsordner bleibt gesperrt: %s", job_id)
+                return False
+        except OSError as exc:
+            logging.warning(
+                "Hörbuch-Auftragsordner nicht entfernbar (%s, %s)",
+                job_id, exception_type(exc),
+            )
+            return False
+        return True
+
+    def discard_all(self) -> None:
+        """Drop every stored job folder (restart cleanup); never touches output files."""
         root = self._root
         if not root.is_dir() or is_link_path(root):
-            return []
-        records: list[dict] = []
+            return
         try:
             entries = list(root.iterdir())
-        except OSError:
-            return []
+        except OSError as exc:
+            logging.warning("Hörbuch-Auftragsordner nicht lesbar (%s)", exception_type(exc))
+            return
         for entry in entries:
-            name = entry.name
-            if not valid_job_id(name):
-                continue
-            try:
-                if is_link_path(entry) or not entry.is_dir():
-                    continue
-                manifest = entry / MANIFEST_NAME
-                if is_link_path(manifest) or not manifest.is_file():
-                    continue
-                raw = json.loads(manifest.read_text(encoding="utf-8"))
-                if not isinstance(raw, dict) or raw.get("id") != name:
-                    logging.warning("Ungültiges Hörbuch-Manifest übersprungen: %s", name)
-                    continue
-                raw["id"] = name
-                records.append(raw)
-            except (OSError, ValueError) as exc:
-                logging.warning("Hörbuch-Manifest nicht lesbar (%s: %s)", name, type(exc).__name__)
-                continue
-        records.sort(key=lambda item: (str(item.get("created_at", "")), str(item.get("id", ""))))
-        return records
+            if valid_job_id(entry.name):
+                self.discard(entry.name)

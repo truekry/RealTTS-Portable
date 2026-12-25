@@ -227,6 +227,9 @@ class AudiobookHttpIntegrationTests(unittest.TestCase):
 
         output = self.root / "cache" / "audiobook_files" / "Die Reise.zip"
         self.assertTrue(output.is_file())
+        job_dir = self.root / "cache" / "audiobooks" / imported["id"]
+        self.assertFalse(job_dir.exists())
+        self.assertFalse((job_dir / "source.epub").exists())
         with zipfile.ZipFile(output) as archive:
             self.assertIsNone(archive.testzip())
             self.assertEqual(archive.namelist(), [
