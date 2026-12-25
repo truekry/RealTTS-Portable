@@ -413,15 +413,17 @@ class ThermalMonitorStateTests(unittest.TestCase):
         monitor.checkpoint(gpu_ids=("0", "1"))
 
     def test_missing_sensors_never_zero_and_block_only_required_sources(self) -> None:
+        # The CPU sensor is optional: without any sensor, CPU-only work may start;
+        # GPU work still requires a reading for its involved GPU.
         monitor, state, _clock = self._make(cpu=None, gpus={})
         monitor.poll_once()
         snapshot = monitor.snapshot()
         self.assertIsNone(snapshot["cpu"])
         self.assertEqual(snapshot["gpus"], {})
-        self.assertEqual(snapshot["state"], "sensor_error")
-        self.assertIn("CPU-Sensor", snapshot["reason"])
+        self.assertEqual(snapshot["state"], "ok")
+        monitor.checkpoint()
         with self.assertRaises(ThermalCancelled):
-            monitor.checkpoint(cancelled=lambda: True)
+            monitor.checkpoint(gpu_ids=("0",), cancelled=lambda: True)
 
         state["cpu"] = 50.0
         monitor.poll_once()
@@ -431,9 +433,10 @@ class ThermalMonitorStateTests(unittest.TestCase):
             monitor.checkpoint(gpu_ids=("0",), cancelled=lambda: True)
 
         state["gpus"] = {"0": None}
+        state["cpu"] = None
         monitor.poll_once()
         snapshot = monitor.snapshot()
-        self.assertEqual(snapshot["cpu"], 50.0)
+        self.assertIsNone(snapshot["cpu"])
         self.assertEqual(snapshot["gpus"], {"0": None})
         self.assertEqual(snapshot["state"], "sensor_error")
         self.assertIn("GPU-Sensor 0", snapshot["reason"])

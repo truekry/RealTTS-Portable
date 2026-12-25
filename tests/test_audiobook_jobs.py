@@ -310,6 +310,15 @@ class FakeThermal:
         self.gate: threading.Event | None = None
         self.entered = threading.Event()
         self.error: BaseException | None = None
+        self.limit = 87.0
+
+    def snapshot(self) -> dict:
+        return {
+            "cpu": None, "gpus": {}, "state": "ok", "reason": "", "limit": float(self.limit),
+        }
+
+    def shutdown(self) -> None:
+        pass
 
     def checkpoint(self, gpu_ids=(), cancelled=None) -> None:
         self.calls.append({"gpu_ids": gpu_ids, "cancelled": cancelled})
@@ -361,6 +370,7 @@ class AudiobookJobsTests(unittest.TestCase):
         service = AppService()
         self.services.append(service)
         self.addCleanup(lambda s=service: self._safe_shutdown(s))
+        service.thermal.shutdown()
         service.thermal = self.thermal
         service.audiobook_files = self.fake_files.AudiobookFileStore()
         model = next(m for m in service.manager.models() if "de" in m.get("languages", []))
@@ -834,6 +844,20 @@ class AudiobookJobsTests(unittest.TestCase):
         self.assertTrue(callable(first_call["cancelled"]))
         self.assertTrue(first_call["cancelled"]())
         self.assertEqual(FakeEngine.load_count, 0)
+
+    def test_involved_gpu_ids_only_apply_during_generation(self) -> None:
+        with mock.patch("core.audiobook_jobs.model_gpu_ids", return_value=("0",)):
+            source = self._source([
+                {"title": "Eins", "text": "Erster Satz."},
+            ], title="GPU-Buch")
+            job = self.service.audiobook_import(source, "gpu.epub")
+            self.service.audiobook_start({"id": job["id"], "chapters": [0], "format": "zip"})
+            self._wait_state(self.service, job["id"], "done")
+            self._wait_runtime_free(self.service, job["id"])
+        calls = self.thermal.calls
+        self.assertIn(("0",), [call["gpu_ids"] for call in calls])
+        self.assertEqual(calls[-1]["gpu_ids"], (),
+                         "Hostseitiger Export darf keinen GPU-Sensor voraussetzen")
 
     def test_thermal_sensor_error_sets_error_state(self) -> None:
         self.thermal.error = RuntimeError("Sensor fehlt")

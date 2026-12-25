@@ -34,6 +34,7 @@ from .audiobook_manifest import (
     JobStore,
     now_iso,
 )
+from .thermal import model_gpu_ids
 from .util import exception_type, is_link_path
 
 MAX_SEGMENT_ATTEMPTS = 2
@@ -295,6 +296,7 @@ class _Runtime:
         self.keep_intermediates = True
         self.shutdown_requested = False
         self.phase = "generating"
+        self.gpu_ids: tuple[str, ...] = ()
 
 
 class AudiobookJobManager:
@@ -883,7 +885,7 @@ class AudiobookJobManager:
             thermal_error: BaseException | None = None
             try:
                 if self._thermal_checkpoint is not None:
-                    self._thermal_checkpoint(is_cancelled)
+                    self._thermal_checkpoint(is_cancelled, runtime.gpu_ids)
             except Exception as exc:  # noqa: BLE001
                 if is_cancelled():
                     raise _JobCancelled() from exc
@@ -1179,6 +1181,7 @@ class AudiobookJobManager:
         if not isinstance(model, Mapping):
             raise _JobFailed("Modelldaten fehlen für diesen Auftrag.")
         model = dict(model)
+        runtime.gpu_ids = model_gpu_ids(model)
         voice_id = str(settings.get("voice_id") or "")
         instruct = str(settings.get("instruct") or "")
         language = str(settings.get("language") or "")
@@ -1328,7 +1331,8 @@ class AudiobookJobManager:
                         adapter.unload()
                     except Exception as exc:  # noqa: BLE001
                         logging.warning("Engine konnte nicht entladen werden (%s)", exception_type(exc))
-        # Assemble chapters and export
+        # Assemble chapters and export (host-side work, no GPU sensor required)
+        runtime.gpu_ids = ()
         self._checkpoint(runtime, "exporting")
         if runtime.cancel_event.is_set():
             raise _JobCancelled()

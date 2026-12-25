@@ -27,7 +27,7 @@ from . import generation as generation_options
 from .audio import OUTPUT_RATE, ChunkProcessor
 from .paths import LOGS_DIR, METRICS_FILE, ROOT
 from .segmentation import split_text_spans
-from .thermal import ThermalCancelled
+from .thermal import ThermalCancelled, model_gpu_ids as _model_gpu_ids
 from .util import exception_type as _exception_type, format_seconds
 
 _SILENCE_CHUNK_BYTES = 48 * 250  # 250 ms of s16le mono at 24 kHz, bounded for backpressure/cancel
@@ -122,17 +122,6 @@ def _validate_pauses(value):
 
 def _validate_generation(model: dict, value):
     return generation_options.validate_generation(model, value)
-
-
-def _model_gpu_ids(model: dict) -> tuple[str, ...]:
-    """GPUs involved when this engine runs (CPU-only engines require no GPU sensor)."""
-    engine = str((model or {}).get("engine") or "")
-    if engine == "qwen":
-        return ("0",)
-    if engine == "omnivoice":
-        backend = str(os.environ.get("REALTTS_OMNIVOICE_BACKEND", "")).strip().lower()
-        return () if backend == "cpu" else ("0",)
-    return ()
 
 
 _DICTIONARY_LOCK = threading.Lock()

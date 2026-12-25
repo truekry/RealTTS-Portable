@@ -334,13 +334,8 @@ class AppService:
             path, title=title, author=author, format=format, duration_seconds=duration_seconds,
         )
 
-    def _thermal_checkpoint(self, cancelled=None) -> None:
-        thermal = getattr(self, "thermal", None)
-        if thermal is None:
-            return
-        checkpoint = getattr(thermal, "checkpoint", None)
-        if callable(checkpoint):
-            checkpoint(gpu_ids=(), cancelled=cancelled)
+    def _thermal_checkpoint(self, cancelled=None, gpu_ids=()) -> None:
+        self.thermal.checkpoint(gpu_ids=gpu_ids, cancelled=cancelled)
 
     def _try_acquire_audiobook_engine(self, job_id: str) -> bool:
         with self._lock:

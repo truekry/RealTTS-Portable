@@ -318,6 +318,17 @@ def _normalize_gpu_ids(gpu_ids) -> tuple[str, ...]:
     return tuple(sorted(result, key=_gpu_sort_key))
 
 
+def model_gpu_ids(model: dict) -> tuple[str, ...]:
+    """GPUs involved when this engine runs (CPU-only engines require no GPU sensor)."""
+    engine = str((model or {}).get("engine") or "")
+    if engine == "qwen":
+        return ("0",)
+    if engine == "omnivoice":
+        backend = str(os.environ.get("REALTTS_OMNIVOICE_BACKEND", "")).strip().lower()
+        return () if backend == "cpu" else ("0",)
+    return ()
+
+
 class ThermalMonitor:
     """Single host-side sensor poller with shared thermal lock and cooldown."""
 
@@ -352,6 +363,7 @@ class ThermalMonitor:
         self._gpus_at: float | None = None
         self._known_gpu_ids: list[str] = []
         self._locked = False
+        self._locked_cpu = False
         self._cool_since: float | None = None
         self._state = STATE_SENSOR_ERROR
         self._reason = "Temperaturwerte werden ermittelt …"
@@ -438,8 +450,6 @@ class ThermalMonitor:
         missing: list[str] = []
         if cpu is not None:
             readings.append(("CPU", cpu))
-        else:
-            missing.append("CPU-Sensor")
         for gpu_id in self._known_gpu_ids:
             value = gpu_values.get(gpu_id)
             if value is not None:
@@ -450,7 +460,11 @@ class ThermalMonitor:
         resume = self._resume_limit_locked()
         hot = [(label, temp) for label, temp in readings if temp >= limit]
         if hot:
-            self._locked = True
+            if not self._locked:
+                self._locked = True
+                self._locked_cpu = any(label == "CPU" for label, _temp in hot)
+            elif any(label == "CPU" for label, _temp in hot):
+                self._locked_cpu = True
             self._cool_since = None
             self._state = STATE_PAUSED
             self._reason = "Pausiert – Temperatur: " + ", ".join(
@@ -459,12 +473,15 @@ class ThermalMonitor:
             )
             return
         if self._locked:
-            if missing:
+            cooling_missing = list(missing)
+            if self._locked_cpu and cpu is None:
+                cooling_missing.insert(0, "CPU-Sensor")
+            if cooling_missing:
                 self._cool_since = None
                 self._state = STATE_SENSOR_ERROR
                 self._reason = (
                     "Pausiert – Temperatur: Abkühlung nicht messbar ("
-                    + ", ".join(missing) + " nicht verfügbar)"
+                    + ", ".join(cooling_missing) + " nicht verfügbar)"
                 )
                 return
             too_warm = [(label, temp) for label, temp in readings if temp > resume]
@@ -492,6 +509,7 @@ class ThermalMonitor:
                 )
                 return
             self._locked = False
+            self._locked_cpu = False
             self._cool_since = None
         self._cool_since = None
         if missing:
@@ -500,9 +518,6 @@ class ThermalMonitor:
                 "Sensorfehler: " + ", ".join(missing)
                 + " nicht verfügbar – Start blockiert."
             )
-        elif not readings:
-            self._state = STATE_SENSOR_ERROR
-            self._reason = "Sensorfehler: Keine Temperaturwerte verfügbar – Start blockiert."
         else:
             self._state = STATE_OK
             self._reason = ""
@@ -512,8 +527,6 @@ class ThermalMonitor:
         if self._locked:
             return self._reason or "Pausiert – Temperatur"
         missing: list[str] = []
-        if self._fresh_cpu_locked(now) is None:
-            missing.append("CPU-Sensor")
         gpu_values = self._fresh_gpus_locked(now)
         for gpu_id in required_gpus:
             if gpu_values.get(gpu_id) is None:
@@ -567,8 +580,9 @@ class ThermalMonitor:
     def checkpoint(self, gpu_ids=(), cancelled=None) -> None:
         """Block until no thermal lock/sensor error applies; raise ThermalCancelled if cancelled.
 
-        ``gpu_ids`` lists the GPUs involved in the next work unit (CPU is always
-        required).  ``cancelled`` is an optional callable checked while waiting.
+        ``gpu_ids`` lists the GPUs involved in the next work unit; their sensors are
+        required. The CPU sensor is optional and only pauses when it reports a value
+        at or above the limit. ``cancelled`` is an optional callable checked while waiting.
         """
         required = _normalize_gpu_ids(gpu_ids)
         wait_timeout = min(0.2, max(0.02, self.poll_interval))
