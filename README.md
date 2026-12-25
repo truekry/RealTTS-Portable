@@ -20,22 +20,11 @@
 
 ![RealTTS Portable reading a short story with OmniVoice and highlighting the current sentence](docs/screenshots/read.png)
 
-**Version 1.5** adds the Audiobook tab for converting EPUB books into chaptered audio and a global host temperature guard that pauses heavy CPU and GPU work at the configured limit.
-
-## What's new in 1.5
-
-- **Audiobook tab:** Import EPUB 2 and EPUB 3 books through the file picker or drag-and-drop. Multiple books can be queued and are processed one after another in the background. Title, author, chapter overview and chapter selection (with empty chapters marked and disabled) are shown; voice, engine, language, output format and supported Read parameters are collected above the chapter list.
-- **Chaptered export:** Create `<title>.zip` with one WAV per selected chapter (`<title>_<chapter>.wav`), or `<title>.m4b` with title, author and chapter marks derived from the actual audio sample positions. Audiobook segmentation matches rendered-WAV paragraph segmentation; configured sentence, line and paragraph pauses are applied when chapters are assembled. WAV/ZIP works without FFmpeg.
-- **Managed FFmpeg:** A new **Others** / **Andere** category in **Model Library** provides FFmpeg (GyanD/codexffmpeg 9.1 Windows x64 build, GPL-3.0-or-later) with Download, progress, Resume, Verify, Info and Delete like a model. It is not a TTS model and cannot be activated as the active voice model. M4B export uses only the managed copy under `models/ffmpeg/`; system FFmpeg, `PATH`, environment variables, `bin/ffmpeg` and disk searches are never used. Trying M4B before downloading it shows a clear message pointing to **Model Library → Others/Andere**.
-- **Background jobs and recovery:** Audiobook jobs run in the background with Pause, Resume, Cancel (keep or delete temporary data) and Retry. Engine use is coordinated with Read and model tasks; one audiobook worker runs at a time, reuses validated segments within the running session, and retries failed segments a bounded number of times. Temporary job data—including the imported EPUB, manifest, segments and intermediate WAVs—is deleted after completion and discarded/deleted at the next app start; only finished M4B/ZIP files and their index remain in **Files**.
-- **Files integration:** Finished audiobooks appear in **Files**; ZIP archives are download-only, M4B files can be played if the browser supports AAC and can always be downloaded. Nothing is downloaded automatically, existing files are not overwritten without confirmation, and incomplete exports are never published.
-- **Global temperature guard:** A host-side service monitors CPU and GPU temperatures and applies one shared thermal lock to Read/streaming, rendered WAVs, prepared files, voice previews, model loading and downloads, Audiobook synthesis and export. Default limit **87 °C**, configurable in **Settings → Temperature monitoring** (30–110 °C, reset to 87 °C, persisted); automatic resume after 30 s at or below limit − 20 °C (67 °C by default), 2 s polling interval. NVIDIA GPUs use `nvidia-smi`; additional GPU/CPU sensors can come from LibreHardwareMonitor/OpenHardwareMonitor WMI, with an ACPI CPU fallback. CPU sensor is optional; GPU sensors are required for involved GPUs; missing or stale readings are never treated as 0 °C. Thermal pauses are applied at safe segment/paragraph boundaries and never written as silence into exported audio. A global status pill reports host temperatures and thermal state in every tab.
-- **Temperature monitoring can be disabled:** **Settings → Temperature monitoring** includes a switch to turn the guard off completely. A warning dialog explains that long, sustained tasks can heavily load the GPU, cause overheating/damage or data loss and that no liability is accepted. After confirmation no sensors are read and no task is blocked or paused by the guard; the status pill shows **Temperature monitoring disabled**. Re-enabling starts with fresh readings.
-- **Model library and settings:** New **Others/Andere** category and filter for tools such as FFmpeg; version **1.5** throughout the app and packaging. Existing 1.4.3 installations can update with `Update.bat` once 1.5 is on `main`.
+**Version 1.4.3** focuses on reliable playback, long renders and protecting saved audio. The planned feature set is complete. Future updates will focus on significant bugs and features requested by users.
 
 ## Quick start
 
-1. Download **`RealTTS-Portable-1.5-win64.zip`** from [Releases](https://github.com/truekry/RealTTS-Portable/releases/latest). Choose the Windows asset: GitHub's automatic source archives omit the embedded Python runtime.
+1. Download **`RealTTS-Portable-1.4.3-win64.zip`** from [Releases](https://github.com/truekry/RealTTS-Portable/releases/latest). Choose the Windows asset: GitHub's automatic source archives omit the embedded Python runtime.
 2. Extract the ZIP to a writable folder and double-click **`Start.bat`**. Keep the console open. Your browser opens at `http://127.0.0.1:8765/` by default.
 3. Open **Model Library**, choose a model, click **Download**, then **Load as active**. On later launches, pick an installed model from **Active model** in **Read**.
 4. Paste text or drop a text file into the editor. Press **Ctrl + Enter** to listen, or choose **Render** to save a WAV in **Files**.
@@ -50,7 +39,7 @@
 | **OmniVoice Q8_0** | Multilingual narration, voice profiles and cloning. Recommended for personal use. | CUDA or Vulkan; CPU by request | 945 MB |
 | **Qwen3-TTS** | Preset speakers, voice design or cloning, depending on the model variant. | NVIDIA GPU with a CUDA 12 compatible driver | 1.26–2.34 GB |
 
-Open **Info** in the library for languages, features, source and license. Tools that are not TTS models, such as FFmpeg for M4B export, are listed under **Others** (German: **Andere**) and cannot be loaded as the active model. Other OmniVoice variants range from 660 MB to 3.19 GB. **OmniVoice weights are licensed for non-commercial use only.** Check individual voice licenses before publishing audio.
+Open **Info** in the library for languages, features, source and license. Other OmniVoice variants range from 660 MB to 3.19 GB. **OmniVoice weights are licensed for non-commercial use only.** Check individual voice licenses before publishing audio.
 
 | Model Library | Files |
 | :---: | :---: |
@@ -71,31 +60,13 @@ Open **Info** in the library for languages, features, source and license. Tools 
 
 > **Storage limits:** Up to 200,000 characters per text and two hours per render. Saved audio has a 4 GiB quota with 512 MiB of free disk space reserved. If a render would exceed the limits, download and remove older recordings in **Files**, or split the text into shorter sections.
 
-## Audiobook
-
-Open the **Audiobook** tab, choose or drop one or more EPUB files (EPUB 2 and EPUB 3), select chapters, voice/engine, speed and the supported Read parameters, then choose an output format and press **Start**. Multiple books are processed one after another in the background; **Pause**, **Resume**, **Cancel** (keep or delete intermediate data) and **Retry** are available from the status bar. Validated audio segments are reused after a pause or an error within the running app as long as the EPUB and voice settings did not change. Temporary job data, including the imported EPUB, manifest, segments and intermediate WAVs, is deleted after completion and at the next app start; only finished M4B/ZIP files remain.
-
-- **WAV as ZIP:** one WAV per selected chapter inside `<title>.zip`, using names such as `Die Reise_Kapitel 1.wav`.
-- **M4B:** one chaptered audiobook file `<title>.m4b` with title, author and chapter marks derived from the actual audio samples. M4B export requires FFmpeg and FFprobe; download them in **Model Library → Others** (German: **Andere**) and check them with **Verify** like a model. RealTTS uses only this managed copy under `models/ffmpeg/` and never a system, `PATH`, or `REALTTS_FFMPEG`/`REALTTS_FFPROBE` FFmpeg. The download is the [GyanD/codexffmpeg](https://github.com/GyanD/codexffmpeg) 9.1 Windows x64 build based on [FFmpeg](https://github.com/FFmpeg/FFmpeg) 9.1 and is licensed under **GPL-3.0-or-later** (source code and build scripts are available at those repositories; the license text is extracted to `models/ffmpeg/LICENSE.txt`). WAV/ZIP export works without FFmpeg.
-- Finished files appear only in the **Files** tab: ZIP archives are download-only, M4B files can be played if the browser supports AAC and can always be downloaded. Nothing is downloaded automatically; existing files are never overwritten without confirmation.
-- DRM-protected, damaged or unsupported EPUBs are rejected with a message. EPUB content is never downloaded from the network, and the book text is not shortened, rewritten or sent to an LLM.
-
-## Temperature guard
-
-The backend monitors the temperature of the **host PC** (where RealTTS runs) and pauses all compute work — reading, rendered WAVs, voice previews, model loading and Audiobook jobs — at the configured limit. The default is **87 °C**; it can be changed under **Settings → Temperature monitoring** (allowed range 30–110 °C, reset to 87 °C). Work resumes automatically once all monitored sensors stay at or below **limit − 20 °C** (67 °C by default) for **30 seconds**. The state and sensor values are delivered by the host to every browser client.
-
-- **Sensors:** NVIDIA GPUs via `nvidia-smi`; AMD/Intel GPUs and CPU package/core temperature via the WMI namespaces of a running LibreHardwareMonitor/OpenHardwareMonitor (`root/LibreHardwareMonitor` or `root/OpenHardwareMonitor`); CPU fallback via the ACPI thermal zone (`MSAcpi_ThermalZoneTemperature`, usually requires administrator rights and may be unavailable).
-- **Missing or stale sensor values are never treated as 0 °C.** The CPU sensor is optional: without one, Host-CPU stays `–` and CPU temperature cannot trigger a pause. GPU sensors are required for every involved GPU; a missing or stale GPU reading blocks the start (or pauses a running job) and the reason is shown. CPU-only engines such as Piper do not require a GPU sensor; GPU engines require a reading for the involved GPU.
-- The guard is an application-level threshold, not a replacement for hardware/driver protection. It does not control fans or clocks and does not insert thermal pauses into exported audio files.
-- **Disabling:** Under **Settings → Temperature monitoring**, the switch **Temperature monitoring active** turns the guard off completely. A confirmation dialog warns first: long or continuous tasks can heavily load the GPU and may cause overheating or damage; no liability is accepted for hardware damage, data loss or other damages. After confirmation, no CPU/GPU sensors are read and no task is paused or blocked by the guard; the status pill shows **Temperature monitoring disabled**. Re-enabling starts sensor polling again with fresh readings and resets any previous thermal lock or cooldown.
-
 ## Updating and rollback
 
 Close RealTTS and back up your data before updating. For an exact release and easy rollback, extract the new ZIP into a **new folder** and keep the previous one.
 
 | Installed version | How to update |
 | --- | --- |
-| **1.3.1, 1.4, 1.4.1, 1.4.2 or 1.4.3** | Run **`Update.bat`** for the latest commit on `main`. It shows download progress, checks integrity and rolls back failed updates. It preserves user data and the embedded Python runtime. |
+| **1.3.1, 1.4, 1.4.1 or 1.4.2** | Run **`Update.bat`** for the latest commit on `main`. It shows download progress, checks integrity and rolls back failed updates. It preserves user data and the embedded Python runtime. |
 | **1.2 or 1.3** | **Use a fresh ZIP.** The old updater could fall back to an unverified TLS connection. |
 
 For a fresh installation, copy the following from the closed app. To roll back, reopen the previous folder. Keep the new `config/models.json` with its corresponding program version.
