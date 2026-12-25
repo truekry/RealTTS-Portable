@@ -57,7 +57,8 @@ class PackageReleaseTests(unittest.TestCase):
         _write(self.repo / "app/update.py", "# updater\n")
         _write(self.repo / "app/cacert.pem", "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n")
         for name in ("chapter_store", "prepared_files", "performance", "generation",
-                     "audiobook_export", "audiobook_files", "epub"):
+                     "audiobook_export", "audiobook_files", "audiobook_jobs", "audiobook_manifest",
+                     "thermal", "epub"):
             _write(self.repo / f"app/core/{name}.py", f"# {name}\n")
         for name in ("app.js", "helpers.js", "index.html", "styles.css", "favicon.svg"):
             _write(self.repo / f"app/web/static/{name}", f"/* {name} */\n")
@@ -167,7 +168,9 @@ class PackageReleaseTests(unittest.TestCase):
         for rel in (
             "app/main.py", "app/update.py", "app/cacert.pem",
             "app/core/chapter_store.py", "app/core/prepared_files.py",
-            "app/core/audiobook_export.py", "app/core/audiobook_files.py", "app/core/epub.py",
+            "app/core/audiobook_export.py", "app/core/audiobook_files.py",
+            "app/core/audiobook_jobs.py", "app/core/audiobook_manifest.py",
+            "app/core/thermal.py", "app/core/epub.py",
             "app/core/performance.py", "app/core/generation.py",
             "app/web/static/app.js", "app/web/static/helpers.js",
             "app/web/static/index.html", "app/web/static/styles.css",
