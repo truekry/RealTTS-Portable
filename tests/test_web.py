@@ -3419,32 +3419,31 @@ class HardeningWebTests(unittest.TestCase):
 
     # -- finding 8 -----------------------------------------------------------
     def test_settings_validation_is_atomic_and_strict(self) -> None:
+        expected = {"volume": 0.8, "speed": 1.0, "temperature_limit": 87.0, "thermal_monitoring": True}
         for body in (
             {"speed": True, "volume": False},
             {"volume": "laut", "speed": 1.5},
             {"volume": 0.5, "speed": "schnell"},
             {"volume": None, "speed": "nan"},
+            {"thermal_monitoring": "false", "volume": 0.3},
+            {"thermal_monitoring": 0, "speed": 1.4},
+            {"thermal_monitoring": 1, "temperature_limit": 75},
+            {"thermal_monitoring": None, "volume": 0.3},
         ):
             status, payload, _ = self.post("/api/settings", body)
             self.assertEqual(status, 400, (body, payload))
-            self.assertEqual(
-                self.state()["settings"], {"volume": 0.8, "speed": 1.0, "temperature_limit": 87.0},
-            )
+            self.assertEqual(self.state()["settings"], expected)
         raw = b'{"speed": NaN, "volume": 0.5}'
         status, payload, _ = _http_json(
             self.base, "POST", "/api/settings", None, token=self.token, origin=self.base,
             raw_body=raw, content_type="application/json",
         )
         self.assertEqual(status, 400, payload)
-        self.assertEqual(
-            self.state()["settings"], {"volume": 0.8, "speed": 1.0, "temperature_limit": 87.0},
-        )
+        self.assertEqual(self.state()["settings"], expected)
         status, payload, _ = self.post("/api/speak", {"text": "Hallo.", "speed": 1.5, "volume": "laut"})
         self.assertEqual(status, 400, payload)
         self.assertEqual(self.state()["state"], "idle")
-        self.assertEqual(
-            self.state()["settings"], {"volume": 0.8, "speed": 1.0, "temperature_limit": 87.0},
-        )
+        self.assertEqual(self.state()["settings"], expected)
         self.assertAlmostEqual(self.service.playback.current_speed(), 1.0)
         status, payload, _ = self.post("/api/settings", {"volume": 0.4, "speed": 1.25})
         self.assertEqual(status, 200, payload)

@@ -1556,6 +1556,20 @@ test("host temperature readings never turn missing sensors into 0 °C", () => {
   assert.equal(thermalBlocking({ state: "cooling" }).kind, "cooldown");
   assert.equal(thermalBlocking({ state: "sensor_error", reason: "kein Sensor" }).kind, "sensor_error");
   assert.equal(thermalBlocking({ state: "irgendwas" }).blocked, true, "unknown thermal state must not count as safe");
+  const disabled = thermalBlocking({
+    cpu: null, gpus: {}, state: "disabled", reason: "Temperaturüberwachung deaktiviert", limit: 87,
+  });
+  assert.equal(disabled.present, true);
+  assert.equal(disabled.blocked, false);
+  assert.equal(disabled.kind, "disabled");
+  assert.equal(disabled.state, "disabled");
+  assert.equal(translateMessage("Temperaturüberwachung deaktiviert", "en"), "Temperature monitoring disabled");
+  assert.equal(translateMessage("Ungültiger Wert für thermal_monitoring (true oder false erwartet).", "en"),
+    "Invalid value for thermal_monitoring (true or false expected).");
+  // Existing blocking kinds are unchanged by the disabled state.
+  assert.equal(thermalBlocking({ state: "paused" }).blocked, true);
+  assert.equal(thermalBlocking({ state: "cooling" }).kind, "cooldown");
+  assert.equal(thermalBlocking({ state: "sensor_error" }).blocked, true);
 });
 
 test("temperature limit validation matches the host thermal range and rejects invalid input", () => {
@@ -1750,9 +1764,31 @@ test("static UI wires Audiobook tab, host thermal status, temperature limit and 
   assert.ok(app.includes('t("thermal.labelCpu")') && app.includes('t("thermal.labelGpu")'));
   assert.ok(css.includes(".audiobook-item") && css.includes(".audiobook-chapters") && css.includes(".thermal-pill"));
   assert.ok(css.includes(".pill.danger .dot"));
+  // Temperature monitoring toggle with a real confirmation dialog and liability warning.
+  for (const id of [
+    "thermalMonitoringToggle", "thermalMonitoringError", "thermalDisableDialog",
+    "thermalDisableConfirmBtn", "thermalDisableCancelBtn", "thermalDisableCloseBtn",
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `index.html missing ${id}`);
+  }
+  assert.ok(/<input id="thermalMonitoringToggle"[^>]*type="checkbox"[^>]*checked/.test(html));
+  assert.ok(html.includes('id="thermalDisableDialog"') && html.includes("<dialog"));
+  assert.ok(html.indexOf('id="thermalMonitoringToggle"') > settingsStart);
+  assert.ok(app.includes('api("/api/settings", { thermal_monitoring: !!enabled })'));
+  assert.ok(app.includes("openThermalDisableDialog") && app.includes("closeThermalDisableDialog"));
+  assert.ok(app.includes("thermalDisableDialog") && app.includes("showModal"));
+  assert.ok(app.includes("saveThermalMonitoring(false)") && app.includes("saveThermalMonitoring(true)"));
+  assert.ok(app.includes('t("thermal.disabled")'));
+  assert.ok(css.includes(".thermal-dialog-warning") && css.includes(".thermal-dialog-actions"));
   for (const key of ["nav.audiobook", "audiobook.pauseManual", "audiobook.pauseThermal", "audiobook.pauseSensor",
-    "settings.temperatureLimit", "thermal.sensorError", "files.m4bUnsupported"]) {
+    "settings.temperatureLimit", "thermal.sensorError", "files.m4bUnsupported",
+    "thermal.disabled", "settings.thermalToggle", "settings.thermalDisableTitle",
+    "settings.thermalDisableWarning", "settings.thermalDisableConfirm", "settings.thermalDisableCancel"]) {
     assert.ok(app.includes(`"${key}":`), `missing i18n key ${key}`);
   }
   assert.ok(app.includes('"nav.audiobook": "Audiobook"') && app.includes('"nav.audiobook": "Hörbuch"'));
+  assert.ok(app.includes('"thermal.disabled": "Temperature monitoring disabled"'));
+  assert.ok(app.includes('"thermal.disabled": "Temperaturüberwachung deaktiviert"'));
+  assert.ok(app.includes('"settings.thermalDisableWarning": "Without temperature monitoring'));
+  assert.ok(app.includes('"settings.thermalDisableWarning": "Ohne Temperaturüberwachung'));
 });

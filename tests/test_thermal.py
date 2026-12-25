@@ -210,6 +210,26 @@ class TemperatureLimitSettingsTests(unittest.TestCase):
             settings.set("temperature_limit", 200)
         self.assertEqual(settings.get("temperature_limit"), 75.0)
 
+    def test_thermal_monitoring_default_persist_and_validation(self) -> None:
+        self.assertIs(Settings(self.path).get("thermal_monitoring"), True)
+        settings = Settings(self.path)
+        settings.set("thermal_monitoring", False)
+        self.assertIs(settings.get("thermal_monitoring"), False)
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertIs(saved["thermal_monitoring"], False)
+        self.assertIs(Settings(self.path).get("thermal_monitoring"), False)
+        settings.set("thermal_monitoring", True)
+        self.assertIs(Settings(self.path).get("thermal_monitoring"), True)
+        for bad in ("false", "true", 0, 1, None, [], {}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    settings.set("thermal_monitoring", bad)
+                self.assertIs(settings.get("thermal_monitoring"), True)
+        for bad in ("false", 0, 1, None, [], {}):
+            with self.subTest(stored=bad):
+                self.path.write_text(json.dumps({"thermal_monitoring": bad}), encoding="utf-8")
+                self.assertIs(Settings(self.path).get("thermal_monitoring"), True)
+
 
 class SensorProviderTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -478,6 +498,149 @@ class ThermalMonitorStateTests(unittest.TestCase):
         clock.advance(30.0)
         monitor.poll_once()
         self.assertEqual(monitor.snapshot()["state"], "ok")
+
+
+class ThermalMonitoringDisabledTests(unittest.TestCase):
+    def _monitor(self, *, enabled=True, start=False, cpu=45.0, gpus=None, clock=None):
+        state = {"cpu": cpu, "gpus": dict(gpus if gpus is not None else {"0": 50.0})}
+        calls = {"cpu": 0, "gpu": 0}
+
+        def read_cpu():
+            calls["cpu"] += 1
+            return state["cpu"]
+
+        def read_gpus():
+            calls["gpu"] += 1
+            return dict(state["gpus"])
+
+        monitor = ThermalMonitor(
+            limit=87.0, poll_interval=0.02, stable_seconds=30.0, stale_seconds=10.0,
+            cpu_reader=read_cpu, gpu_reader=read_gpus, clock=clock or FakeClock(),
+            start=start, enabled=enabled,
+        )
+        return monitor, state, calls
+
+    def test_disabled_constructor_stops_polling_and_checkpoint(self) -> None:
+        monitor, state, calls = self._monitor(enabled=False, start=True)
+        try:
+            time.sleep(0.1)
+            self.assertFalse(monitor.enabled)
+            self.assertIsNone(monitor._thread)
+            monitor.poll_once()
+            time.sleep(0.1)
+            self.assertEqual(calls, {"cpu": 0, "gpu": 0})
+            self.assertEqual(monitor.snapshot(), {
+                "cpu": None, "gpus": {}, "state": "disabled",
+                "reason": "Temperaturüberwachung deaktiviert", "limit": 87.0,
+            })
+            started = time.monotonic()
+            monitor.checkpoint(gpu_ids=("0",))
+            self.assertLess(time.monotonic() - started, 0.2)
+            with self.assertRaises(ThermalCancelled):
+                monitor.checkpoint(gpu_ids=("0",), cancelled=lambda: True)
+            # Missing GPU/CPU sensors cannot block or report sensor errors while disabled.
+            state["cpu"] = None
+            state["gpus"] = {"0": None}
+            monitor.checkpoint(gpu_ids=("0",))
+            self.assertEqual(monitor.snapshot()["state"], "disabled")
+        finally:
+            monitor.shutdown()
+        self.assertIsNone(monitor._thread)
+
+    def test_set_enabled_rejects_non_bool(self) -> None:
+        monitor, _state, _calls = self._monitor()
+        for bad in ("false", "true", 0, 1, None, [], {}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    monitor.set_enabled(bad)
+        self.assertTrue(monitor.enabled)
+
+    def test_disable_stops_running_polling_and_releases_waiting_checkpoint(self) -> None:
+        clock = FakeClock()
+        monitor, state, calls = self._monitor(start=True, cpu=90.0, clock=clock)
+        try:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and monitor.snapshot()["state"] != "paused":
+                time.sleep(0.01)
+            self.assertEqual(monitor.snapshot()["state"], "paused")
+            outcome: dict = {}
+
+            def worker() -> None:
+                monitor.checkpoint(gpu_ids=("0",))
+                outcome["done"] = True
+
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            time.sleep(0.1)
+            self.assertNotIn("done", outcome)
+            self.assertFalse(monitor.set_enabled(False))
+            thread.join(timeout=2.0)
+            self.assertTrue(outcome.get("done"), "Checkpoint muss beim Deaktivieren freigegeben werden")
+            time.sleep(0.1)
+            calls_after_disable = dict(calls)
+            time.sleep(0.15)
+            self.assertEqual(calls, calls_after_disable, "deaktiviert darf kein Sensor mehr gelesen werden")
+            self.assertEqual(monitor.snapshot()["state"], "disabled")
+            self.assertEqual(monitor.snapshot()["cpu"], None)
+            self.assertEqual(monitor.snapshot()["gpus"], {})
+            state["cpu"] = None
+            state["gpus"] = {"0": None}
+            monitor.checkpoint(gpu_ids=("0",))
+            self.assertEqual(monitor.snapshot()["state"], "disabled")
+        finally:
+            monitor.shutdown()
+        self.assertIsNone(monitor._thread)
+
+    def test_reenable_resets_lock_and_waits_for_fresh_readings(self) -> None:
+        clock = FakeClock()
+        monitor, state, calls = self._monitor(start=False, cpu=90.0, clock=clock)
+        try:
+            monitor.poll_once()
+            self.assertEqual(monitor.snapshot()["state"], "paused")
+            monitor.set_enabled(False)
+            state["cpu"] = 50.0
+            calls_before = dict(calls)
+            self.assertTrue(monitor.set_enabled(True))
+            self.assertEqual(calls, calls_before, "Reaktivieren darf nicht selbst Sensoren lesen")
+            snapshot = monitor.snapshot()
+            self.assertIsNone(snapshot["cpu"])
+            self.assertEqual(snapshot["gpus"], {})
+            self.assertNotEqual(snapshot["state"], "ok")
+            with self.assertRaises(ThermalCancelled):
+                monitor.checkpoint(gpu_ids=("0",), cancelled=lambda: True)
+            monitor.poll_once()
+            self.assertEqual(monitor.snapshot()["state"], "ok")
+            self.assertEqual(monitor.snapshot()["cpu"], 50.0)
+            monitor.checkpoint(gpu_ids=("0",))
+        finally:
+            monitor.shutdown()
+
+    def test_reenable_with_hot_fresh_reading_locks_again(self) -> None:
+        clock = FakeClock()
+        monitor, state, _calls = self._monitor(start=False, cpu=45.0, clock=clock)
+        try:
+            monitor.poll_once()
+            self.assertEqual(monitor.snapshot()["state"], "ok")
+            monitor.set_enabled(False)
+            state["cpu"] = 91.0
+            monitor.set_enabled(True)
+            monitor.poll_once()
+            self.assertEqual(monitor.snapshot()["state"], "paused")
+            with self.assertRaises(ThermalCancelled):
+                monitor.checkpoint(gpu_ids=("0",), cancelled=lambda: True)
+        finally:
+            monitor.shutdown()
+
+    def test_shutdown_works_while_disabled(self) -> None:
+        monitor, _state, _calls = self._monitor(start=True)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and monitor.snapshot()["state"] != "ok":
+            time.sleep(0.01)
+        self.assertEqual(monitor.snapshot()["state"], "ok")
+        monitor.set_enabled(False)
+        monitor.shutdown()
+        self.assertIsNone(monitor._thread)
+        monitor.shutdown()
 
 
 class ThermalCheckpointThreadTests(unittest.TestCase):
@@ -783,6 +946,23 @@ class PlaybackThermalGateTests(unittest.TestCase):
         self._wait_for(lambda: controller.loaded_model_id() == "qwen", message="qwen load with sensor")
         self.assertEqual(_RecordingEngine.total_loads, 1)
 
+    def test_disabled_monitor_does_not_block_qwen_with_missing_gpu_sensor(self) -> None:
+        monitor, _state, _calls = ThermalMonitoringDisabledTests()._monitor(
+            enabled=False, start=True, cpu=None, gpus={"0": None},
+        )
+        self.addCleanup(monitor.shutdown)
+        qwen_model = {
+            "id": "qwen", "name": "Qwen", "engine": "qwen", "languages": ["de"],
+            "playback_buffer_seconds": 5.0,
+            "segmentation": {"max_chars": 220, "first_max_chars": 140},
+        }
+        controller = PlaybackController([qwen_model], PlaybackCallbacks(), thermal=monitor)
+        self.addCleanup(controller.shutdown)
+        controller.preload("qwen")
+        self._wait_for(lambda: controller.loaded_model_id() == "qwen", message="qwen load while disabled")
+        self.assertEqual(_RecordingEngine.total_loads, 1)
+        self.assertEqual(monitor.snapshot()["state"], "disabled")
+
     def test_prepare_resumes_after_cooldown(self) -> None:
         clock = FakeClock()
         monitor, state = _sensor_monitor(cpu=45.0, clock=clock)
@@ -866,6 +1046,46 @@ class TaskThermalGateTests(unittest.TestCase):
         self.assertEqual(calls, ["verify", "download"])
 
 
+class TaskThermalDisabledTests(unittest.TestCase):
+    def test_disabled_monitor_never_blocks_download_or_verify(self) -> None:
+        monitor, _state, _calls = ThermalMonitoringDisabledTests()._monitor(
+            enabled=False, start=True, cpu=None, gpus={"0": None},
+        )
+        self.addCleanup(monitor.shutdown)
+        events: dict = {}
+        calls: list[str] = []
+
+        class FakeManager:
+            def download(self, model_id, progress=None, cancel=None):
+                calls.append("download")
+
+            def verify(self, model_id, cancel=None):
+                calls.append("verify")
+                return True, ["ok"]
+
+        callbacks = TaskCallbacks(
+            on_download_finished=lambda model_id: events.setdefault("download_done", []).append(model_id),
+            on_verify_finished=lambda model_id, ok, messages: events.setdefault(
+                "verify_done", []).append((model_id, ok)),
+        )
+        controller = TaskController(FakeManager(), callbacks, thermal=monitor)
+        self.assertTrue(controller.start_verify("m1"))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not events.get("verify_done"):
+            time.sleep(0.01)
+        self.assertEqual(calls, ["verify"])
+        self.assertEqual(events.get("verify_done"), [("m1", True)])
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and controller.running_kind() is not None:
+            time.sleep(0.01)
+        self.assertTrue(controller.start_download("m1"))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not events.get("download_done"):
+            time.sleep(0.01)
+        self.assertEqual(calls, ["verify", "download"])
+        self.assertEqual(monitor.snapshot()["state"], "disabled")
+
+
 class AppServiceThermalTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -877,12 +1097,13 @@ class AppServiceThermalTests(unittest.TestCase):
         _RecordingEngine.after_segment = None
         _RecordingEngine.chunk_count = 1
         self.sensors = {"cpu": 45.0, "gpus": {"0": 40.0}}
+        self.cpu_reader = mock.Mock(side_effect=lambda: self.sensors["cpu"])
+        self.gpu_reader = mock.Mock(side_effect=lambda: dict(self.sensors["gpus"]))
         self._patches = _isolated_patches(self.root) + [
             mock.patch("web.service.detect_gpu",
                        return_value=GpuInfo(True, name="Fake GPU", driver="1", memory_mb=1024)),
-            mock.patch("core.thermal.read_cpu_temperature", side_effect=lambda: self.sensors["cpu"]),
-            mock.patch("core.thermal.read_gpu_temperatures",
-                       side_effect=lambda: dict(self.sensors["gpus"])),
+            mock.patch("core.thermal.read_cpu_temperature", new=self.cpu_reader),
+            mock.patch("core.thermal.read_gpu_temperatures", new=self.gpu_reader),
         ]
         original_status = ModelManager.status
 
@@ -1056,6 +1277,93 @@ class AppServiceThermalTests(unittest.TestCase):
         self._poll_until(lambda: service.state == "idle", message="speak finished")
         self.assertTrue(chunks)
         self.assertEqual(_RecordingEngine.all_texts, ["Hallo Welt."])
+
+    def test_settings_route_persists_thermal_monitoring_and_restores(self) -> None:
+        service = self._service()
+        server = create_server(service, host="127.0.0.1", port=0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            self._poll_until(lambda: service.snapshot()["thermal"]["state"] == "ok")
+            self.assertIs(service.snapshot()["settings"]["thermal_monitoring"], True)
+            for bad in ("false", "true", 0, 1, None, [], {}):
+                status, payload = _post_json(base, server.token, "/api/settings",
+                                             {"thermal_monitoring": bad, "volume": 0.2})
+                self.assertEqual(status, 400, (bad, payload))
+                self.assertIs(service.thermal.enabled, True)
+                self.assertAlmostEqual(float(service.settings.get("volume")), 0.8)
+                self.assertIs(service.settings.get("thermal_monitoring"), True)
+            status, payload = _post_json(base, server.token, "/api/settings",
+                                         {"thermal_monitoring": False, "volume": 0.6})
+            self.assertEqual(status, 200, payload)
+            self.assertIs(payload["settings"]["thermal_monitoring"], False)
+            self.assertAlmostEqual(payload["settings"]["volume"], 0.6)
+            self.assertIs(service.thermal.enabled, False)
+            saved = json.loads((self.root / "config" / "settings.json").read_text(encoding="utf-8"))
+            self.assertIs(saved["thermal_monitoring"], False)
+            self.assertAlmostEqual(saved["volume"], 0.6)
+            state = service.snapshot()
+            self.assertIs(state["settings"]["thermal_monitoring"], False)
+            self.assertEqual(state["thermal"], {
+                "cpu": None, "gpus": {}, "state": "disabled",
+                "reason": "Temperaturüberwachung deaktiviert", "limit": 87.0,
+            })
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        calls_before = (self.cpu_reader.call_count, self.gpu_reader.call_count)
+        restarted = self._service()
+        self.assertIs(restarted.thermal.enabled, False)
+        self.assertIs(restarted.snapshot()["settings"]["thermal_monitoring"], False)
+        self.assertEqual(restarted.snapshot()["thermal"]["state"], "disabled")
+        time.sleep(0.1)
+        self.assertEqual((self.cpu_reader.call_count, self.gpu_reader.call_count), calls_before)
+        # Re-enabling starts polling again and returns to fresh readings.
+        restarted.set_settings(thermal_monitoring=True)
+        self.assertIs(restarted.thermal.enabled, True)
+        self._poll_until(lambda: restarted.snapshot()["thermal"]["state"] == "ok",
+                         message="thermal polling resumed after re-enable")
+        self.assertIs(restarted.snapshot()["settings"]["thermal_monitoring"], True)
+
+    def test_disabled_monitoring_blocks_nothing_even_without_sensors(self) -> None:
+        service = self._service()
+        self._poll_until(lambda: service.snapshot()["thermal"]["state"] == "ok")
+        self.sensors["cpu"] = None
+        self.sensors["gpus"] = {"0": None}
+        service.set_settings(thermal_monitoring=False)
+        time.sleep(0.05)
+        self.assertIs(service.thermal.enabled, False)
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["thermal"]["state"], "disabled")
+        self.assertEqual(snapshot["thermal"]["reason"], "Temperaturüberwachung deaktiviert")
+        # GPU-required checkpoints must pass immediately without any sensor reading.
+        check_calls = (self.cpu_reader.call_count, self.gpu_reader.call_count)
+        service.thermal.checkpoint(gpu_ids=("0",))
+        time.sleep(0.1)
+        self.assertEqual((self.cpu_reader.call_count, self.gpu_reader.call_count), check_calls)
+        result = service.speak("Hallo Welt.")
+        self.assertTrue(result.get("ok"))
+        utterance_id = result["utterance_id"]
+        chunks: list[dict] = []
+        deadline = time.monotonic() + 5.0
+        seq = 0
+        while time.monotonic() < deadline:
+            response = service.audio_next(utterance_id, seq, 0.1)
+            if response.get("pending"):
+                continue
+            if response.get("done"):
+                service.audio_finished(utterance_id)
+                break
+            chunks.append(response)
+            seq = response["seq"]
+        self._poll_until(lambda: service.state == "idle", message="speak finished while disabled")
+        self.assertTrue(chunks)
+        self.assertEqual(_RecordingEngine.all_texts, ["Hallo Welt."])
+        self.assertEqual(service.snapshot()["thermal"]["state"], "disabled")
+        self.assertEqual(service.error_message, "")
 
     def test_activate_model_waits_for_thermal_lock(self) -> None:
         service = self._service()

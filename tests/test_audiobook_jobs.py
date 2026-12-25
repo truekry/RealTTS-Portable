@@ -859,6 +859,19 @@ class AudiobookJobsTests(unittest.TestCase):
         self.assertEqual(calls[-1]["gpu_ids"], (),
                          "Hostseitiger Export darf keinen GPU-Sensor voraussetzen")
 
+    def test_disabled_thermal_monitoring_skips_checkpoint_and_pause_state(self) -> None:
+        self.thermal.enabled = False
+        source = self._source([
+            {"title": "Eins", "text": "Erster Satz."},
+        ], title="Ohne Wächter")
+        job = self.service.audiobook_import(source, "disabled.epub")
+        self.service.audiobook_start({"id": job["id"], "chapters": [0], "format": "zip"})
+        done = self._wait_state(self.service, job["id"], "done")
+        self.assertEqual(done["error"], "")
+        self.assertEqual(self.thermal.calls, [])
+        self.assertEqual(self._snapshot_job(self.service, job["id"])["state"], "done")
+        self._wait_runtime_free(self.service, job["id"])
+
     def test_thermal_sensor_error_sets_error_state(self) -> None:
         self.thermal.error = RuntimeError("Sensor fehlt")
         source = self._source([

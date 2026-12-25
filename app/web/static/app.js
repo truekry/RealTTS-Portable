@@ -418,12 +418,24 @@
       "thermal.paused": "Thermal pause",
       "thermal.cooldown": "Cooling down",
       "thermal.sensorError": "Sensor error",
+      "thermal.disabled": "Temperature monitoring disabled",
+      "thermal.disabledTooltip": "Temperature monitoring disabled · No temperature sensors are read.",
+      "thermal.detailsDisabled": "Temperature monitoring disabled – no temperatures are read and there are no thermal pauses.",
       "thermal.limit": "Limit {limit} °C",
       "thermal.resumeAt": "Resume from {limit} °C",
       "thermal.tooltip": "{state} · Limit {limit} °C · Resume from {resume} °C · Sensors are read on the host computer only.",
       "thermal.details": "Host status: {state} · Host-CPU {cpu} · {gpus} · Limit {limit} °C · Resume from {resume} °C",
       "settings.thermal": "Temperature monitoring",
       "settings.thermalHint": "The host CPU/GPU temperature limit applies to all demanding tasks. Sensors are read on the host computer only; automatic resume happens after cooling to limit − 20 °C for 30 seconds.",
+      "settings.thermalToggle": "Temperature monitoring active",
+      "settings.thermalToggleHint": "When disabled, no temperatures are read and there are no thermal pauses; all tasks run without temperature checks.",
+      "settings.thermalToggleFailed": "Temperature monitoring could not be changed.",
+      "settings.thermalEnabledToast": "Temperature monitoring enabled.",
+      "settings.thermalDisabledToast": "Temperature monitoring disabled.",
+      "settings.thermalDisableTitle": "Disable temperature monitoring?",
+      "settings.thermalDisableWarning": "Without temperature monitoring, CPU and GPU temperatures are not read and there are no automatic thermal pauses. Long or continuous tasks can put heavy load on the GPU and may cause overheating or damage. No liability is accepted for hardware damage, data loss or other damages.",
+      "settings.thermalDisableConfirm": "Disable monitoring",
+      "settings.thermalDisableCancel": "Cancel",
       "settings.temperatureLimit": "CPU/GPU temperature limit (°C)",
       "settings.temperatureRange": "Allowed: numbers from 30 to 110 °C. Default: 87 °C.",
       "settings.temperatureInvalid": "Please enter a number between 30 and 110 °C.",
@@ -816,12 +828,24 @@
       "thermal.paused": "Thermische Pause",
       "thermal.cooldown": "Kühlt ab",
       "thermal.sensorError": "Sensorfehler",
+      "thermal.disabled": "Temperaturüberwachung deaktiviert",
+      "thermal.disabledTooltip": "Temperaturüberwachung deaktiviert · Es werden keine Temperatursensoren gelesen.",
+      "thermal.detailsDisabled": "Temperaturüberwachung deaktiviert – es werden keine Temperaturen gelesen und es gibt keine Temperaturpausen.",
       "thermal.limit": "Grenze {limit} °C",
       "thermal.resumeAt": "Fortsetzung ab {limit} °C",
       "thermal.tooltip": "{state} · Grenze {limit} °C · Fortsetzung ab {resume} °C · Sensoren werden ausschließlich auf dem Host-Computer gelesen.",
       "thermal.details": "Host-Status: {state} · Host-CPU {cpu} · {gpus} · Grenze {limit} °C · Fortsetzung ab {resume} °C",
       "settings.thermal": "Temperaturüberwachung",
       "settings.thermalHint": "Die CPU-/GPU-Temperaturgrenze des Hosts gilt für alle rechenintensiven Aufgaben. Sensoren werden ausschließlich auf dem Host-Computer gelesen; die automatische Fortsetzung erfolgt nach Abkühlung auf Grenze − 20 °C für 30 Sekunden.",
+      "settings.thermalToggle": "Temperaturüberwachung aktiv",
+      "settings.thermalToggleHint": "Ist die Überwachung deaktiviert, werden keine Temperaturen gelesen und es gibt keine Temperaturpausen; alle Aufgaben laufen ohne Temperaturprüfung.",
+      "settings.thermalToggleFailed": "Temperaturüberwachung konnte nicht geändert werden.",
+      "settings.thermalEnabledToast": "Temperaturüberwachung aktiviert.",
+      "settings.thermalDisabledToast": "Temperaturüberwachung deaktiviert.",
+      "settings.thermalDisableTitle": "Temperaturüberwachung deaktivieren?",
+      "settings.thermalDisableWarning": "Ohne Temperaturüberwachung werden CPU- und GPU-Temperaturen nicht gelesen und es gibt keine automatischen Temperaturpausen. Lange oder dauerhafte Aufgaben können die GPU stark belasten und zu Überhitzung oder Schäden führen. Für Schäden an Hardware, Datenverlust oder sonstige Schäden wird keine Haftung übernommen.",
+      "settings.thermalDisableConfirm": "Überwachung deaktivieren",
+      "settings.thermalDisableCancel": "Abbrechen",
       "settings.temperatureLimit": "CPU-/GPU-Temperaturgrenze (°C)",
       "settings.temperatureRange": "Erlaubt: Zahlen von 30 bis 110 °C. Standard: 87 °C.",
       "settings.temperatureInvalid": "Bitte eine Zahl zwischen 30 und 110 °C eingeben.",
@@ -1439,6 +1463,9 @@
     } else if (info.kind === "sensor_error") {
       stateLabel = translateMessage(info.reason) || t("thermal.sensorError");
       tone = "danger";
+    } else if (info.kind === "disabled") {
+      stateLabel = t("thermal.disabled");
+      tone = "warn";
     }
     return {
       readings, cpuText, gpuTexts, gpusText: gpuTexts.join(" · "),
@@ -1460,14 +1487,18 @@
     pill.classList.toggle("warn", view.tone === "warn");
     pill.classList.toggle("danger", view.tone === "danger");
     const parts = [];
-    if (view.stateLabel) parts.push(view.stateLabel);
-    else {
-      const work = globalWorkLabel();
-      if (work) parts.push(work);
+    if (view.kind === "disabled") {
+      parts.push(view.stateLabel);
+    } else {
+      if (view.stateLabel) parts.push(view.stateLabel);
+      else {
+        const work = globalWorkLabel();
+        if (work) parts.push(work);
+      }
+      parts.push(view.cpuText, ...view.gpuTexts);
     }
-    parts.push(view.cpuText, ...view.gpuTexts);
     text.textContent = parts.join(" · ");
-    pill.title = t("thermal.tooltip", {
+    pill.title = view.kind === "disabled" ? t("thermal.disabledTooltip") : t("thermal.tooltip", {
       state: view.stateText,
       limit: temperatureNumberText(view.limit),
       resume: temperatureNumberText(view.resume),
@@ -1479,11 +1510,21 @@
     node.hidden = !message;
     node.textContent = message || "";
   }
+  function showThermalMonitoringError(message) {
+    const node = $("thermalMonitoringError");
+    if (!node) return;
+    node.hidden = !message;
+    node.textContent = message || "";
+  }
   function renderTemperatureSettings(snap = ui.snapshot) {
     const input = $("temperatureLimitInput");
     if (!input) return;
     input.min = String(TEMPERATURE_LIMIT_MIN);
     input.max = String(TEMPERATURE_LIMIT_MAX);
+    const toggle = $("thermalMonitoringToggle");
+    if (toggle) {
+      toggle.checked = !(snap && snap.settings && snap.settings.thermal_monitoring === false);
+    }
     const persisted = snapshotTemperatureLimit(snap);
     if (ui.temperatureHold !== null && Math.abs(Number(ui.temperatureHold) - persisted) < 0.001) ui.temperatureHold = null;
     const shown = ui.temperatureHold !== null ? ui.temperatureHold : persisted;
@@ -1493,13 +1534,56 @@
     const details = $("thermalDetails");
     if (details) {
       const view = thermalDisplay(snap);
-      details.textContent = view ? t("thermal.details", {
+      if (view && view.kind === "disabled") details.textContent = t("thermal.detailsDisabled");
+      else details.textContent = view ? t("thermal.details", {
         state: view.stateText,
         cpu: formatTemperature(view.readings.cpu, UI_LANG),
         gpus: view.gpusText,
         limit: temperatureNumberText(view.limit),
         resume: temperatureNumberText(view.resume),
       }) : "";
+    }
+  }
+  function openThermalDisableDialog() {
+    const dialog = $("thermalDisableDialog");
+    if (!dialog) return;
+    if (typeof dialog.showModal === "function") {
+      if (!dialog.open) dialog.showModal();
+    } else {
+      dialog.setAttribute("open", "");
+    }
+  }
+  function closeThermalDisableDialog() {
+    const dialog = $("thermalDisableDialog");
+    if (!dialog) return;
+    if (typeof dialog.close === "function") {
+      if (dialog.open) dialog.close();
+    } else {
+      dialog.removeAttribute("open");
+    }
+  }
+  async function saveThermalMonitoring(enabled) {
+    showThermalMonitoringError("");
+    let authExpired = false;
+    try {
+      const response = await api("/api/settings", { thermal_monitoring: !!enabled });
+      if (ui.snapshot && ui.snapshot.settings && response && response.settings
+          && response.settings.thermal_monitoring !== undefined) {
+        ui.snapshot.settings.thermal_monitoring = !!response.settings.thermal_monitoring;
+      }
+      showToast(t(enabled ? "settings.thermalEnabledToast" : "settings.thermalDisabledToast"));
+    } catch (err) {
+      if (err && err.status === 403) {
+        authExpired = true;
+        handleAuthExpired();
+      } else {
+        showThermalMonitoringError(err && err.message ? err.message : t("settings.thermalToggleFailed"));
+      }
+    } finally {
+      if (!authExpired) {
+        await refreshState();
+        renderTemperatureSettings(ui.snapshot);
+      }
     }
   }
   async function saveTemperatureLimit(raw) {
@@ -2494,6 +2578,7 @@
       ui.audiobookSeedSig = "";
       ui.activeModelRendered = null;
       showTemperatureError("");
+      showThermalMonitoringError("");
       setAudiobookStartError("");
       renderHeader();
       renderModels();
@@ -4297,7 +4382,7 @@
     }
     const thermal = thermalDisplay(snap);
     const tempsNode = $("audiobookStatusTemps");
-    if (thermal) {
+    if (thermal && thermal.kind !== "disabled") {
       tempsNode.hidden = false;
       tempsNode.textContent = t("audiobook.statusTemps", {
         cpu: formatTemperature(thermal.readings.cpu, UI_LANG),
@@ -4747,6 +4832,36 @@
   });
 
   // ---------- temperature limit settings listeners ----------
+  const thermalMonitoringToggle = $("thermalMonitoringToggle");
+  if (thermalMonitoringToggle) {
+    thermalMonitoringToggle.addEventListener("change", () => {
+      showThermalMonitoringError("");
+      if (thermalMonitoringToggle.checked) {
+        saveThermalMonitoring(true);
+        return;
+      }
+      // Keep the switch on until the user explicitly confirms the warning dialog.
+      thermalMonitoringToggle.checked = true;
+      openThermalDisableDialog();
+    });
+  }
+  const thermalDisableDialog = $("thermalDisableDialog");
+  if (thermalDisableDialog) {
+    const cancelThermalDisable = () => {
+      closeThermalDisableDialog();
+      renderTemperatureSettings(ui.snapshot);
+    };
+    $("thermalDisableCancelBtn").addEventListener("click", cancelThermalDisable);
+    $("thermalDisableCloseBtn").addEventListener("click", cancelThermalDisable);
+    $("thermalDisableConfirmBtn").addEventListener("click", () => {
+      closeThermalDisableDialog();
+      saveThermalMonitoring(false);
+    });
+    thermalDisableDialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      cancelThermalDisable();
+    });
+  }
   const temperatureInput = $("temperatureLimitInput");
   $("temperatureLimitSaveBtn").addEventListener("click", () => { saveTemperatureLimit(temperatureInput.value); });
   $("temperatureLimitResetBtn").addEventListener("click", () => {

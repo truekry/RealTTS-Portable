@@ -977,6 +977,8 @@ input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: var(--focu
 }
 .thermal-settings h3 { font-size: 14px; font-weight: 700; }
 .thermal-input input[type="number"] { max-width: 110px; }
+.thermal-dialog-warning { margin: 0; line-height: 1.5; color: var(--text); }
+.thermal-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
 @media (max-width: 640px) {
   .thermal-input { flex-wrap: wrap; }
 }

@@ -31,7 +31,7 @@ window.addEventListener("error", (e) => window.__errors.push(String(e.message ||
 const snapshot = {
   version: "1.5", boot_id: "b1", state_version: 1, state: "idle", can_stop: false, paused: false,
   active_model: "m1", loaded_model: "m1",
-  settings: { volume: 0.8, speed: 1.0, temperature_limit: 87 },
+  settings: { volume: 0.8, speed: 1.0, temperature_limit: 87, thermal_monitoring: true },
   selection: { language: "de", voice_id: "v1", instruct: "" },
   active_model_info: {
     id: "m1", name: "Model", name_en: "Model", engine: "piper", mode: "normal",
@@ -78,6 +78,15 @@ window.fetch = async (url, options = {}) => {
     }
     if (body && body.speed !== undefined) snapshot.settings.speed = body.speed;
     if (body && body.volume !== undefined) snapshot.settings.volume = body.volume;
+    if (body && body.thermal_monitoring !== undefined) {
+      if (window.__failThermalToggle) {
+        return json({ ok: false, error: "Temperaturüberwachung konnte nicht geändert werden." }, 500);
+      }
+      snapshot.settings.thermal_monitoring = body.thermal_monitoring === true;
+      snapshot.thermal = snapshot.settings.thermal_monitoring
+        ? { cpu: 60, gpus: { "0": 55 }, state: "ok", reason: "", limit: snapshot.settings.temperature_limit }
+        : { cpu: null, gpus: {}, state: "disabled", reason: "Temperaturüberwachung deaktiviert", limit: snapshot.settings.temperature_limit };
+    }
     return json({ ok: true, settings: snapshot.settings });
   }
   if (url === "/api/audiobook/import") {
@@ -183,6 +192,49 @@ window.addEventListener("load", async () => {
     await sleep(100);
     const resetCall = window.__calls.filter((c) => c.url === "/api/settings" && c.body && c.body.temperature_limit !== undefined).pop();
     check("temperature reset sends 87", resetCall && resetCall.body.temperature_limit === 87, resetCall && JSON.stringify(resetCall.body));
+    // temperature monitoring toggle, warning dialog and disabled status
+    const toggle = document.querySelector("#thermalMonitoringToggle");
+    const toggleCalls = () => window.__calls.filter((c) => c.url === "/api/settings" && c.body && c.body.thermal_monitoring !== undefined);
+    const disableDialog = document.querySelector("#thermalDisableDialog");
+    check("thermal toggle on by default", toggle.checked);
+    const beforeToggle = toggleCalls().length;
+    toggle.click();
+    await sleep(30);
+    check("disable opens warning dialog", disableDialog.open, String(disableDialog.open));
+    check("warning mentions GPU load and liability", /GPU/.test(disableDialog.textContent) && /liability|Haftung/i.test(disableDialog.textContent), disableDialog.textContent);
+    check("toggle stays on while warning open", toggle.checked);
+    check("no setting saved before confirmation", toggleCalls().length === beforeToggle, String(toggleCalls().length));
+    document.querySelector("#thermalDisableCancelBtn").click();
+    await sleep(30);
+    check("cancel closes dialog and keeps toggle on", !disableDialog.open && toggle.checked);
+    check("cancel sends no thermal change", toggleCalls().length === beforeToggle, String(toggleCalls().length));
+    toggle.click();
+    await sleep(30);
+    check("warning opens again", disableDialog.open, String(disableDialog.open));
+    document.querySelector("#thermalDisableConfirmBtn").click();
+    await sleep(120);
+    const disableCall = toggleCalls().pop();
+    check("confirm sends thermal_monitoring false", disableCall && disableCall.body.thermal_monitoring === false, disableCall && JSON.stringify(disableCall.body));
+    check("toggle off after disabling", !toggle.checked);
+    const disabledPill = document.querySelector("#thermalText").textContent;
+    check("disabled pill label", /Temperature monitoring disabled|Temperaturüberwachung deaktiviert/.test(disabledPill), disabledPill);
+    check("disabled pill is not sensor error or pause", !/Sensor error|Sensorfehler|Thermal pause|Thermische Pause|Pausiert/i.test(disabledPill), disabledPill);
+    check("thermal details show disabled", /disabled|deaktiviert/i.test(document.querySelector("#thermalDetails").textContent), document.querySelector("#thermalDetails").textContent);
+    toggle.click();
+    await sleep(120);
+    const enableCall = toggleCalls().pop();
+    check("enable sends thermal_monitoring true", enableCall && enableCall.body.thermal_monitoring === true, enableCall && JSON.stringify(enableCall.body));
+    check("enable does not open warning dialog", !disableDialog.open);
+    check("toggle on after enabling", toggle.checked);
+    check("pill back to host readings", document.querySelector("#thermalText").textContent.includes("Host-CPU 60 °C"), document.querySelector("#thermalText").textContent);
+    window.__failThermalToggle = true;
+    toggle.click();
+    await sleep(30);
+    document.querySelector("#thermalDisableConfirmBtn").click();
+    await sleep(120);
+    window.__failThermalToggle = false;
+    check("toggle server error shown", !document.querySelector("#thermalMonitoringError").hidden && document.querySelector("#thermalMonitoringError").textContent.length > 0, document.querySelector("#thermalMonitoringError").textContent);
+    check("toggle reset to on after error", toggle.checked);
     // files tab
     document.querySelector("#tabBtnFiles").click();
     await sleep(120);

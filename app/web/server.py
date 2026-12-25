@@ -100,6 +100,15 @@ def _repair_flag(data: dict) -> bool:
     return value
 
 
+def _settings_request(service, data: dict) -> dict:
+    if "thermal_monitoring" in data and not isinstance(data["thermal_monitoring"], bool):
+        raise ApiError("Ungültiger Wert für thermal_monitoring (true oder false erwartet).", 400)
+    return service.set_settings(
+        data.get("volume"), data.get("speed"), data.get("temperature_limit"),
+        data.get("thermal_monitoring"),
+    )
+
+
 # Routes that receive the raw X-Chapter-Session header value as an extra argument.
 _OWNER_ROUTES = {
     "/api/speak", "/api/prepare", "/api/stop", "/api/audio/finished",
@@ -121,9 +130,7 @@ _POST_ROUTES = {
     "/api/pause": lambda s, d: s.pause_playback(),
     "/api/resume": lambda s, d: s.resume_playback(),
     "/api/stop": lambda s, d, o: s.stop_playback(d.get("request_id"), o),
-    "/api/settings": lambda s, d: s.set_settings(
-        d.get("volume"), d.get("speed"), d.get("temperature_limit")
-    ),
+    "/api/settings": lambda s, d: _settings_request(s, d),
     "/api/selection": lambda s, d: s.set_selection(d.get("voice_id"), d.get("language"), d.get("instruct")),
     "/api/audio/finished": lambda s, d, o: s.audio_finished(str(d.get("utterance_id") or ""), owner=o),
     "/api/models/download": lambda s, d: s.start_download(

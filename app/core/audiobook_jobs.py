@@ -303,11 +303,12 @@ class AudiobookJobManager:
     """Persistent queue and worker for audiobook jobs (one active worker at a time)."""
 
     def __init__(self, *, try_acquire_engine, release_engine, thermal_checkpoint=None,
-                 output_dir=None, register_output=None, root=None) -> None:
+                 thermal_enabled=None, output_dir=None, register_output=None, root=None) -> None:
         self._store = JobStore(root)
         self._try_acquire = try_acquire_engine
         self._release_engine = release_engine
         self._thermal_checkpoint = thermal_checkpoint
+        self._thermal_enabled = thermal_enabled
         self._output_dir = output_dir
         self._register_output = register_output
         self._lock = threading.RLock()
@@ -877,29 +878,34 @@ class AudiobookJobManager:
                 raise _JobCancelled()
             if runtime.pause_event.is_set():
                 continue
-            with self._lock:
-                record = self._jobs.get(job_id)
-                if record is not None and record.get("state") not in ("cancelled", "error", "done"):
-                    record["state"] = "paused"
-                    record["pause_reason"] = "thermal"
+            use_thermal = self._thermal_checkpoint is not None and (
+                self._thermal_enabled is None or bool(self._thermal_enabled())
+            )
+            if use_thermal:
+                with self._lock:
+                    record = self._jobs.get(job_id)
+                    if record is not None and record.get("state") not in ("cancelled", "error", "done"):
+                        record["state"] = "paused"
+                        record["pause_reason"] = "thermal"
             thermal_error: BaseException | None = None
             try:
-                if self._thermal_checkpoint is not None:
+                if use_thermal:
                     self._thermal_checkpoint(is_cancelled, runtime.gpu_ids)
             except Exception as exc:  # noqa: BLE001
                 if is_cancelled():
                     raise _JobCancelled() from exc
                 thermal_error = exc
             finally:
-                with self._lock:
-                    record = self._jobs.get(job_id)
-                    if (thermal_error is None and record is not None
-                            and record.get("state") == "paused"
-                            and record.get("pause_reason") == "thermal"
-                            and not runtime.pause_event.is_set()
-                            and not runtime.cancel_event.is_set()):
-                        record["state"] = phase
-                        record["pause_reason"] = ""
+                if use_thermal:
+                    with self._lock:
+                        record = self._jobs.get(job_id)
+                        if (thermal_error is None and record is not None
+                                and record.get("state") == "paused"
+                                and record.get("pause_reason") == "thermal"
+                                and not runtime.pause_event.is_set()
+                                and not runtime.cancel_event.is_set()):
+                            record["state"] = phase
+                            record["pause_reason"] = ""
             if thermal_error is not None:
                 raise _JobFailed(
                     "Temperaturwächter nicht verfügbar: " + _safe_error(thermal_error)

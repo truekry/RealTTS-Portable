@@ -620,6 +620,14 @@
                   <h3 id="thermalHeading" data-i18n="settings.thermal">Temperature monitoring</h3>
                 </div>
                 <p class="small muted" data-i18n="settings.thermalHint">The host CPU/GPU temperature limit applies to all demanding tasks. Sensors are read on the host computer only; automatic resume happens after cooling to limit − 20 °C for 30 seconds.</p>
+                <div class="field thermal-toggle">
+                  <label class="toggle-label" for="thermalMonitoringToggle">
+                    <input id="thermalMonitoringToggle" type="checkbox" checked>
+                    <span data-i18n="settings.thermalToggle">Temperature monitoring active</span>
+                  </label>
+                  <p class="small muted" data-i18n="settings.thermalToggleHint">When disabled, no temperatures are read and there are no thermal pauses; all tasks run without temperature checks.</p>
+                  <p id="thermalMonitoringError" class="small pause-error" role="alert" hidden></p>
+                </div>
                 <div class="field">
                   <label for="temperatureLimitInput" data-i18n="settings.temperatureLimit">CPU/GPU temperature limit (°C)</label>
                   <div class="pause-input thermal-input">
@@ -657,6 +665,20 @@
       <button id="modelInfoCloseBtn" class="btn ghost small" type="button" data-i18n="model.infoClose">Close</button>
     </div>
     <div id="modelInfoBody" class="model-detail model-info-body"></div>
+  </dialog>
+
+  <dialog id="thermalDisableDialog" class="model-info-dialog thermal-disable-dialog" aria-labelledby="thermalDisableTitle">
+    <div class="model-info-head">
+      <h3 id="thermalDisableTitle" data-i18n="settings.thermalDisableTitle">Disable temperature monitoring?</h3>
+      <button id="thermalDisableCloseBtn" class="btn ghost small" type="button" data-i18n="settings.thermalDisableCancel">Cancel</button>
+    </div>
+    <div class="model-detail model-info-body">
+      <p class="thermal-dialog-warning" data-i18n="settings.thermalDisableWarning">Without temperature monitoring, CPU and GPU temperatures are not read and there are no automatic thermal pauses. Long or continuous tasks can put heavy load on the GPU and may cause overheating or damage. No liability is accepted for hardware damage, data loss or other damages.</p>
+    </div>
+    <div class="thermal-dialog-actions">
+      <button id="thermalDisableCancelBtn" class="btn small ghost" type="button" data-i18n="settings.thermalDisableCancel">Cancel</button>
+      <button id="thermalDisableConfirmBtn" class="btn small primary" type="button" data-i18n="settings.thermalDisableConfirm">Disable monitoring</button>
+    </div>
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

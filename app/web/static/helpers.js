@@ -325,6 +325,8 @@
     "siehe Details": "see details",
     "Ungültiger Wert für repair (true oder false erwartet).":
       "Invalid value for repair (true or false expected).",
+    "Ungültiger Wert für thermal_monitoring (true oder false erwartet).":
+      "Invalid value for thermal_monitoring (true or false expected).",
     // Qwen3-TTS engine messages
     "Die vorherige Qwen-Synthese läuft nach dem Stopp noch. Bitte kurz warten und dann erneut vorlesen.":
       "The previous Qwen synthesis is still running after the stop. Please wait a moment and then read aloud again.",
@@ -475,6 +477,7 @@
       "Invalid temperature limit: please enter a number between $1 and $2 °C."],
     [/^Die Temperaturgrenze muss zwischen (\d+) und (\d+) °C liegen\.$/,
       "The temperature limit must be between $1 and $2 °C."],
+    [/^Temperaturüberwachung deaktiviert$/, "Temperature monitoring disabled"],
     [/^Anfrage fehlgeschlagen \(HTTP (\d+)\)\.$/, "Request failed (HTTP $1)."],
     [/^Unerwarteter Fehler: (.*)$/, "Unexpected error: $1"],
     [/^Aussprache-Eintrag „(.+?)“ gespeichert\.$/, "Pronunciation entry “$1” saved."],
@@ -872,12 +875,13 @@
     if (!readings) return { present: false, blocked: false, kind: "ok", reason: "", state: "", readings: null };
     const state = readings.state.trim().toLowerCase();
     let kind = "ok";
-    if (/sensor|error|fail|missing|unavailable|stale|lost/.test(state)) kind = "sensor_error";
+    if (state === "disabled") kind = "disabled";
+    else if (/sensor|error|fail|missing|unavailable|stale|lost/.test(state)) kind = "sensor_error";
     else if (/cool|hyster|wait/.test(state)) kind = "cooldown";
     else if (/paus|block|limit|hot|overheat|thermal|throttl|suspend/.test(state)) kind = "paused";
     else if (!state || ["ok", "normal", "ready", "active", "monitoring", "idle", "running", "healthy", "good"].includes(state)) kind = "ok";
     else kind = "paused";
-    return { present: true, blocked: kind !== "ok", kind, reason: readings.reason, state: readings.state, readings };
+    return { present: true, blocked: kind !== "ok" && kind !== "disabled", kind, reason: readings.reason, state: readings.state, readings };
   }
 
   // Matches the host thermal service range (30–110 °C, default 87 °C, resume at limit − 20 °C).

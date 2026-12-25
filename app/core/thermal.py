@@ -35,6 +35,10 @@ STATE_OK = "ok"
 STATE_PAUSED = "paused"
 STATE_COOLING = "cooling"
 STATE_SENSOR_ERROR = "sensor_error"
+STATE_DISABLED = "disabled"
+DISABLED_REASON = "Temperaturüberwachung deaktiviert"
+PENDING_REASON = "Temperaturwerte werden ermittelt …"
+INVALID_ENABLED_MESSAGE = "Ungültiger Wert für thermal_monitoring (true oder false erwartet)."
 
 MIN_PLAUSIBLE_C = -20.0
 MAX_PLAUSIBLE_C = 150.0
@@ -344,8 +348,15 @@ class ThermalMonitor:
         gpu_reader=None,
         clock=time.monotonic,
         start: bool = True,
+        enabled: bool = True,
     ) -> None:
+        if not isinstance(enabled, bool):
+            raise ValueError(INVALID_ENABLED_MESSAGE)
         self._limit = validate_temperature_limit(limit)
+        self._enabled = enabled
+        self._started = bool(start)
+        self._generation = 0
+        self._awaiting_fresh = False
         self.poll_interval = max(0.02, float(poll_interval))
         self.stable_seconds = max(0.0, float(stable_seconds))
         self.resume_margin = float(resume_margin)
@@ -365,14 +376,17 @@ class ThermalMonitor:
         self._locked = False
         self._locked_cpu = False
         self._cool_since: float | None = None
-        self._state = STATE_SENSOR_ERROR
-        self._reason = "Temperaturwerte werden ermittelt …"
-        if start:
+        self._state = STATE_DISABLED if not enabled else STATE_SENSOR_ERROR
+        self._reason = DISABLED_REASON if not enabled else PENDING_REASON
+        if start and self._enabled:
             self.start()
 
     # -- lifecycle -----------------------------------------------------------------
     def start(self) -> None:
         with self._cond:
+            self._started = True
+            if not self._enabled:
+                return
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
@@ -392,15 +406,27 @@ class ThermalMonitor:
 
     def _run(self) -> None:
         while not self._stop.is_set():
+            with self._cond:
+                while not self._stop.is_set() and not self._enabled:
+                    self._cond.wait()
+                if self._stop.is_set():
+                    return
             try:
                 self.poll_once()
             except Exception as exc:  # noqa: BLE001 - sensor failures must not kill the monitor
                 logging.debug("Temperaturmessung fehlgeschlagen (%s)", type(exc).__name__)
-            self._stop.wait(self.poll_interval)
+            with self._cond:
+                if self._stop.is_set():
+                    return
+                self._cond.wait(self.poll_interval)
 
     # -- reading / sampling --------------------------------------------------------
     def poll_once(self, now: float | None = None) -> None:
         """Read all sensors once and update lock state (also used by tests)."""
+        with self._cond:
+            if not self._enabled:
+                return
+            generation = self._generation
         try:
             cpu_value = self._cpu_reader()
         except Exception:  # noqa: BLE001 - missing sensor means blocked, never 0 °C
@@ -412,6 +438,8 @@ class ThermalMonitor:
             gpu_raw = {}
         gpus = _normalize_gpu_map(gpu_raw)
         with self._cond:
+            if not self._enabled or generation != self._generation:
+                return
             sample_at = self._clock() if now is None else float(now)
             self._cpu = cpu
             self._cpu_at = sample_at if cpu is not None else None
@@ -421,6 +449,7 @@ class ThermalMonitor:
                 if gpu_id not in self._known_gpu_ids:
                     self._known_gpu_ids.append(gpu_id)
             self._known_gpu_ids.sort(key=_gpu_sort_key)
+            self._awaiting_fresh = False
             self._evaluate_locked(sample_at)
             self._cond.notify_all()
 
@@ -444,6 +473,14 @@ class ThermalMonitor:
         return self._limit - self.resume_margin
 
     def _evaluate_locked(self, now: float) -> None:
+        if not self._enabled:
+            self._state = STATE_DISABLED
+            self._reason = DISABLED_REASON
+            return
+        if self._awaiting_fresh:
+            self._state = STATE_SENSOR_ERROR
+            self._reason = PENDING_REASON
+            return
         cpu = self._fresh_cpu_locked(now)
         gpu_values = self._fresh_gpus_locked(now)
         readings: list[tuple[str, float]] = []
@@ -523,7 +560,11 @@ class ThermalMonitor:
             self._reason = ""
 
     def _blocking_reason_locked(self, now: float, required_gpus: tuple[str, ...]) -> str | None:
+        if not self._enabled:
+            return None
         self._evaluate_locked(now)
+        if self._awaiting_fresh:
+            return self._reason or PENDING_REASON
         if self._locked:
             return self._reason or "Pausiert – Temperatur"
         missing: list[str] = []
@@ -539,6 +580,44 @@ class ThermalMonitor:
         return None
 
     # -- public API ----------------------------------------------------------------
+    @property
+    def enabled(self) -> bool:
+        with self._cond:
+            return self._enabled
+
+    def _reset_samples_locked(self) -> None:
+        self._cpu = None
+        self._cpu_at = None
+        self._gpus = {}
+        self._gpus_at = None
+        self._known_gpu_ids = []
+        self._locked = False
+        self._locked_cpu = False
+        self._cool_since = None
+
+    def set_enabled(self, value) -> bool:
+        if not isinstance(value, bool):
+            raise ValueError(INVALID_ENABLED_MESSAGE)
+        with self._cond:
+            if value == self._enabled:
+                return self._enabled
+            self._enabled = value
+            self._generation += 1
+            self._reset_samples_locked()
+            self._awaiting_fresh = value
+            if value:
+                self._state = STATE_SENSOR_ERROR
+                self._reason = PENDING_REASON
+                self._stop.clear()
+            else:
+                self._state = STATE_DISABLED
+                self._reason = DISABLED_REASON
+            should_start = value and self._started
+            self._cond.notify_all()
+        if should_start:
+            self.start()
+        return value
+
     @property
     def limit(self) -> float:
         with self._cond:
@@ -561,6 +640,14 @@ class ThermalMonitor:
 
     def snapshot(self) -> dict:
         with self._cond:
+            if not self._enabled:
+                return {
+                    "cpu": None,
+                    "gpus": {},
+                    "state": STATE_DISABLED,
+                    "reason": DISABLED_REASON,
+                    "limit": float(self._limit),
+                }
             now = self._clock()
             self._evaluate_locked(now)
             cpu = self._fresh_cpu_locked(now)
@@ -590,6 +677,8 @@ class ThermalMonitor:
             if cancelled is not None and cancelled():
                 raise ThermalCancelled("Temperaturpause abgebrochen.")
             with self._cond:
+                if not self._enabled:
+                    return
                 now = self._clock()
                 reason = self._blocking_reason_locked(now, required)
                 if reason is None:
