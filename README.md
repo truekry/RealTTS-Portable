@@ -60,6 +60,15 @@ Open **Info** in the library for languages, features, source and license. Other 
 
 > **Storage limits:** Up to 200,000 characters per text and two hours per render. Saved audio has a 4 GiB quota with 512 MiB of free disk space reserved. If a render would exceed the limits, download and remove older recordings in **Files**, or split the text into shorter sections.
 
+## Audiobook
+
+Open the **Audiobook** tab, choose or drop one or more EPUB files (EPUB 2 and EPUB 3), select chapters, voice/engine, speed and the supported Read parameters, then choose an output format and press **Start**. Multiple books are processed one after another in the background; **Pause**, **Resume**, **Cancel** (keep or delete intermediate data) and **Retry** are available from the status bar. Validated audio segments are reused after a pause, error or app restart as long as the EPUB and voice settings did not change.
+
+- **WAV as ZIP:** one WAV per selected chapter inside `<title>.zip`, using names such as `Die Reise_Kapitel 1.wav`.
+- **M4B:** one chaptered audiobook file `<title>.m4b` with title, author and chapter marks derived from the actual audio samples. M4B export requires FFmpeg with an AAC encoder, available on `PATH`, via `REALTTS_FFMPEG`/`REALTTS_FFPROBE`, or under `bin/ffmpeg` in the portable folder. WAV/ZIP export works without FFmpeg.
+- Finished files appear only in the **Files** tab: ZIP archives are download-only, M4B files can be played if the browser supports AAC and can always be downloaded. Nothing is downloaded automatically; existing files are never overwritten without confirmation.
+- DRM-protected, damaged or unsupported EPUBs are rejected with a message. EPUB content is never downloaded from the network, and the book text is not shortened, rewritten or sent to an LLM.
+
 ## Temperature guard
 
 The backend monitors the temperature of the **host PC** (where RealTTS runs) and pauses all compute work — reading, rendered WAVs, voice previews, model loading and Audiobook jobs — at the configured limit. The default is **87 °C**; it can be changed under **Settings → Temperature monitoring** (allowed range 30–110 °C, reset to 87 °C). Work resumes automatically once all monitored sensors stay at or below **limit − 20 °C** (67 °C by default) for **30 seconds**. The state and sensor values are delivered by the host to every browser client.
