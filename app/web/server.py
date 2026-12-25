@@ -13,7 +13,7 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from core.util import exception_type as _exception_type, is_safe_wav_filename
 from version import VERSION
@@ -64,6 +64,18 @@ def _parse_range(header: str, size: int) -> tuple[int, int]:
     if end < start:
         raise ValueError("invalid bounds")
     return start, end
+
+
+def _content_disposition(disposition: str, filename: str, fallback: str) -> str:
+    """ASCII-safe header value; non-ASCII names additionally use RFC 5987 filename*."""
+    if filename.isascii() and not any(c in filename for c in '"\\\r\n'):
+        return f'{disposition}; filename="{filename}"'
+    ascii_name = filename.encode("ascii", "replace").decode("ascii")
+    for bad in ('"', "\\", "\r", "\n"):
+        ascii_name = ascii_name.replace(bad, "_")
+    if not ascii_name.strip("_ ."):
+        return f'{disposition}; filename="{fallback}"'
+    return f'{disposition}; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(filename, safe="")}'
 
 
 def _iter_file_range(handle, start: int, length: int, block_size: int | None = None):
@@ -384,12 +396,21 @@ class RequestHandler(BaseHTTPRequestHandler):
         path = info["path"]
         size = int(info["size_bytes"])
         filename = info["filename"]
-        if not is_safe_wav_filename(filename):
+        mime_type = info.get("mime_type") or "audio/wav"
+        playable = info.get("playable", True)
+        if not isinstance(filename, str) or not filename:
+            filename = ""
+        # WAV entries keep the strict ASCII fallback; audiobook files keep umlauts via filename*.
+        if mime_type == "audio/wav" and not is_safe_wav_filename(filename):
             filename = f"{info['id']}.wav"
-        disposition = "attachment" if download else "inline"
+        attachment = download or not playable or not filename
+        disposition = "attachment" if attachment else "inline"
+        header_name = filename if filename else f"{info['id']}.wav"
         extra = {
             "Accept-Ranges": "bytes",
-            "Content-Disposition": f'{disposition}; filename="{filename}"',
+            "Content-Disposition": _content_disposition(
+                disposition, header_name, f"{info['id']}.wav",
+            ),
         }
         range_header = self.headers.get("Range")
         if range_header:
@@ -416,7 +437,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         except OSError:
             raise ApiError("Datei nicht gefunden.", 404) from None
         try:
-            self._write_headers(status, length, "audio/wav", extra=extra)
+            self._write_headers(status, length, mime_type, extra=extra)
             if self.command == "HEAD" or length <= 0:
                 return
             try:

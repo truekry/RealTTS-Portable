@@ -30,6 +30,7 @@ APP_DIR = Path(__file__).resolve().parents[1] / "app"
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
+from core import audiobook_files as book_files  # noqa: E402
 from core import clones, designs  # noqa: E402
 from core import generation as generation_mod  # noqa: E402
 from core import playback as playback_mod  # noqa: E402
@@ -1862,6 +1863,103 @@ class PreparedFilesApiTests(unittest.TestCase):
         with wave.open(io.BytesIO(raw_fast), "rb") as reader:
             self.assertLess(reader.getnframes(), 9600)
             self.assertGreater(reader.getnframes(), 0)
+
+    def test_files_lists_and_streams_audiobook_outputs(self) -> None:
+        out_dir = book_files.output_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        token = secrets.token_hex(3)
+        zip_path = out_dir / f"Hörbuch {token}.zip"
+        m4b_path = out_dir / f"Hörbuch {token}.m4b"
+        zip_bytes = b"PK\x03\x04" + bytes(range(256))
+        m4b_bytes = b"m4b" + secrets.token_bytes(300)
+        zip_path.write_bytes(zip_bytes)
+        m4b_path.write_bytes(m4b_bytes)
+        zip_entry = self.service.audiobook_files.register(
+            zip_path, title=f"Hörbuch {token}", author="Autorin", format="wav_zip",
+        )
+        m4b_entry = self.service.audiobook_files.register(
+            m4b_path, title=f"Hörbuch {token}", author="Autorin", format="m4b",
+            duration_seconds=12.5,
+        )
+        self.addCleanup(lambda: self.service.audiobook_files.delete(zip_entry["id"]))
+        self.addCleanup(lambda: self.service.audiobook_files.delete(m4b_entry["id"]))
+
+        status, listing, _ = _http_json(
+            self.base, "GET", "/api/files", token=self.token, content_type="",
+        )
+        self.assertEqual(status, 200, listing)
+        by_id = {item["id"]: item for item in listing["files"]}
+        self.assertEqual(by_id[zip_entry["id"]]["mime_type"], "application/zip")
+        self.assertEqual(by_id[zip_entry["id"]]["format"], "wav_zip")
+        self.assertFalse(by_id[zip_entry["id"]]["playable"])
+        self.assertEqual(by_id[m4b_entry["id"]]["mime_type"], "audio/mp4")
+        self.assertTrue(by_id[m4b_entry["id"]]["playable"])
+        self.assertEqual(by_id[m4b_entry["id"]]["author"], "Autorin")
+
+        # Legacy WAV entries keep their exact field set (no audiobook-only keys).
+        wav_entry = self._prepare_file("Bestand bleibt.")
+        self.assertEqual(
+            set(wav_entry),
+            {"id", "filename", "title", "preview", "created_at", "duration_seconds", "size_bytes"},
+        )
+
+        status, headers, raw = _http_request(
+            self.base, "GET", f"/api/files/audio?id={zip_entry['id']}",
+            token=self.token, content_type="",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "application/zip")
+        disposition = headers.get("Content-Disposition", "")
+        self.assertTrue(disposition.startswith("attachment;"), disposition)
+        self.assertIn("filename*=UTF-8''", disposition)
+        self.assertEqual(raw, zip_bytes)
+        status, headers, part = _http_request(
+            self.base, "GET", f"/api/files/audio?id={zip_entry['id']}",
+            token=self.token, content_type="", extra_headers={"Range": "bytes=0-9"},
+        )
+        self.assertEqual(status, 206)
+        self.assertEqual(part, zip_bytes[:10])
+
+        status, headers, raw = _http_request(
+            self.base, "GET", f"/api/files/audio?id={m4b_entry['id']}",
+            token=self.token, content_type="",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "audio/mp4")
+        self.assertTrue(headers.get("Content-Disposition", "").startswith("inline;"))
+        self.assertEqual(raw, m4b_bytes)
+        status, headers, raw = _http_request(
+            self.base, "GET", f"/api/files/audio?id={m4b_entry['id']}&download=1",
+            token=self.token, content_type="",
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(headers.get("Content-Disposition", "").startswith("attachment;"))
+        self.assertEqual(raw, m4b_bytes)
+
+        unknown = "book-" + "0" * 16
+        status, payload, _ = _http_json(
+            self.base, "GET", f"/api/files/audio?id={unknown}", token=self.token, content_type="",
+        )
+        self.assertEqual(status, 404, payload)
+        for bad in ("book-123", "book-../../x", "book-" + "z" * 16):
+            status, payload, _ = _http_json(
+                self.base, "GET", f"/api/files/audio?id={bad}", token=self.token, content_type="",
+            )
+            self.assertEqual(status, 400, (bad, payload))
+            status, payload, _ = self.post("/api/files/delete", {"file_id": bad})
+            self.assertEqual(status, 400, (bad, payload))
+
+        status, payload, _ = self.post("/api/files/delete", {"file_id": m4b_entry["id"]})
+        self.assertEqual(status, 200, payload)
+        self.assertFalse(m4b_path.exists())
+        status, listing, _ = _http_json(
+            self.base, "GET", "/api/files", token=self.token, content_type="",
+        )
+        self.assertNotIn(m4b_entry["id"], [item["id"] for item in listing["files"]])
+        self.assertIn(zip_entry["id"], [item["id"] for item in listing["files"]])
+        status, payload, _ = self.post("/api/files/delete", {"file_id": zip_entry["id"]})
+        self.assertEqual(status, 200, payload)
+        self.assertFalse(zip_path.exists())
 
     def test_files_unknown_and_invalid_ids(self) -> None:
         entry = self._prepare_file("Gueltiger Text.")

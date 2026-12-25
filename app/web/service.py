@@ -13,6 +13,9 @@ import time
 import uuid
 
 from core import clones, designs, generation, paths, pronunciation, segmentation
+from core.audiobook_files import (
+    AudiobookFileIndexError, AudiobookFileStore, ID_PREFIX as AUDIOBOOK_FILE_ID_PREFIX,
+)
 from core.clones import CloneError
 from core.designs import DesignError
 from core.pronunciation import PronunciationError
@@ -222,6 +225,7 @@ class AppService:
             on_state_changed=self._on_task_state_changed,
         )
         self.playback = PlaybackController(self.manager.models(), playback_callbacks)
+        self.audiobook_files = AudiobookFileStore()
         self.tasks = TaskController(self.manager, task_callbacks)
 
     # -- startup -----------------------------------------------------------------
@@ -910,28 +914,46 @@ class AppService:
         logging.error("Dateiindex nicht verfügbar (%s)", _exception_type(exc))
         return ApiError(str(exc).strip() or fallback, 500)
 
+    @staticmethod
+    def _audiobook_file_error(exc: AudiobookFileIndexError, fallback: str) -> ApiError:
+        logging.error("Hörbuch-Dateiindex nicht verfügbar (%s)", _exception_type(exc))
+        return ApiError(str(exc).strip() or fallback, 500)
+
     def list_files(self) -> dict:
         try:
-            entries = self.playback.prepared_files.list()
+            wav_entries = self.playback.prepared_files.list()
         except PreparedFileIndexError as exc:
             raise self._prepared_file_error(exc, "Die Dateiliste konnte nicht gelesen werden.") from exc
+        try:
+            book_entries = self.audiobook_files.list()
+        except AudiobookFileIndexError as exc:
+            raise self._audiobook_file_error(exc, "Die Dateiliste konnte nicht gelesen werden.") from exc
         files = [
             {key: entry.get(key) for key in self._FILE_PUBLIC_FIELDS}
-            for entry in entries
+            for entry in wav_entries
         ]
+        files.extend(book_entries)
         return {"files": files}
 
     def get_file_info(self, file_id) -> dict:
-        """Resolve id, filename, path and size with one prepared-file index parse."""
+        """Resolve id, filename, path and size with one index parse."""
         file_id = str(file_id or "").strip()
         if not file_id:
             raise ApiError("file_id fehlt.")
-        try:
-            info = self.playback.prepared_files.resolve_audio(file_id)
-        except ValueError:
-            raise ApiError("Ungültige Datei-ID.") from None
-        except PreparedFileIndexError as exc:
-            raise self._prepared_file_error(exc, "Die Datei konnte nicht gelesen werden.") from exc
+        if file_id.startswith(AUDIOBOOK_FILE_ID_PREFIX):
+            try:
+                info = self.audiobook_files.resolve(file_id)
+            except ValueError:
+                raise ApiError("Ungültige Datei-ID.") from None
+            except AudiobookFileIndexError as exc:
+                raise self._audiobook_file_error(exc, "Die Datei konnte nicht gelesen werden.") from exc
+        else:
+            try:
+                info = self.playback.prepared_files.resolve_audio(file_id)
+            except ValueError:
+                raise ApiError("Ungültige Datei-ID.") from None
+            except PreparedFileIndexError as exc:
+                raise self._prepared_file_error(exc, "Die Datei konnte nicht gelesen werden.") from exc
         if info is None:
             raise ApiError("Datei nicht gefunden.", 404)
         return info
@@ -939,12 +961,18 @@ class AppService:
     def delete_file(self, file_id) -> dict:
         if not isinstance(file_id, str) or not file_id.strip():
             raise ApiError("file_id fehlt.")
+        file_id = file_id.strip()
         try:
-            deleted = self.playback.prepared_files.delete(file_id.strip())
+            if file_id.startswith(AUDIOBOOK_FILE_ID_PREFIX):
+                deleted = self.audiobook_files.delete(file_id)
+            else:
+                deleted = self.playback.prepared_files.delete(file_id)
         except ValueError:
             raise ApiError("Ungültige Datei-ID.") from None
         except PreparedFileIndexError as exc:
             raise self._prepared_file_error(exc, "Die Datei konnte nicht gelöscht werden.") from exc
+        except AudiobookFileIndexError as exc:
+            raise self._audiobook_file_error(exc, "Die Datei konnte nicht gelöscht werden.") from exc
         except OSError as exc:
             logging.error("Datei löschen fehlgeschlagen (%s)", _exception_type(exc))
             raise ApiError("Die Datei konnte nicht gelöscht werden.", 500) from None

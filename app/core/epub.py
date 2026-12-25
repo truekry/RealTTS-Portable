@@ -35,7 +35,7 @@ class EpubError(ValueError):
     """Validation or parse error with a user-facing German message."""
 
 
-def safe_name(value: object) -> str:
+def safe_name(value: object, fallback: str = "Unbenannt") -> str:
     """Return a single Windows-safe filename component, keeping umlauts and readable text."""
     text = "" if value is None else str(value)
     text = unicodedata.normalize("NFC", text)
@@ -44,7 +44,7 @@ def safe_name(value: object) -> str:
     if len(text) > MAX_SAFE_NAME_CHARS:
         text = text[:MAX_SAFE_NAME_CHARS].rstrip(" .")
     if not text:
-        return "Unbenannt"
+        return fallback
     stem = text.split(".", 1)[0].strip(" .").upper()
     if stem in _RESERVED_NAMES:
         text = "_" + text
