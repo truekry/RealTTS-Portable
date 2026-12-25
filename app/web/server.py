@@ -9,10 +9,11 @@ import logging
 import os
 import re
 import secrets
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from core.util import exception_type as _exception_type, is_safe_wav_filename
 from version import VERSION
@@ -94,6 +95,8 @@ _OWNER_ROUTES = {
 
 
 _POST_ROUTES = {
+    "/api/audiobook/start": lambda s, d: s.audiobook_start(d),
+    "/api/audiobook/action": lambda s, d: s.audiobook_action(d),
     "/api/speak": lambda s, d, o: s.speak(
         d.get("text"), d.get("voice_id"), d.get("instruct"), d.get("speed"), d.get("volume"),
         d.get("pauses_ms"), d.get("generation"), d.get("request_id"), o,
@@ -319,11 +322,37 @@ class RequestHandler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").strip().lower()
         return bool(origin_netloc) and origin_netloc == host
 
-    def _read_json(self) -> dict:
+    def _authorize_post(self) -> None:
         if not self._origin_ok():
             raise ApiError("Anfrage von einer fremden Herkunft wurde abgelehnt.", 403)
-        if not self._token_ok():
-            raise ApiError("Ungültiges oder fehlendes App-Token. Bitte die Seite neu laden.", 403)
+        self._require_token()
+
+    def _import_epub(self) -> dict:
+        self._authorize_post()
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ApiError("Ungültige Content-Length.", 400) from None
+        if not 0 < length <= 128 * 1024 * 1024:
+            raise ApiError("EPUB ist leer oder überschreitet 128 MiB.", 413)
+        filename = unquote(self.headers.get("X-Filename", "Buch.epub"))
+        if (not filename.lower().endswith(".epub") or len(filename) > 255
+                or any(c in filename for c in "/\\:") or any(ord(c) < 32 for c in filename)):
+            raise ApiError("Ungültiger EPUB-Dateiname.", 400)
+        self._body_read = True
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "upload.epub"
+            with path.open("wb") as stream:
+                while length:
+                    chunk = self.rfile.read(min(length, _STREAM_BLOCK_BYTES))
+                    if not chunk:
+                        raise ApiError("EPUB-Upload unvollständig.", 400)
+                    stream.write(chunk)
+                    length -= len(chunk)
+            return self.app.service.audiobook_import(path, filename)
+
+    def _read_json(self) -> dict:
+        self._authorize_post()
         content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if content_type != "application/json":
             raise ApiError("Content-Type muss application/json sein.", 415)
@@ -553,15 +582,18 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.app.service.stop_event.set()
             return
         handler = _POST_ROUTES.get(path)
-        if handler is None:
+        if handler is None and path != "/api/audiobook/import":
             self._error(404, "Unbekannter API-Endpunkt.")
             return
         try:
-            data = self._read_json()
-            if path in _OWNER_ROUTES:
-                result = handler(self.app.service, data, self.headers.get("X-Chapter-Session"))
+            if path == "/api/audiobook/import":
+                result = self._import_epub()
             else:
-                result = handler(self.app.service, data)
+                data = self._read_json()
+                if path in _OWNER_ROUTES:
+                    result = handler(self.app.service, data, self.headers.get("X-Chapter-Session"))
+                else:
+                    result = handler(self.app.service, data)
             payload = {"ok": True}
             if isinstance(result, dict):
                 payload.update(result)

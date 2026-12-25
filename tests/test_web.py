@@ -163,6 +163,27 @@ class WebApiTests(unittest.TestCase):
             header_token = self.token
         return _http_json(self.base, method, path, body, token=header_token, **kwargs)
 
+    def test_epub_upload_checks_auth_and_removes_temporary_file(self):
+        url = "/api/audiobook/import"
+        body = b"epub test payload"
+        paths = []
+
+        def capture(path, filename):
+            self.assertEqual(path.read_bytes(), body)
+            self.assertEqual(filename, "Bücher.epub")
+            paths.append(path)
+            return {"id": "test"}
+
+        with mock.patch.object(self.service, "audiobook_import", create=True, side_effect=capture):
+            for kwargs in ({"token": None}, {"origin": "http://example.invalid"}):
+                self.assertEqual(self.request("POST", url, raw_body=body, **kwargs)[0], 403)
+            for name, expected in (("..%2FBuch.epub", 400), ("B%C3%BCcher.epub", 200)):
+                response = _http_request(self.base, "POST", url, raw_body=body, token=self.token,
+                                         extra_headers={"X-Filename": name})
+                self.assertEqual(response[0], expected)
+        self.assertEqual(len(paths), 1)
+        self.assertFalse(paths[0].exists())
+
     # -- static frontend ---------------------------------------------------------
     def test_index_html_is_served_with_token_and_security_headers(self) -> None:
         status, headers, raw = self.request("GET", "/", token=None, content_type="")
