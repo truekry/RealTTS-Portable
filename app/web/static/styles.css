@@ -915,3 +915,68 @@ input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: var(--focu
   .transport .btn.icon-only { flex: 0 0 auto; }
   .file-player-volume input[type="range"] { max-width: none; flex-basis: 100%; }
 }
+
+/* ---------- audiobook, host thermal status, files kinds ---------- */
+.pill.danger .dot { background: var(--danger); box-shadow: 0 0 0 4px color-mix(in srgb, var(--danger) 22%, transparent); }
+.thermal-pill { max-width: 560px; }
+.badge.danger { background: var(--danger-soft); color: var(--danger); }
+.state-dot[data-state="error"] { background: var(--danger); }
+.state-dot[data-state="done"] { background: var(--success); }
+
+.audiobook-layout { grid-template-columns: minmax(0, 1fr); }
+.audiobook-main { max-width: 1080px; }
+.audiobook-import-card { padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; border-style: dashed; border-color: var(--border-strong); transition: border-color 0.15s ease, background 0.15s ease; }
+.audiobook-import-card.dragging { border-color: var(--accent); background: var(--accent-soft); }
+.audiobook-drop-hint { text-align: center; padding: 10px; border-radius: 12px; background: var(--surface-2); }
+.audiobook-jobs-card { padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+.audiobook-list { display: flex; flex-direction: column; gap: 8px; }
+.audiobook-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  width: 100%; text-align: left; padding: 9px 11px; border-radius: 12px;
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.audiobook-item:hover { border-color: var(--border-strong); background: var(--surface-solid); }
+.audiobook-item.selected { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: var(--accent-soft); }
+.audiobook-item-main { min-width: 0; flex: 1 1 220px; display: flex; flex-direction: column; gap: 2px; }
+.audiobook-item-title { font-weight: 650; font-size: 13.5px; overflow-wrap: anywhere; }
+.audiobook-item-sub { overflow-wrap: anywhere; }
+.audiobook-detail-card { padding: 18px; display: flex; flex-direction: column; gap: 12px; }
+#audiobookDetail { display: flex; flex-direction: column; gap: 12px; }
+.audiobook-actions { justify-content: flex-end; }
+.audiobook-status {
+  display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap;
+  padding: 9px 11px; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--surface-2); font-size: 13px; color: var(--muted);
+}
+.audiobook-status-title { color: var(--text); font-weight: 650; overflow-wrap: anywhere; }
+.audiobook-status-pause { color: var(--warning); font-weight: 600; }
+.audiobook-status-progress { color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; }
+.audiobook-error { color: var(--danger); font-size: 13px; overflow-wrap: anywhere; }
+.audiobook-files-note {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 9px 11px; border: 1px solid color-mix(in srgb, var(--success) 35%, transparent);
+  border-radius: 12px; background: var(--success-soft); font-size: 13px;
+}
+.audiobook-section-head { margin-top: 4px; }
+.audiobook-chapters { display: flex; flex-direction: column; gap: 4px; max-height: 320px; overflow: auto; padding-right: 4px; }
+.audiobook-chapter {
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 10px;
+  border: 1px solid transparent; cursor: pointer; font-size: 13.5px;
+}
+.audiobook-chapter:hover { background: var(--surface-2); }
+.audiobook-chapter.empty { color: var(--muted); cursor: default; }
+.audiobook-chapter.empty .audiobook-chapter-title { text-decoration: line-through; }
+.audiobook-chapter-index { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; min-width: 26px; }
+.audiobook-chapter-title { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.audiobook-options { background: var(--surface-2); }
+.thermal-settings {
+  border-top: 1px dashed var(--border-strong);
+  padding-top: 12px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.thermal-settings h3 { font-size: 14px; font-weight: 700; }
+.thermal-input input[type="number"] { max-width: 110px; }
+@media (max-width: 640px) {
+  .thermal-input { flex-wrap: wrap; }
+}

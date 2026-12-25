@@ -45,6 +45,25 @@ const {
   validateGeneration,
   startupPlan,
   scheduleGap,
+  isEpubFile,
+  fileKind,
+  fileCapabilities,
+  temperatureValue,
+  formatTemperature,
+  thermalReadings,
+  thermalBlocking,
+  TEMPERATURE_LIMIT_DEFAULT,
+  TEMPERATURE_LIMIT_MIN,
+  TEMPERATURE_LIMIT_MAX,
+  TEMPERATURE_RESUME_DROP,
+  validateTemperatureLimit,
+  audiobookProgress,
+  audiobookActions,
+  emptyChapterIndices,
+  audiobookChapterItems,
+  normalizeAudiobookSelection,
+  defaultAudiobookSelection,
+  buildAudiobookStartPayload,
 } = require("../app/web/static/helpers.js");
 
 function pcmBase64(int16Values) {
@@ -948,7 +967,7 @@ test("translateMessage covers new chapter, pause and generation validation messa
   assert.equal(translateMessage("Unbekanntes Kapitel.", "de"), "Unbekanntes Kapitel.");
 });
 
-test("static UI exposes icon transport and files tab without audiobook or playback-mode remnants", () => {
+test("static UI exposes icon transport, files tab and audiobook tab without playback-mode remnants", () => {
   const fs = require("node:fs");
   const path = require("node:path");
   const dir = path.join(__dirname, "..", "app", "web", "static");
@@ -964,13 +983,14 @@ test("static UI exposes icon transport and files tab without audiobook or playba
   assert.equal(css.includes(".chapter-card"), false);
 
   const readStart = html.indexOf('id="tab-read"');
+  const audiobookStart = html.indexOf('id="tab-audiobook"');
   const modelsStart = html.indexOf('id="tab-models"');
   const voicesStart = html.indexOf('id="tab-voices"');
   const settingsStart = html.indexOf('id="tab-settings"');
   const advancedIndex = html.indexOf('id="advancedPanel"');
   const storageNoteIndex = html.indexOf('data-i18n="settings.storageNote"');
-  assert.ok(readStart > 0 && modelsStart > readStart && voicesStart > modelsStart && settingsStart > voicesStart,
-    "tab panels must be ordered read, models, voices, settings");
+  assert.ok(readStart > 0 && audiobookStart > readStart && modelsStart > audiobookStart && voicesStart > modelsStart && settingsStart > voicesStart,
+    "tab panels must be ordered read, audiobook, models, voices, settings");
   assert.ok(advancedIndex > settingsStart && advancedIndex > storageNoteIndex,
     "advancedPanel must live inside #tab-settings after the storage note");
   assert.ok(html.slice(settingsStart).includes('id="advancedPanel"'),
@@ -990,7 +1010,7 @@ test("static UI exposes icon transport and files tab without audiobook or playba
   assert.equal(html.includes('id="tab-settings"') && html.indexOf('id="advancedPanel"') > html.indexOf('data-i18n="settings.storageNote"'),
     true, "advancedPanel must sit at the end of the Settings card");
 
-  const readSlice = html.slice(readStart, modelsStart);
+  const readSlice = html.slice(readStart, audiobookStart);
   for (const marker of ["modelList", "modelSearch", "librarySummary", "sidebar", "<aside"]) {
     assert.equal(readSlice.includes(marker), false, `Read tab still contains model library marker ${marker}`);
   }
@@ -999,12 +1019,13 @@ test("static UI exposes icon transport and files tab without audiobook or playba
   assert.equal(app.includes("activeModelName"), false, "app.js still references activeModelName");
 
   const readBtnIndex = html.indexOf('id="tabBtnRead"');
+  const audiobookBtnIndex = html.indexOf('id="tabBtnAudiobook"');
   const modelsBtnIndex = html.indexOf('id="tabBtnModels"');
   const voicesBtnIndex = html.indexOf('id="tabBtnVoices"');
-  assert.ok(readBtnIndex > 0 && modelsBtnIndex > readBtnIndex && voicesBtnIndex > modelsBtnIndex,
-    "tabBtnModels must sit directly after tabBtnRead and before tabBtnVoices");
-  assert.equal(html.slice(html.indexOf("</button>", readBtnIndex), html.lastIndexOf("<button", modelsBtnIndex)).includes('role="tab"'), false,
-    "no other tab button may sit between tabBtnRead and tabBtnModels");
+  assert.ok(readBtnIndex > 0 && audiobookBtnIndex > readBtnIndex && modelsBtnIndex > audiobookBtnIndex && voicesBtnIndex > modelsBtnIndex,
+    "tab buttons must be ordered read, audiobook, models, voices");
+  assert.ok(html.includes('id="tabBtnAudiobook"') && html.includes('data-tab="audiobook"')
+    && html.includes('aria-controls="tab-audiobook"'), "Audiobook tab button attributes missing");
   assert.ok(html.includes('id="tabBtnModels"') && html.includes('data-tab="models"')
     && html.includes('aria-controls="tab-models"'), "Model Library tab button attributes missing");
   const modelsSlice = html.slice(modelsStart, voicesStart);
@@ -1049,7 +1070,7 @@ test("static UI exposes icon transport and files tab without audiobook or playba
 
   assert.equal(html.includes("modeSelect"), false);
   assert.equal(app.includes("modeSelect"), false);
-  assert.equal(app.includes("audiobook"), false);
+  assert.ok(app.includes("audiobook") && html.includes('id="tab-audiobook"'), "Audiobook tab must be present");
   assert.equal(css.includes("#modeField"), false);
   assert.equal(html.includes("pauseLabel"), false);
 
@@ -1479,4 +1500,259 @@ test("static UI syncs instruct, filters voices per language and updates model ba
   assert.equal(syncBody.includes("list.replaceChildren"), false, "badge sync must not rebuild the list");
   const rebuildPart = renderBody.slice(renderBody.indexOf("if (sig !== ui.modelListSig)"), renderBody.indexOf("syncModelStateBadges(list, visible, activeTask)"));
   assert.ok(rebuildPart.includes("list.replaceChildren()"));
+});
+
+test("preparedFileName keeps ZIP and M4B extensions and file helpers classify by existing name", () => {
+  assert.equal(preparedFileName({ filename: "Die Reise.zip", title: "x", id: "f1" }), "Die Reise.zip");
+  assert.equal(preparedFileName({ filename: "Die Reise.m4b", title: "x", id: "f1" }), "Die Reise.m4b");
+  assert.equal(preparedFileName({ filename: "Die Reise.M4B" }), "Die Reise.M4B");
+  assert.equal(preparedFileName({ filename: "Kapitel 1.wav" }), "Kapitel 1.wav");
+  assert.equal(preparedFileName({ title: "Die Reise" }), "Die Reise.wav");
+  assert.equal(isEpubFile({ name: "Buch.epub" }), true);
+  assert.equal(isEpubFile({ name: "Buch.EPUB" }), true);
+  assert.equal(isEpubFile({ name: "Buch.zip" }), false);
+  assert.equal(isEpubFile(null), false);
+  assert.equal(fileKind({ filename: "Die Reise.zip" }), "zip");
+  assert.equal(fileKind({ filename: "Die Reise.M4B" }), "m4b");
+  assert.equal(fileKind({ filename: "2026_12_22_1234.wav" }), "wav");
+  assert.equal(fileKind({ title: "Alt.wav" }), "wav");
+  assert.deepEqual(fileCapabilities({ filename: "Die Reise.zip" }, true),
+    { kind: "zip", playable: false, download: true, note: "zip" });
+  assert.deepEqual(fileCapabilities({ filename: "Die Reise.m4b" }, true),
+    { kind: "m4b", playable: true, download: true, note: "" });
+  assert.deepEqual(fileCapabilities({ filename: "Die Reise.m4b" }, false),
+    { kind: "m4b", playable: false, download: true, note: "m4b_unsupported" });
+  assert.deepEqual(fileCapabilities({ filename: "Kapitel.wav" }, false),
+    { kind: "wav", playable: true, download: true, note: "" });
+});
+
+test("host temperature readings never turn missing sensors into 0 °C", () => {
+  assert.equal(temperatureValue(null), null);
+  assert.equal(temperatureValue(undefined), null);
+  assert.equal(temperatureValue(""), null);
+  assert.equal(temperatureValue("kalt"), null);
+  assert.equal(temperatureValue(0), 0);
+  assert.equal(temperatureValue("52.5"), 52.5);
+  assert.equal(formatTemperature(null, "en"), "–");
+  assert.equal(formatTemperature(undefined, "de"), "–");
+  assert.equal(formatTemperature(0, "en"), "0 °C");
+  assert.equal(formatTemperature(52, "en"), "52 °C");
+  assert.equal(formatTemperature(52.46, "en"), "52.5 °C");
+  assert.equal(formatTemperature(52.46, "de"), "52,5 °C");
+  assert.equal(thermalReadings(null), null);
+  assert.equal(thermalReadings({ state: "ok" }).cpu, null);
+  assert.deepEqual(thermalReadings({ state: "ok" }).gpus, []);
+  const readings = thermalReadings({
+    cpu: 55, gpus: { "0": 61, "1": null, "2": "70" }, state: "ok", reason: "", limit: 87,
+  });
+  assert.equal(readings.cpu, 55);
+  assert.deepEqual(readings.gpus, [{ id: "0", temp: 61 }, { id: "1", temp: null }, { id: "2", temp: 70 }]);
+  assert.equal(readings.limit, 87);
+  assert.equal(thermalBlocking(undefined).present, false);
+  assert.equal(thermalBlocking({ state: "ok" }).blocked, false);
+  assert.equal(thermalBlocking({ state: "monitoring" }).kind, "ok");
+  assert.equal(thermalBlocking({ state: "paused", reason: "Temperaturgrenze" }).kind, "paused");
+  assert.equal(thermalBlocking({ state: "paused", reason: "x" }).blocked, true);
+  assert.equal(thermalBlocking({ state: "cooling" }).kind, "cooldown");
+  assert.equal(thermalBlocking({ state: "sensor_error", reason: "kein Sensor" }).kind, "sensor_error");
+  assert.equal(thermalBlocking({ state: "irgendwas" }).blocked, true, "unknown thermal state must not count as safe");
+});
+
+test("temperature limit validation matches the host thermal range and rejects invalid input", () => {
+  assert.equal(TEMPERATURE_LIMIT_DEFAULT, 87);
+  assert.equal(TEMPERATURE_RESUME_DROP, 20);
+  assert.equal(TEMPERATURE_LIMIT_MIN, 30);
+  assert.equal(TEMPERATURE_LIMIT_MAX, 110);
+  assert.deepEqual(validateTemperatureLimit(87), { ok: true, value: 87 });
+  assert.deepEqual(validateTemperatureLimit(" 75 "), { ok: true, value: 75 });
+  assert.deepEqual(validateTemperatureLimit(30), { ok: true, value: 30 });
+  assert.deepEqual(validateTemperatureLimit(110), { ok: true, value: 110 });
+  assert.deepEqual(validateTemperatureLimit(75.5), { ok: true, value: 75.5 });
+  assert.deepEqual(validateTemperatureLimit("75.5"), { ok: true, value: 75.5 });
+  assert.equal(validateTemperatureLimit(29).ok, false);
+  assert.equal(validateTemperatureLimit(29).error, "range");
+  assert.equal(validateTemperatureLimit(111).ok, false);
+  assert.equal(validateTemperatureLimit("111").error, "range");
+  assert.equal(validateTemperatureLimit("abc").error, "invalid");
+  assert.equal(validateTemperatureLimit("").error, "invalid");
+  assert.equal(validateTemperatureLimit(null).error, "invalid");
+  assert.equal(validateTemperatureLimit(true).error, "invalid");
+  assert.equal(validateTemperatureLimit(NaN).error, "invalid");
+  assert.equal(validateTemperatureLimit(Infinity).error, "invalid");
+  assert.equal(translateMessage("Pausiert – Temperatur: CPU 88 °C ≥ 87 °C", "en"),
+    "Paused – temperature: CPU 88 °C ≥ 87 °C");
+  assert.equal(translateMessage("Sensorfehler: CPU-Sensor nicht verfügbar – Start blockiert.", "en"),
+    "Sensor error: CPU-Sensor not available – start blocked.");
+  assert.equal(translateMessage("Die Temperaturgrenze muss zwischen 30 und 110 °C liegen.", "en"),
+    "The temperature limit must be between 30 and 110 °C.");
+});
+
+test("audiobook progress uses 0-based chapter index and completed segment count, no ETA", () => {
+  const job = {
+    id: "a1", title: "Buch", author: "Autor",
+    chapters: ["Kapitel 1", "Kapitel 2", "Kapitel 3", "Kapitel 4"],
+    empty_chapters: [], state: "generating", chapter: 1, segment: 2, segments: 5,
+  };
+  const p = audiobookProgress(job);
+  assert.equal(p.totalChapters, 4);
+  assert.equal(p.chapterIndex, 1);
+  assert.equal(p.chapterNumber, 2);
+  assert.equal(p.chapterTitle, "Kapitel 2");
+  assert.equal(p.totalSegments, 5);
+  assert.equal(p.segmentIndex, 2);
+  assert.equal(p.segmentNumber, 2);
+  assert.ok(Math.abs(p.percent - 35) < 1e-9);
+  assert.equal("eta" in p, false);
+  assert.equal("remaining" in p, false);
+  assert.equal(audiobookProgress({ chapters: job.chapters, state: "imported", chapter: -1, segment: 0, segments: 0 }).chapterNumber, null);
+  assert.equal(audiobookProgress({ chapters: job.chapters, state: "imported", chapter: -1, segment: 0, segments: 0 }).segmentNumber, null);
+  assert.equal(audiobookProgress({ chapters: job.chapters, state: "generating", chapter: 0, segment: 0, segments: 5 }).segmentNumber, 0);
+  const done = audiobookProgress({ chapters: job.chapters, state: "done", chapter: 3, segment: 5, segments: 5 });
+  assert.equal(done.percent, 100);
+  assert.equal(done.segmentNumber, 5);
+  assert.equal(audiobookProgress({ chapters: job.chapters, state: "exporting", chapter: 3, segment: 5, segments: 5 }).percent, null);
+  assert.equal(audiobookProgress({ chapters: job.chapters, state: "generating", chapter: 9, segment: 0, segments: 0 }).chapterNumber, 4);
+  assert.equal(audiobookProgress({ chapters: ["A"], empty_chapters: [0], state: "generating", chapter: 0, segment: 0, segments: 0 }).percent, 0);
+  assert.equal(audiobookProgress({ chapters: ["A", "B"], state: "paused", chapter: "1", segment: "3", segments: "4" }).segmentNumber, 3);
+  assert.equal(audiobookProgress({ chapters: ["A", "B"], state: "generating", chapter: 0, segment: 9, segments: 4 }).segmentNumber, 4);
+});
+
+test("audiobook actions reflect job state and empty chapters are excluded from selection", () => {
+  const states = {
+    imported: { start: true, editable: true, pause: false, resume: false, cancel: false, retry: false },
+    queued: { start: false, editable: false, pause: true, resume: false, cancel: true, retry: false },
+    generating: { start: false, editable: false, pause: true, resume: false, cancel: true, retry: false },
+    paused: { start: false, editable: false, pause: false, resume: true, cancel: true, retry: false },
+    exporting: { start: false, editable: false, pause: true, resume: false, cancel: true, retry: false },
+    error: { start: false, editable: false, pause: false, resume: false, cancel: true, retry: true },
+    cancelled: { start: false, editable: false, pause: false, resume: false, cancel: false, retry: true },
+    done: { start: false, editable: false, pause: false, resume: false, cancel: false, retry: false },
+  };
+  for (const [state, expected] of Object.entries(states)) {
+    assert.deepEqual(audiobookActions({ state }), { ...expected, editable: expected.editable });
+  }
+  const job = {
+    id: "b1", chapters: ["Eins", "", "Zwei", "", "Drei"],
+    empty_chapters: [1, 3, 99, -1, "x"], state: "imported",
+  };
+  assert.deepEqual(emptyChapterIndices(job), [1, 3]);
+  assert.deepEqual(audiobookChapterItems(job).map((item) => [item.index, item.title, item.empty]), [
+    [0, "Eins", false], [1, "", true], [2, "Zwei", false], [3, "", true], [4, "Drei", false],
+  ]);
+  assert.deepEqual(defaultAudiobookSelection(job), [0, 2, 4]);
+  assert.deepEqual(normalizeAudiobookSelection(job, [4, 1, 0, 3, 2, 2, -1, 99, "2", "x"]), [0, 2, 4]);
+  assert.deepEqual(defaultAudiobookSelection({ chapters: ["", ""], empty_chapters: [0, 1] }), []);
+  assert.deepEqual(defaultAudiobookSelection({}), []);
+});
+
+test("buildAudiobookStartPayload sends selected 0-based chapters, format and Read parameters", () => {
+  const params = {
+    voice_id: "clone:c1:de", instruct: "ruhig", speed: 1.15, volume: 0.8,
+    pauses_ms: { sentence: 0, line: 100, paragraph: 200 }, generation: { seed: 7 },
+    language: "de", unknown: "ignored",
+  };
+  const built = buildAudiobookStartPayload("job-1", [2, 0, 2, 1], "m4b", params);
+  assert.deepEqual(built, {
+    ok: true,
+    payload: {
+      id: "job-1", chapters: [0, 1, 2], format: "m4b",
+      voice_id: "clone:c1:de", instruct: "ruhig", speed: 1.15, volume: 0.8,
+      pauses_ms: { sentence: 0, line: 100, paragraph: 200 }, generation: { seed: 7 },
+    },
+  });
+  assert.deepEqual(buildAudiobookStartPayload("job-2", [1], "zip", { voice_id: "", instruct: "", speed: 1, volume: 1, pauses_ms: {}, generation: {} }).payload, {
+    id: "job-2", chapters: [1], format: "zip", voice_id: null, instruct: "", speed: 1, volume: 1, pauses_ms: {}, generation: {},
+  });
+  assert.equal(buildAudiobookStartPayload("", [0], "zip", params).ok, false);
+  assert.equal(buildAudiobookStartPayload("job", [], "zip", params).ok, false);
+  assert.equal(buildAudiobookStartPayload("job", [0], "wav", params).error, "format");
+  assert.equal(buildAudiobookStartPayload("job", [0], "ZIP", params).ok, false);
+  assert.equal(buildAudiobookStartPayload("job", [-1], "zip", params).ok, false);
+  assert.equal(buildAudiobookStartPayload("job", [1.5], "zip", params).ok, false);
+  assert.equal(buildAudiobookStartPayload("job", ["1"], "zip", params).ok, false);
+  assert.equal(buildAudiobookStartPayload("job", [true], "zip", params).ok, false);
+  assert.equal(buildAudiobookStartPayload("job", [0], "zip", { speed: NaN }).ok, false);
+  assert.equal(buildAudiobookStartPayload("job", [0], "zip", { volume: "laut" }).ok, false);
+});
+
+test("static UI wires Audiobook tab, host thermal status, temperature limit and file kinds", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const dir = path.join(__dirname, "..", "app", "web", "static");
+  const html = fs.readFileSync(path.join(dir, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(dir, "app.js"), "utf8");
+  const css = fs.readFileSync(path.join(dir, "styles.css"), "utf8");
+
+  assert.ok(html.includes('id="tabBtnAudiobook"') && html.includes('data-tab="audiobook"'));
+  assert.ok(html.includes('id="tab-audiobook"'));
+  for (const id of [
+    "audiobookDropZone", "audiobookChooseBtn", "audiobookFileInput", "audiobookList",
+    "audiobookDetail", "audiobookStartBtn", "audiobookPauseBtn", "audiobookResumeBtn",
+    "audiobookRetryBtn", "audiobookCancelBtn", "audiobookStatusState", "audiobookStatusTitle",
+    "audiobookStatusChapter", "audiobookStatusChapterPos", "audiobookStatusSegment",
+    "audiobookStatusTemps", "audiobookStatusPause", "audiobookStatusProgress",
+    "audiobookProgressBar", "audiobookError", "audiobookChapters", "audiobookSelectAllBtn",
+    "audiobookSelectNoneBtn", "audiobookFormat", "audiobookModelSelect", "audiobookLanguageSelect",
+    "audiobookVoiceSelect", "audiobookSpeedSlider", "audiobookVolumeSlider", "audiobookInstructInput",
+    "audiobookSeedInput", "audiobookFilesNote", "audiobookOpenFilesBtn",
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `index.html missing ${id}`);
+  }
+  assert.ok(/<input id="audiobookFileInput"[^>]*accept="\.epub,application\/epub\+zip"[^>]*multiple/.test(html));
+  assert.ok(html.includes('option value="zip"') && html.includes('option value="m4b"'));
+  assert.ok(html.includes('id="thermalPill"') && html.includes('id="thermalText"'));
+  assert.ok(html.includes("Host-CPU") && html.includes("Host-GPU"));
+  const settingsStart = html.indexOf('id="tab-settings"');
+  const tempIndex = html.indexOf('id="temperatureLimitInput"');
+  assert.ok(tempIndex > settingsStart, "temperature limit must be in Settings tab");
+  assert.ok(html.includes('id="temperatureLimitSaveBtn"') && html.includes('id="temperatureLimitResetBtn"'));
+  assert.ok(/id="temperatureLimitInput"[^>]*type="number"[^>]*min="30"[^>]*max="110"[^>]*value="87"/.test(html));
+  assert.ok(html.includes('id="thermalDetails"') && html.includes('id="temperatureLimitHint"'));
+
+  // Import uses raw EPUB body with encoded X-Filename; start/action are JSON endpoints.
+  assert.ok(app.includes('fetch("/api/audiobook/import"'));
+  assert.ok(app.includes('"X-Filename": encodeURIComponent(file.name)'));
+  assert.ok(app.includes("body: file"));
+  assert.ok(!app.slice(app.indexOf('async function apiImportAudiobook'), app.indexOf('async function importAudiobooks')).includes("JSON.stringify"));
+  assert.ok(app.includes('"/api/audiobook/start"'));
+  assert.ok(app.includes('"/api/audiobook/action"'));
+  assert.ok(app.includes('{ id: String(job.id), action: name, keep }'));
+  assert.ok(app.includes("askAudiobookCancelKeep"));
+  assert.ok(app.includes('buildAudiobookStartPayload(job.id, chapters, draft.format, collected.params)'));
+  assert.ok(app.includes("emptyChapterIndices") && app.includes("defaultAudiobookSelection") && app.includes("normalizeAudiobookSelection"));
+  assert.ok(app.includes("input.disabled = item.empty || !editable"));
+  assert.ok(app.includes('t("audiobook.emptyChapter")'));
+  assert.ok(app.includes("normalizeAudiobookSelection(job, draft.selected)"));
+  const audiobookSlice = app.slice(app.indexOf("// ---------- audiobook jobs ----------"), app.indexOf("// ---------- transport buttons ----------"));
+  assert.equal(audiobookSlice.includes("createElement(\"a\")") || audiobookSlice.includes("link.click"), false,
+    "audiobook tab must not trigger automatic downloads or manual download anchors");
+  assert.ok(audiobookSlice.includes('filesNote.hidden = audiobookState(job) !== "done"'));
+  assert.ok(app.includes('$("audiobookOpenFilesBtn").addEventListener("click", () => switchTab("files"))'),
+    "done state should only point to the Files tab");
+  assert.ok(audiobookSlice.includes("instr.supported"), "instruction control must be hidden when unsupported");
+  assert.ok(audiobookSlice.includes("seedControl"), "seed control must be hidden when unsupported");
+
+  // Files tab: ZIP without play button, M4B with browser check, existing WAV behavior unchanged.
+  const filesSlice = app.slice(app.indexOf("function renderFiles()"), app.indexOf("async function loadFiles()"));
+  assert.ok(filesSlice.includes("fileCapabilities(file, browserSupportsM4b())"));
+  assert.ok(filesSlice.includes("if (caps.playable)"));
+  assert.ok(filesSlice.includes('t("files.m4bUnsupported")'));
+  assert.ok(filesSlice.includes('t("files.zipNoPlay")'));
+  assert.ok(app.includes("function browserSupportsM4b()"));
+
+  // Thermal status and limit persistence.
+  assert.ok(app.includes("function renderThermal()") && app.includes("renderThermal();"));
+  assert.ok(app.includes("function renderTemperatureSettings("));
+  assert.ok(app.includes('api("/api/settings", { temperature_limit: parsed.value })'));
+  assert.ok(app.includes("TEMPERATURE_LIMIT_DEFAULT"));
+  assert.ok(html.includes('data-i18n="settings.temperatureReset"'));
+  assert.ok(app.includes("saveTemperatureLimit(TEMPERATURE_LIMIT_DEFAULT)"));
+  assert.ok(app.includes('t("thermal.labelCpu")') && app.includes('t("thermal.labelGpu")'));
+  assert.ok(css.includes(".audiobook-item") && css.includes(".audiobook-chapters") && css.includes(".thermal-pill"));
+  assert.ok(css.includes(".pill.danger .dot"));
+  for (const key of ["nav.audiobook", "audiobook.pauseManual", "audiobook.pauseThermal", "audiobook.pauseSensor",
+    "settings.temperatureLimit", "thermal.sensorError", "files.m4bUnsupported"]) {
+    assert.ok(app.includes(`"${key}":`), `missing i18n key ${key}`);
+  }
+  assert.ok(app.includes('"nav.audiobook": "Audiobook"') && app.includes('"nav.audiobook": "Hörbuch"'));
 });

@@ -15,6 +15,13 @@
     parsePauseMillis, parsePauses, serializePauseSettings, parseStoredPauseSettings,
     generationCapabilitiesFor, visibleAdvancedControls, validateGeneration,
     startupPlan, scheduleGap,
+    isEpubFile, fileKind, fileCapabilities,
+    temperatureValue, formatTemperature, thermalReadings, thermalBlocking,
+    TEMPERATURE_LIMIT_DEFAULT, TEMPERATURE_LIMIT_MIN, TEMPERATURE_LIMIT_MAX, TEMPERATURE_RESUME_DROP,
+    validateTemperatureLimit,
+    audiobookProgress, audiobookActions,
+    emptyChapterIndices, audiobookChapterItems, normalizeAudiobookSelection, defaultAudiobookSelection,
+    buildAudiobookStartPayload,
   } = globalThis.RealTTSHelpers;
 
   let TOKEN = "";
@@ -333,6 +340,96 @@
       "files.player": "File playback",
       "files.playerIdle": "No file playing",
       "files.seek": "Playback position",
+      "files.kindZip": "ZIP archive · download only",
+      "files.kindM4b": "M4B audiobook",
+      "files.m4bUnsupported": "Playback of M4B is not supported by this browser. You can still download the file.",
+      "files.zipNoPlay": "ZIP archives can only be downloaded.",
+      "nav.audiobook": "Audiobook",
+      "audiobook.eyebrow": "Audiobook",
+      "audiobook.idle": "No audiobook job selected.",
+      "audiobook.importTitle": "Add EPUB books",
+      "audiobook.importHint": "Choose one or more EPUB files or drop them here. Books are queued and processed one after another.",
+      "audiobook.choose": "Choose EPUB …",
+      "audiobook.dropHint": "Drop EPUB files here",
+      "audiobook.jobs": "Books",
+      "audiobook.jobsAria": "Audiobook jobs",
+      "audiobook.empty": "No EPUB imported yet.",
+      "audiobook.importing": "Importing {current}/{total}: {name} …",
+      "audiobook.imported": "EPUB imported: {title}",
+      "audiobook.importedMany": "{count} EPUB files added to the queue.",
+      "audiobook.importSummary": "{count} EPUB files added, {failed} failed.",
+      "audiobook.invalidFile": "Please choose EPUB files (.epub).",
+      "audiobook.tooLarge": "The EPUB file is too large (max. 128 MB).",
+      "audiobook.tooManyChapters": "Chapter selection contains invalid indices.",
+      "audiobook.start": "Start",
+      "audiobook.pause": "Pause",
+      "audiobook.resume": "Resume",
+      "audiobook.retry": "Retry",
+      "audiobook.cancel": "Cancel",
+      "audiobook.cancelKeepConfirm": "Cancel this audiobook job and keep the intermediate data for later resume?",
+      "audiobook.cancelDeleteConfirm": "Discard the intermediate data and cancel the job?",
+      "audiobook.state.imported": "Imported",
+      "audiobook.state.queued": "Queued",
+      "audiobook.state.generating": "Generating",
+      "audiobook.state.paused": "Paused",
+      "audiobook.state.pausedManual": "Paused – manual",
+      "audiobook.state.pausedThermal": "Paused – temperature",
+      "audiobook.state.pausedSensor": "Paused – sensor error",
+      "audiobook.state.exporting": "Exporting",
+      "audiobook.state.error": "Error",
+      "audiobook.state.cancelled": "Cancelled",
+      "audiobook.state.done": "Done",
+      "audiobook.chapterCount": "{count} chapters",
+      "audiobook.emptyCount": "{count} empty",
+      "audiobook.untitledChapter": "Untitled chapter",
+      "audiobook.emptyChapter": "Empty",
+      "audiobook.chapters": "Chapters",
+      "audiobook.chaptersHint": "Deselect chapters you do not want to synthesize. Empty chapters are marked and cannot be selected.",
+      "audiobook.selectAll": "Select all",
+      "audiobook.selectNone": "Select none",
+      "audiobook.statusChapter": "Chapter: {title}",
+      "audiobook.statusChapterPos": "Chapter {current}/{total}",
+      "audiobook.statusSegment": "Segment {current}/{total}",
+      "audiobook.statusTemps": "Host-CPU {cpu} · {gpus}",
+      "audiobook.statusPause": "Pause reason: {reason}",
+      "audiobook.statusProgress": "{percent} %",
+      "audiobook.pauseManual": "Paused manually",
+      "audiobook.pauseThermal": "Temperature limit reached",
+      "audiobook.pauseSensor": "Temperature sensor unavailable",
+      "audiobook.pauseCooldown": "Cooling down",
+      "audiobook.settingsTitle": "Voice and output",
+      "audiobook.format": "Output format",
+      "audiobook.formatZip": "WAV per chapter (ZIP archive)",
+      "audiobook.formatM4b": "M4B audiobook with chapter marks",
+      "audiobook.settingsNote": "Voice model, voice and parameters are fixed for the job when it starts.",
+      "audiobook.lockedNote": "Settings are locked while the job is active.",
+      "audiobook.needChapters": "Please select at least one chapter.",
+      "audiobook.busy": "Another audiobook action is still running. Please wait.",
+      "audiobook.filesNote": "Finished audiobooks appear in the Files tab. Download them there manually.",
+      "audiobook.filesNoteZip": "The ZIP archive is available for manual download in the Files tab; ZIP archives have no audio preview.",
+      "audiobook.filesNoteM4b": "The M4B audiobook is available in the Files tab for playback (if supported) and manual download.",
+      "audiobook.openFiles": "Open Files",
+      "audiobook.untitled": "Untitled",
+      "audiobook.unknownAuthor": "Unknown author",
+      "audiobook.noModel": "No model loaded",
+      "thermal.labelCpu": "Host-CPU",
+      "thermal.labelGpu": "Host-GPU",
+      "thermal.generating": "Generating",
+      "thermal.paused": "Thermal pause",
+      "thermal.cooldown": "Cooling down",
+      "thermal.sensorError": "Sensor error",
+      "thermal.limit": "Limit {limit} °C",
+      "thermal.resumeAt": "Resume from {limit} °C",
+      "thermal.tooltip": "{state} · Limit {limit} °C · Resume from {resume} °C · Sensors are read on the host computer only.",
+      "thermal.details": "Host status: {state} · Host-CPU {cpu} · {gpus} · Limit {limit} °C · Resume from {resume} °C",
+      "settings.thermal": "Temperature monitoring",
+      "settings.thermalHint": "The host CPU/GPU temperature limit applies to all demanding tasks. Sensors are read on the host computer only; automatic resume happens after cooling to limit − 20 °C for 30 seconds.",
+      "settings.temperatureLimit": "CPU/GPU temperature limit (°C)",
+      "settings.temperatureRange": "Allowed: numbers from 30 to 110 °C. Default: 87 °C.",
+      "settings.temperatureInvalid": "Please enter a number between 30 and 110 °C.",
+      "settings.temperatureSave": "Save",
+      "settings.temperatureReset": "Reset to default",
+      "settings.temperatureSaved": "Temperature limit saved: {value} °C.",
     },
     de: {
       "auth.title": "Zugriff geschützt",
@@ -641,6 +738,96 @@
       "files.player": "Dateiwiedergabe",
       "files.playerIdle": "Keine Datei wird abgespielt",
       "files.seek": "Wiedergabeposition",
+      "files.kindZip": "ZIP-Archiv · nur Download",
+      "files.kindM4b": "M4B-Hörbuch",
+      "files.m4bUnsupported": "Die Wiedergabe von M4B wird von diesem Browser nicht unterstützt. Der Download ist weiterhin möglich.",
+      "files.zipNoPlay": "ZIP-Archive können nur heruntergeladen werden.",
+      "nav.audiobook": "Hörbuch",
+      "audiobook.eyebrow": "Hörbuch",
+      "audiobook.idle": "Kein Hörbuch-Auftrag ausgewählt.",
+      "audiobook.importTitle": "EPUB-Bücher hinzufügen",
+      "audiobook.importHint": "Eine oder mehrere EPUB-Dateien auswählen oder hier ablegen. Bücher werden in die Warteschlange gestellt und nacheinander verarbeitet.",
+      "audiobook.choose": "EPUB wählen …",
+      "audiobook.dropHint": "EPUB-Dateien hier ablegen",
+      "audiobook.jobs": "Bücher",
+      "audiobook.jobsAria": "Hörbuch-Aufträge",
+      "audiobook.empty": "Noch kein EPUB importiert.",
+      "audiobook.importing": "Importiere {current}/{total}: {name} …",
+      "audiobook.imported": "EPUB importiert: {title}",
+      "audiobook.importedMany": "{count} EPUB-Dateien zur Warteschlange hinzugefügt.",
+      "audiobook.importSummary": "{count} EPUB-Dateien hinzugefügt, {failed} fehlgeschlagen.",
+      "audiobook.invalidFile": "Bitte EPUB-Dateien (.epub) auswählen.",
+      "audiobook.tooLarge": "Die EPUB-Datei ist zu groß (höchstens 128 MB).",
+      "audiobook.tooManyChapters": "Die Kapitelauswahl enthält ungültige Indizes.",
+      "audiobook.start": "Start",
+      "audiobook.pause": "Pause",
+      "audiobook.resume": "Fortsetzen",
+      "audiobook.retry": "Wiederholen",
+      "audiobook.cancel": "Abbrechen",
+      "audiobook.cancelKeepConfirm": "Hörbuch-Auftrag abbrechen und Zwischendaten für eine spätere Wiederaufnahme behalten?",
+      "audiobook.cancelDeleteConfirm": "Zwischendaten löschen und den Auftrag abbrechen?",
+      "audiobook.state.imported": "Importiert",
+      "audiobook.state.queued": "Warteschlange",
+      "audiobook.state.generating": "Generiert",
+      "audiobook.state.paused": "Pausiert",
+      "audiobook.state.pausedManual": "Pausiert – manuell",
+      "audiobook.state.pausedThermal": "Pausiert – Temperatur",
+      "audiobook.state.pausedSensor": "Pausiert – Sensorfehler",
+      "audiobook.state.exporting": "Exportiert",
+      "audiobook.state.error": "Fehler",
+      "audiobook.state.cancelled": "Abgebrochen",
+      "audiobook.state.done": "Fertig",
+      "audiobook.chapterCount": "{count} Kapitel",
+      "audiobook.emptyCount": "{count} leer",
+      "audiobook.untitledChapter": "Kapitel ohne Titel",
+      "audiobook.emptyChapter": "Leer",
+      "audiobook.chapters": "Kapitel",
+      "audiobook.chaptersHint": "Kapitel abwählen, die nicht synthetisiert werden sollen. Leere Kapitel sind gekennzeichnet und nicht auswählbar.",
+      "audiobook.selectAll": "Alle auswählen",
+      "audiobook.selectNone": "Keine auswählen",
+      "audiobook.statusChapter": "Kapitel: {title}",
+      "audiobook.statusChapterPos": "Kapitel {current}/{total}",
+      "audiobook.statusSegment": "Segment {current}/{total}",
+      "audiobook.statusTemps": "Host-CPU {cpu} · {gpus}",
+      "audiobook.statusPause": "Pausengrund: {reason}",
+      "audiobook.statusProgress": "{percent} %",
+      "audiobook.pauseManual": "Manuell pausiert",
+      "audiobook.pauseThermal": "Temperaturgrenze erreicht",
+      "audiobook.pauseSensor": "Temperatursensor nicht verfügbar",
+      "audiobook.pauseCooldown": "Kühlt ab",
+      "audiobook.settingsTitle": "Stimme und Ausgabe",
+      "audiobook.format": "Ausgabeformat",
+      "audiobook.formatZip": "WAV pro Kapitel (ZIP-Archiv)",
+      "audiobook.formatM4b": "M4B-Hörbuch mit Kapitelmarken",
+      "audiobook.settingsNote": "Stimmmodell, Stimme und Parameter werden beim Start für den Auftrag festgeschrieben.",
+      "audiobook.lockedNote": "Einstellungen sind gesperrt, solange der Auftrag aktiv ist.",
+      "audiobook.needChapters": "Bitte mindestens ein Kapitel auswählen.",
+      "audiobook.busy": "Eine andere Hörbuch-Aktion läuft noch. Bitte warten.",
+      "audiobook.filesNote": "Fertige Hörbücher erscheinen im Tab Dateien. Bitte dort manuell herunterladen.",
+      "audiobook.filesNoteZip": "Das ZIP-Archiv steht im Tab Dateien nur zum manuellen Download bereit; ZIP-Archive haben keine Audiowiedergabe.",
+      "audiobook.filesNoteM4b": "Das M4B-Hörbuch steht im Tab Dateien zur Wiedergabe (falls unterstützt) und zum manuellen Download bereit.",
+      "audiobook.openFiles": "Dateien öffnen",
+      "audiobook.untitled": "Ohne Titel",
+      "audiobook.unknownAuthor": "Unbekannter Autor",
+      "audiobook.noModel": "Kein Modell geladen",
+      "thermal.labelCpu": "Host-CPU",
+      "thermal.labelGpu": "Host-GPU",
+      "thermal.generating": "Generierung",
+      "thermal.paused": "Thermische Pause",
+      "thermal.cooldown": "Kühlt ab",
+      "thermal.sensorError": "Sensorfehler",
+      "thermal.limit": "Grenze {limit} °C",
+      "thermal.resumeAt": "Fortsetzung ab {limit} °C",
+      "thermal.tooltip": "{state} · Grenze {limit} °C · Fortsetzung ab {resume} °C · Sensoren werden ausschließlich auf dem Host-Computer gelesen.",
+      "thermal.details": "Host-Status: {state} · Host-CPU {cpu} · {gpus} · Grenze {limit} °C · Fortsetzung ab {resume} °C",
+      "settings.thermal": "Temperaturüberwachung",
+      "settings.thermalHint": "Die CPU-/GPU-Temperaturgrenze des Hosts gilt für alle rechenintensiven Aufgaben. Sensoren werden ausschließlich auf dem Host-Computer gelesen; die automatische Fortsetzung erfolgt nach Abkühlung auf Grenze − 20 °C für 30 Sekunden.",
+      "settings.temperatureLimit": "CPU-/GPU-Temperaturgrenze (°C)",
+      "settings.temperatureRange": "Erlaubt: Zahlen von 30 bis 110 °C. Standard: 87 °C.",
+      "settings.temperatureInvalid": "Bitte eine Zahl zwischen 30 und 110 °C eingeben.",
+      "settings.temperatureSave": "Speichern",
+      "settings.temperatureReset": "Auf Standard zurücksetzen",
+      "settings.temperatureSaved": "Temperaturgrenze gespeichert: {value} °C.",
     },
   };
 
@@ -816,6 +1003,20 @@
     filesLoaded: false,
     filesLoading: false,
     filesReloadPending: false,
+    audiobooks: [],
+    selectedAudiobookId: null,
+    audiobookDrafts: {},
+    audiobookListSig: "",
+    audiobookChaptersSig: "",
+    audiobookModelSig: "",
+    audiobookLanguageSig: "",
+    audiobookVoiceSig: "",
+    audiobookSeedSig: "",
+    audiobookStartError: "",
+    audiobookImporting: false,
+    audiobookBusy: false,
+    audiobookSeedByModel: {},
+    temperatureHold: null,
   };
   const filePlayer = { audio: null, url: "", id: "", token: 0, title: "", paused: false, volume: 1, duration: 0, dragging: false };
   try { ui.prebuffer = localStorage.getItem("realtts-prebuffer") !== "0"; } catch (err) { ui.prebuffer = true; }
@@ -825,7 +1026,7 @@
   } catch (err) { ui.bufferSeconds = 4; }
   try {
     const storedTab = localStorage.getItem("realtts-tab");
-    if (storedTab === "read" || storedTab === "models" || storedTab === "voices" || storedTab === "pronunciation" || storedTab === "files" || storedTab === "settings") ui.tab = storedTab;
+    if (storedTab === "read" || storedTab === "audiobook" || storedTab === "models" || storedTab === "voices" || storedTab === "pronunciation" || storedTab === "files" || storedTab === "settings") ui.tab = storedTab;
   } catch (err) { /* ignore */ }
   try { ui.pauses = parseStoredPauseSettings(localStorage.getItem(PAUSE_KEY)); } catch (err) {
     ui.pauses = { sentence: 0, line: 0, paragraph: 0 };
@@ -1064,6 +1265,13 @@
     stopPrepareHeartbeat();
     stopLocalPlayback(false);
     stopFilePlayback();
+    ui.audiobooks = [];
+    ui.selectedAudiobookId = null;
+    ui.audiobookDrafts = {};
+    ui.audiobookListSig = "";
+    ui.audiobookChaptersSig = "";
+    ui.audiobookImporting = false;
+    ui.audiobookBusy = false;
     showAuthGate("Ungültiges oder abgelaufenes Zugriffstoken. Bitte erneut eingeben.");
   }
   $("authForm").addEventListener("submit", async (event) => {
@@ -1154,6 +1362,9 @@
     renderTransport(snap);
     renderStudio(snap);
     renderPronunciation(snap);
+    renderThermal();
+    renderAudiobook(snap);
+    renderTemperatureSettings(snap);
     setStatus(snap.status_message || "");
     maybeRefreshChapters();
     if (ui.tab === "files" && !ui.filesLoaded && !ui.filesLoading) loadFiles();
@@ -1183,6 +1394,144 @@
     pill.title = gpu.available
       ? t("gpu.tooltip", { driver: gpu.driver })
       : t("gpu.none");
+  }
+
+  // ---------- global host thermal status and settings ----------
+  function snapshotTemperatureLimit(snap = ui.snapshot) {
+    const settingsValue = temperatureValue(snap && snap.settings && snap.settings.temperature_limit);
+    if (settingsValue !== null) return settingsValue;
+    const thermalLimit = temperatureValue(snap && snap.thermal && snap.thermal.limit);
+    return thermalLimit !== null ? thermalLimit : TEMPERATURE_LIMIT_DEFAULT;
+  }
+  function temperatureNumberText(value) {
+    const text = formatTemperature(value, UI_LANG);
+    return text === "–" ? "–" : text.slice(0, -3).trim();
+  }
+  function globalWorkLabel(snap = ui.snapshot) {
+    if (!snap) return "";
+    if (snap.state === "playing" || snap.state === "loading") return t("thermal.generating");
+    const jobs = Array.isArray(snap.audiobooks) ? snap.audiobooks : [];
+    if (jobs.some((job) => job && (job.state === "generating" || job.state === "exporting"))) return t("thermal.generating");
+    if (jobs.some((job) => job && job.state === "queued")) return t("audiobook.state.queued");
+    return "";
+  }
+  function thermalDisplay(snap = ui.snapshot) {
+    const info = thermalBlocking(snap && snap.thermal);
+    if (!info.present) return null;
+    const readings = info.readings;
+    const cpuText = `${t("thermal.labelCpu")} ${formatTemperature(readings.cpu, UI_LANG)}`;
+    const gpuTexts = readings.gpus.length
+      ? readings.gpus.map((gpu) => {
+        const label = readings.gpus.length > 1 ? `${t("thermal.labelGpu")} ${gpu.id}` : t("thermal.labelGpu");
+        return `${label} ${formatTemperature(gpu.temp, UI_LANG)}`;
+      })
+      : [`${t("thermal.labelGpu")} ${formatTemperature(null, UI_LANG)}`];
+    const limit = snapshotTemperatureLimit(snap);
+    const resume = limit - TEMPERATURE_RESUME_DROP;
+    let stateLabel = "";
+    let tone = "ok";
+    if (info.kind === "paused") {
+      stateLabel = translateMessage(info.reason) || t("thermal.paused");
+      tone = "warn";
+    } else if (info.kind === "cooldown") {
+      stateLabel = translateMessage(info.reason) || t("thermal.cooldown");
+      tone = "warn";
+    } else if (info.kind === "sensor_error") {
+      stateLabel = translateMessage(info.reason) || t("thermal.sensorError");
+      tone = "danger";
+    }
+    return {
+      readings, cpuText, gpuTexts, gpusText: gpuTexts.join(" · "),
+      stateLabel, tone, kind: info.kind, limit, resume,
+      stateText: stateLabel || t("thermal.ok"),
+    };
+  }
+  function renderThermal() {
+    const pill = $("thermalPill");
+    const text = $("thermalText");
+    if (!pill || !text) return;
+    const view = thermalDisplay();
+    if (!view) {
+      pill.hidden = true;
+      return;
+    }
+    pill.hidden = false;
+    pill.classList.toggle("ok", view.tone === "ok");
+    pill.classList.toggle("warn", view.tone === "warn");
+    pill.classList.toggle("danger", view.tone === "danger");
+    const parts = [];
+    if (view.stateLabel) parts.push(view.stateLabel);
+    else {
+      const work = globalWorkLabel();
+      if (work) parts.push(work);
+    }
+    parts.push(view.cpuText, ...view.gpuTexts);
+    text.textContent = parts.join(" · ");
+    pill.title = t("thermal.tooltip", {
+      state: view.stateText,
+      limit: temperatureNumberText(view.limit),
+      resume: temperatureNumberText(view.resume),
+    });
+  }
+  function showTemperatureError(message) {
+    const node = $("temperatureError");
+    if (!node) return;
+    node.hidden = !message;
+    node.textContent = message || "";
+  }
+  function renderTemperatureSettings(snap = ui.snapshot) {
+    const input = $("temperatureLimitInput");
+    if (!input) return;
+    input.min = String(TEMPERATURE_LIMIT_MIN);
+    input.max = String(TEMPERATURE_LIMIT_MAX);
+    const persisted = snapshotTemperatureLimit(snap);
+    if (ui.temperatureHold !== null && Math.abs(Number(ui.temperatureHold) - persisted) < 0.001) ui.temperatureHold = null;
+    const shown = ui.temperatureHold !== null ? ui.temperatureHold : persisted;
+    if (document.activeElement !== input) input.value = String(shown);
+    const hint = $("temperatureLimitHint");
+    if (hint) hint.textContent = t("settings.temperatureRange");
+    const details = $("thermalDetails");
+    if (details) {
+      const view = thermalDisplay(snap);
+      details.textContent = view ? t("thermal.details", {
+        state: view.stateText,
+        cpu: formatTemperature(view.readings.cpu, UI_LANG),
+        gpus: view.gpusText,
+        limit: temperatureNumberText(view.limit),
+        resume: temperatureNumberText(view.resume),
+      }) : "";
+    }
+  }
+  async function saveTemperatureLimit(raw) {
+    const parsed = validateTemperatureLimit(raw);
+    if (!parsed.ok) {
+      showTemperatureError(t("settings.temperatureInvalid"));
+      return;
+    }
+    showTemperatureError("");
+    ui.temperatureHold = parsed.value;
+    let authExpired = false;
+    try {
+      const response = await api("/api/settings", { temperature_limit: parsed.value });
+      if (ui.snapshot && ui.snapshot.settings && response && response.settings
+          && response.settings.temperature_limit !== undefined) {
+        ui.snapshot.settings.temperature_limit = response.settings.temperature_limit;
+      }
+      showToast(t("settings.temperatureSaved", { value: parsed.value }));
+    } catch (err) {
+      if (err && err.status === 403) {
+        authExpired = true;
+        handleAuthExpired();
+      } else {
+        showTemperatureError(err && err.message ? err.message : t("settings.temperatureInvalid"));
+      }
+    } finally {
+      ui.temperatureHold = null;
+      if (!authExpired) {
+        await refreshState();
+        renderTemperatureSettings(ui.snapshot);
+      }
+    }
   }
 
   // ---------- model library ----------
@@ -2114,7 +2463,11 @@
       panel.hidden = panel.id !== `tab-${tab}`;
     }
     try { localStorage.setItem("realtts-tab", tab); } catch (err) { /* ignore */ }
-    if (tab === "settings") $("uiLangSelect").value = UI_LANG;
+    if (tab === "settings") {
+      $("uiLangSelect").value = UI_LANG;
+      renderTemperatureSettings(ui.snapshot);
+    }
+    if (tab === "audiobook" && ui.snapshot) renderAudiobook(ui.snapshot);
     if (tab === "files") loadFiles();
     if (tab === "pronunciation") loadPronunciation();
   }
@@ -2133,7 +2486,15 @@
       ui.designSig = "";
       ui.voicesSig = "";
       ui.advancedSig = "";
+      ui.audiobookListSig = "";
+      ui.audiobookChaptersSig = "";
+      ui.audiobookModelSig = "";
+      ui.audiobookLanguageSig = "";
+      ui.audiobookVoiceSig = "";
+      ui.audiobookSeedSig = "";
       ui.activeModelRendered = null;
+      showTemperatureError("");
+      setAudiobookStartError("");
       renderHeader();
       renderModels();
       renderSelectedModel();
@@ -2142,12 +2503,17 @@
       renderTransport(ui.snapshot);
       renderStudio(ui.snapshot);
       renderPronunciation(ui.snapshot);
+      renderThermal();
+      renderAudiobook(ui.snapshot);
+      renderTemperatureSettings(ui.snapshot);
       setStatus(ui.snapshot.status_message || "");
       updateInstructExampleState(ui.snapshot.state === "idle");
       renderFiles();
     } else {
       renderPauseSummary();
       renderFiles();
+      renderThermal();
+      renderTemperatureSettings(ui.snapshot);
     }
     showToast(t("toast.langChanged"));
   }
@@ -3165,6 +3531,19 @@
     return `/api/files/audio?${query}${token}`;
   }
 
+  let m4bSupport = null;
+  function browserSupportsM4b() {
+    if (m4bSupport !== null) return m4bSupport;
+    try {
+      const probe = document.createElement("audio");
+      m4bSupport = typeof probe.canPlayType === "function"
+        && !!probe.canPlayType('audio/mp4; codecs="mp4a.40.2"');
+    } catch (err) {
+      m4bSupport = false;
+    }
+    return m4bSupport;
+  }
+
   function renderFiles() {
     renderFilePlayer();
     const list = $("fileList");
@@ -3183,7 +3562,10 @@
       const id = String(file.id || "");
       if (!id) continue;
       const title = String(file.filename || file.title || t("files.unknownTitle"));
+      const caps = fileCapabilities(file, browserSupportsM4b());
       const metaParts = [];
+      if (caps.kind === "zip") metaParts.push(t("files.kindZip"));
+      else if (caps.kind === "m4b") metaParts.push(t("files.kindM4b"));
       if (file.duration_seconds !== undefined && file.duration_seconds !== null) metaParts.push(formatSeconds(file.duration_seconds));
       if (file.size_bytes !== undefined && file.size_bytes !== null) metaParts.push(formatBytes(file.size_bytes));
       const dateText = formatFileDate(file.created_at);
@@ -3191,13 +3573,20 @@
       const main = [el("div", { class: "file-title", text: title })];
       if (file.preview) main.push(el("div", { class: "file-preview small muted", text: String(file.preview) }));
       if (metaParts.length) main.push(el("div", { class: "file-meta small muted", text: metaParts.join(" · ") }));
-      list.append(el("div", { class: "file-item", dataset: { id } }, [
+      if (caps.note === "m4b_unsupported") {
+        main.push(el("div", { class: "file-preview small muted", text: t("files.m4bUnsupported") }));
+      } else if (caps.note === "zip") {
+        main.push(el("div", { class: "file-preview small muted", text: t("files.zipNoPlay") }));
+      }
+      const actions = [];
+      if (caps.playable) {
+        actions.push(el("button", { class: "btn small", type: "button", text: t("files.play"), onclick: () => playFile(file) }));
+      }
+      actions.push(el("button", { class: "btn small", type: "button", text: t("files.download"), onclick: () => downloadFile(file) }));
+      actions.push(el("button", { class: "btn small ghost danger", type: "button", text: t("files.delete"), onclick: () => deleteFile(file) }));
+      list.append(el("div", { class: "file-item", dataset: { id, kind: caps.kind } }, [
         el("div", { class: "file-main" }, main),
-        el("div", { class: "file-actions" }, [
-          el("button", { class: "btn small", type: "button", text: t("files.play"), onclick: () => playFile(file) }),
-          el("button", { class: "btn small", type: "button", text: t("files.download"), onclick: () => downloadFile(file) }),
-          el("button", { class: "btn small ghost danger", type: "button", text: t("files.delete"), onclick: () => deleteFile(file) }),
-        ]),
+        el("div", { class: "file-actions" }, actions),
       ]));
     }
   }
@@ -3228,6 +3617,11 @@
 
   async function playFile(file) {
     if (!file || !file.id) return;
+    const caps = fileCapabilities(file, browserSupportsM4b());
+    if (!caps.playable) {
+      showError(caps.kind === "zip" ? t("files.zipNoPlay") : t("files.m4bUnsupported"));
+      return;
+    }
     stopFilePlayback();
     const token = filePlayer.token;
     const id = String(file.id);
@@ -3331,6 +3725,641 @@
       if (err && err.status === 403) handleAuthExpired();
       else showError(t("files.error", { error: err && err.message ? err.message : String(err) }));
     }
+  }
+
+  // ---------- audiobook jobs ----------
+  const MAX_EPUB_BYTES = 128 * 1024 * 1024;
+
+  function audiobookState(job) {
+    return String((job && job.state) || "imported");
+  }
+  function audiobookPausedReason(job, snap = ui.snapshot) {
+    if (audiobookState(job) !== "paused") return "";
+    const info = thermalBlocking(snap && snap.thermal);
+    if (info.kind === "sensor_error") {
+      return translateMessage(info.reason) || t("audiobook.pauseSensor");
+    }
+    if (info.blocked) {
+      return translateMessage(info.reason)
+        || (info.kind === "cooldown" ? t("audiobook.pauseCooldown") : t("audiobook.pauseThermal"));
+    }
+    return t("audiobook.pauseManual");
+  }
+  function audiobookStateInfo(job, snap = ui.snapshot) {
+    const state = audiobookState(job);
+    if (state === "paused") {
+      const info = thermalBlocking(snap && snap.thermal);
+      const reason = audiobookPausedReason(job, snap);
+      if (info.kind === "sensor_error") {
+        return { key: "sensor", label: t("audiobook.state.pausedSensor"), tone: "warn", dot: "paused", reason };
+      }
+      if (info.blocked) {
+        return { key: "thermal", label: t("audiobook.state.pausedThermal"), tone: "warn", dot: "paused", reason };
+      }
+      return { key: "manual", label: t("audiobook.state.pausedManual"), tone: "warn", dot: "paused", reason };
+    }
+    const labels = {
+      imported: [t("audiobook.state.imported"), "feature", "idle"],
+      queued: [t("audiobook.state.queued"), "warn", "loading"],
+      generating: [t("audiobook.state.generating"), "active", "playing"],
+      exporting: [t("audiobook.state.exporting"), "warn", "loading"],
+      error: [t("audiobook.state.error"), "danger", "error"],
+      cancelled: [t("audiobook.state.cancelled"), "feature", "idle"],
+      done: [t("audiobook.state.done"), "installed", "done"],
+    };
+    const found = labels[state];
+    if (found) return { key: state, label: found[0], tone: found[1], dot: found[2], reason: "" };
+    return { key: state, label: state || t("audiobook.state.imported"), tone: "feature", dot: "idle", reason: "" };
+  }
+  function selectedAudiobook(snap = ui.snapshot) {
+    const list = Array.isArray(snap && snap.audiobooks) ? snap.audiobooks : [];
+    if (!ui.selectedAudiobookId) return null;
+    return list.find((job) => job && String(job.id) === ui.selectedAudiobookId) || null;
+  }
+  function audiobookDraft(job) {
+    if (!job || job.id === undefined || job.id === null || !String(job.id)) return { selected: [], format: "zip" };
+    const key = String(job.id);
+    let draft = ui.audiobookDrafts[key];
+    if (!draft) {
+      draft = ui.audiobookDrafts[key] = { selected: defaultAudiobookSelection(job), format: "zip" };
+    } else {
+      draft.selected = normalizeAudiobookSelection(job, draft.selected);
+      if (draft.format !== "zip" && draft.format !== "m4b") draft.format = "zip";
+    }
+    return draft;
+  }
+  function setAudiobookStartError(message) {
+    ui.audiobookStartError = message || "";
+    const node = $("audiobookStartError");
+    if (!node) return;
+    node.hidden = !ui.audiobookStartError;
+    node.textContent = ui.audiobookStartError;
+  }
+  function selectAudiobook(id) {
+    const key = String(id || "");
+    if (!key || ui.selectedAudiobookId === key) return;
+    ui.selectedAudiobookId = key;
+    setAudiobookStartError("");
+    renderAudiobook(ui.snapshot);
+  }
+
+  async function apiImportAudiobook(file) {
+    let response;
+    try {
+      response = await fetch("/api/audiobook/import", {
+        method: "POST",
+        headers: {
+          "X-App-Token": TOKEN,
+          "X-Filename": encodeURIComponent(file.name),
+          "Content-Type": "application/epub+zip",
+        },
+        body: file,
+      });
+    } catch (err) {
+      throw new Error(translateMessage("Der lokale Server ist nicht erreichbar. Läuft RealTTS Portable noch?"));
+    }
+    let data = null;
+    try { data = await response.json(); } catch (err) { data = null; }
+    if (!response.ok || !data || data.ok === false) {
+      const error = new Error(translateMessage((data && data.error) || `Anfrage fehlgeschlagen (HTTP ${response.status}).`));
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  }
+  async function importAudiobooks(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length || ui.audiobookImporting) return;
+    if (!files.every(isEpubFile)) { showError(t("audiobook.invalidFile")); return; }
+    if (files.some((file) => Number(file.size) > MAX_EPUB_BYTES)) { showError(t("audiobook.tooLarge")); return; }
+    ui.audiobookImporting = true;
+    let imported = 0;
+    let failed = 0;
+    let lastTitle = "";
+    let lastId = null;
+    let authExpired = false;
+    try {
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
+        const status = $("audiobookImportStatus");
+        if (status) status.textContent = t("audiobook.importing", { current: i + 1, total: files.length, name: file.name });
+        renderAudiobook(ui.snapshot);
+        try {
+          const result = await apiImportAudiobook(file);
+          const job = (result && (result.audiobook || result.job)) || result || {};
+          if (job && job.id !== undefined && job.id !== null && String(job.id)) {
+            lastId = String(job.id);
+            ui.selectedAudiobookId = lastId;
+            lastTitle = String(job.title || "");
+          }
+          imported += 1;
+        } catch (err) {
+          if (err && err.status === 403) {
+            authExpired = true;
+            handleAuthExpired();
+            return;
+          }
+          failed += 1;
+          showError(err && err.message ? err.message : String(err));
+        }
+        if (lastId && TOKEN && !ui.shutdown) await refreshState();
+      }
+    } finally {
+      ui.audiobookImporting = false;
+      const status = $("audiobookImportStatus");
+      if (status) status.textContent = "";
+      if (!authExpired && TOKEN && !ui.shutdown) await refreshState();
+      renderAudiobook(ui.snapshot);
+    }
+    if (failed === 0 && imported === 1) showToast(t("audiobook.imported", { title: lastTitle || files[0].name }));
+    else if (failed === 0 && imported > 1) showToast(t("audiobook.importedMany", { count: imported }));
+    else if (imported > 0 && failed > 0) showToast(t("audiobook.importSummary", { count: imported, failed }));
+  }
+
+  function currentAudiobookGeneration() {
+    const snap = ui.snapshot;
+    const info = activeInfo();
+    const modelId = String((snap && snap.active_model) || (info && info.id) || "");
+    const caps = modelId ? generationCapabilitiesFor(snap, modelId) : {};
+    const controls = visibleAdvancedControls(caps);
+    const seedControl = controls.find((control) => control.id === "seed");
+    if (!modelId || !seedControl) return { ok: true, generation: {} };
+    const raw = String(ui.audiobookSeedByModel[modelId] ?? "").trim();
+    if (raw === "") return { ok: true, generation: {} };
+    const seed = parseSeedInput(raw);
+    if (seed === null) {
+      return { ok: false, message: t("error.seedInvalid", { min: seedControl.min, max: seedControl.max }) };
+    }
+    const result = validateGeneration({ seed }, caps);
+    if (!result.ok) {
+      return {
+        ok: false,
+        message: result.error === "range"
+          ? t("error.seedInvalid", { min: seedControl.min, max: seedControl.max })
+          : t("error.seedUnsupported"),
+      };
+    }
+    return { ok: true, generation: result.generation };
+  }
+  function collectAudiobookReadParams() {
+    const info = activeInfo();
+    const model = activeModel();
+    if (!info || !model) return { ok: false, error: t("error.noActiveModel") };
+    if (!model.installed) {
+      return { ok: false, error: "Das aktive Modell ist nicht installiert. Bitte zuerst ein Modell herunterladen und aktivieren." };
+    }
+    const instruct = info.instruction?.supported ? ($("audiobookInstructInput").value || "").trim() : "";
+    if (info.instruction?.required && !instruct) {
+      return { ok: false, error: "Bitte eine Stimmbeschreibung eingeben, z. B. „Eine warme, freundliche weibliche Stimme, ruhig und klar.“" };
+    }
+    if (info.cloning && !(info.voices || []).length) {
+      return { ok: false, error: "Keine Referenzstimme vorhanden. Bitte zuerst im Bereich Stimmklonung eine Audiodatei hochladen." };
+    }
+    const pauses = readPausesFromInputs();
+    if (!pauses) return { ok: false, error: t("error.pauseInvalid") };
+    const gen = currentAudiobookGeneration();
+    if (!gen.ok) return { ok: false, error: gen.message };
+    return {
+      ok: true,
+      params: {
+        voice_id: ui.voiceId || null,
+        instruct,
+        speed: Number($("audiobookSpeedSlider").value) / 100,
+        volume: Number($("audiobookVolumeSlider").value) / 100,
+        pauses_ms: pauses,
+        generation: gen.generation,
+      },
+    };
+  }
+
+  async function onAudiobookStart() {
+    const job = selectedAudiobook();
+    if (!job || ui.audiobookBusy || ui.audiobookImporting) return;
+    if (audiobookState(job) !== "imported") return;
+    const draft = audiobookDraft(job);
+    const chapters = normalizeAudiobookSelection(job, draft.selected);
+    if (!chapters.length) {
+      setAudiobookStartError(t("audiobook.needChapters"));
+      renderAudiobook(ui.snapshot);
+      return;
+    }
+    const collected = collectAudiobookReadParams();
+    if (!collected.ok) {
+      setAudiobookStartError(collected.error);
+      renderAudiobook(ui.snapshot);
+      return;
+    }
+    const built = buildAudiobookStartPayload(job.id, chapters, draft.format, collected.params);
+    if (!built.ok) {
+      setAudiobookStartError(t("audiobook.tooManyChapters"));
+      renderAudiobook(ui.snapshot);
+      return;
+    }
+    setAudiobookStartError("");
+    ui.audiobookBusy = true;
+    renderAudiobook(ui.snapshot);
+    try {
+      await action("/api/audiobook/start", built.payload);
+    } finally {
+      ui.audiobookBusy = false;
+      renderAudiobook(ui.snapshot);
+    }
+  }
+  function askAudiobookCancelKeep() {
+    if (window.confirm(t("audiobook.cancelKeepConfirm"))) return true;
+    if (window.confirm(t("audiobook.cancelDeleteConfirm"))) return false;
+    return null;
+  }
+  async function onAudiobookAction(name) {
+    const job = selectedAudiobook();
+    if (!job || ui.audiobookBusy) return;
+    const actions = audiobookActions(job);
+    const allowed = { pause: actions.pause, resume: actions.resume, cancel: actions.cancel, retry: actions.retry }[name];
+    if (!allowed) return;
+    let keep = true;
+    if (name === "cancel") {
+      const decision = askAudiobookCancelKeep();
+      if (decision === null) return;
+      keep = decision;
+    }
+    ui.audiobookBusy = true;
+    renderAudiobook(ui.snapshot);
+    try {
+      await action("/api/audiobook/action", { id: String(job.id), action: name, keep });
+    } finally {
+      ui.audiobookBusy = false;
+      renderAudiobook(ui.snapshot);
+    }
+  }
+  function setAllAudiobookChapters(all) {
+    const job = selectedAudiobook();
+    if (!job || !audiobookActions(job).editable) return;
+    const draft = audiobookDraft(job);
+    draft.selected = all ? defaultAudiobookSelection(job) : [];
+    setAudiobookStartError("");
+    renderAudiobook(ui.snapshot);
+  }
+  function renderAudiobookList(snap, list) {
+    const node = $("audiobookList");
+    if (!node) return;
+    const thermalKind = thermalBlocking(snap && snap.thermal).kind;
+    const sig = JSON.stringify([UI_LANG, ui.selectedAudiobookId, thermalKind, list.map((job) => [
+      job && job.id, job && job.title, job && job.author,
+      job && Array.isArray(job.chapters) ? job.chapters.length : 0,
+      job && Array.isArray(job.empty_chapters) ? job.empty_chapters : [],
+      job && job.state, job && job.chapter, job && job.segment, job && job.segments, job && job.error,
+    ])]);
+    const hint = $("audiobookJobsHint");
+    if (hint) hint.textContent = list.length ? String(list.length) : "";
+    if (sig === ui.audiobookListSig) return;
+    ui.audiobookListSig = sig;
+    node.replaceChildren();
+    if (!list.length) {
+      node.append(el("p", { class: "small muted", text: t("audiobook.empty") }));
+      return;
+    }
+    for (const job of list) {
+      if (!job || job.id === undefined || job.id === null) continue;
+      const stateInfo = audiobookStateInfo(job, snap);
+      const progress = audiobookProgress(job);
+      const selected = String(job.id) === ui.selectedAudiobookId;
+      const author = String(job.author || "").trim();
+      const count = Array.isArray(job.chapters) ? job.chapters.length : 0;
+      const parts = [];
+      if (author) parts.push(author);
+      parts.push(t("audiobook.chapterCount", { count }));
+      if (progress.chapterNumber !== null && progress.totalChapters > 0) {
+        parts.push(t("audiobook.statusChapterPos", { current: progress.chapterNumber, total: progress.totalChapters }));
+      }
+      node.append(el("button", {
+        class: `audiobook-item${selected ? " selected" : ""}`,
+        type: "button", role: "option",
+        "aria-selected": selected ? "true" : "false",
+        dataset: { id: String(job.id), state: audiobookState(job) },
+        onclick: () => selectAudiobook(job.id),
+      }, [
+        el("span", { class: "audiobook-item-main" }, [
+          el("span", { class: "audiobook-item-title", text: String(job.title || "").trim() || t("audiobook.untitled") }),
+          el("span", { class: "audiobook-item-sub small muted", text: parts.join(" · ") }),
+        ]),
+        el("span", { class: `badge ${stateInfo.tone}`, text: stateInfo.label }),
+      ]));
+    }
+  }
+  function renderAudiobookChapters(job, draft, editable) {
+    const host = $("audiobookChapters");
+    if (!host) return;
+    const items = audiobookChapterItems(job);
+    const selected = new Set(normalizeAudiobookSelection(job, draft.selected));
+    const sig = JSON.stringify([job.id, UI_LANG, editable, items.map((item) => [item.index, item.title, item.empty]), Array.from(selected)]);
+    if (sig === ui.audiobookChaptersSig) return;
+    ui.audiobookChaptersSig = sig;
+    host.replaceChildren();
+    if (!items.length) {
+      host.append(el("p", { class: "small muted", text: t("audiobook.empty") }));
+      return;
+    }
+    for (const item of items) {
+      const input = el("input", {
+        type: "checkbox",
+        dataset: { index: String(item.index) },
+        "aria-label": item.title || t("audiobook.untitledChapter"),
+      });
+      input.checked = !item.empty && selected.has(item.index);
+      input.disabled = item.empty || !editable;
+      const children = [
+        input,
+        el("span", { class: "audiobook-chapter-index", text: `${item.index + 1}.` }),
+        el("span", { class: "audiobook-chapter-title", text: item.title || t("audiobook.untitledChapter") }),
+      ];
+      if (item.empty) children.push(el("span", { class: "badge warn", text: t("audiobook.emptyChapter") }));
+      host.append(el("label", {
+        class: `audiobook-chapter${item.empty ? " empty" : ""}`,
+        dataset: { index: String(item.index), empty: item.empty ? "true" : "false" },
+      }, children));
+    }
+  }
+  function renderAudiobookOptions(snap, editable) {
+    const info = activeInfo();
+    const model = activeModel();
+    const installed = (snap.models || []).filter((m) => m.installed);
+    const idle = snap.state === "idle";
+    const taskActive = !!snap.task_active || !!snap.task;
+    const modelSelect = $("audiobookModelSelect");
+    if (modelSelect) {
+      const optSig = JSON.stringify([UI_LANG, installed.map((m) => [m.id, modelName(m)]), snap.loaded_model]);
+      if (optSig !== ui.audiobookModelSig) {
+        ui.audiobookModelSig = optSig;
+        modelSelect.replaceChildren(
+          el("option", { value: "", text: t("audiobook.noModel") }),
+          ...installed.map((m) => el("option", { value: m.id, text: modelName(m) })),
+        );
+      }
+      modelSelect.value = snap.loaded_model || "";
+      modelSelect.disabled = !editable || !idle || taskActive || !installed.length;
+    }
+    const langSelect = $("audiobookLanguageSelect");
+    const voiceSelect = $("audiobookVoiceSelect");
+    const voiceField = $("audiobookVoiceField");
+    const instructField = $("audiobookInstructField");
+    const selectedLanguage = (snap.selection && snap.selection.language) || ui.language || "";
+    if (!ui.language && selectedLanguage) ui.language = selectedLanguage;
+    if (!info || !model) {
+      if (langSelect) { langSelect.replaceChildren(); langSelect.disabled = true; }
+      if (voiceSelect) { voiceSelect.replaceChildren(); voiceSelect.disabled = true; }
+      ui.audiobookLanguageSig = "";
+      ui.audiobookVoiceSig = "";
+      if (voiceField) voiceField.hidden = true;
+      if (instructField) instructField.hidden = true;
+    } else {
+      if (langSelect) {
+        const langs = info.languages || [];
+        const langSig = JSON.stringify([info.id, UI_LANG, langs.map((lang) => [lang.code, langLabel(lang.code, lang.label, lang.label_en)])]);
+        if (langSig !== ui.audiobookLanguageSig) {
+          ui.audiobookLanguageSig = langSig;
+          langSelect.replaceChildren(...langs.map((lang) => el("option", {
+            value: lang.code, text: langLabel(lang.code, lang.label, lang.label_en),
+          })));
+        }
+        if (!langs.some((lang) => lang.code === ui.language)) {
+          ui.language = selectedLanguage || ((langs[0] && langs[0].code) || "");
+        }
+        langSelect.value = ui.language || "";
+        langSelect.disabled = !editable || !idle;
+      }
+      const voices = voicesForLanguage(info, ui.language);
+      if (voiceSelect) {
+        const voiceSig = JSON.stringify([info.id, ui.language, UI_LANG, voices.map((voice) => [voice.id, voice.label])]);
+        if (voiceSig !== ui.audiobookVoiceSig) {
+          ui.audiobookVoiceSig = voiceSig;
+          voiceSelect.replaceChildren(...voices.map((voice) => el("option", { value: voice.id, text: voice.label })));
+        }
+        if (!voices.some((voice) => voice.id === ui.voiceId)) ui.voiceId = voices.length ? voices[0].id : "";
+        voiceSelect.value = ui.voiceId || "";
+        voiceSelect.disabled = !editable || !idle;
+      }
+      if (voiceField) voiceField.hidden = !showVoiceField(info, ui.language);
+      const instr = info.instruction || {};
+      if (instructField) {
+        if (instr.supported) {
+          instructField.hidden = false;
+          $("audiobookInstructLabel").textContent = instr.label || (instr.required ? t("instruct.description") : t("instruct.styleOptional"));
+          $("audiobookInstructRequired").hidden = !instr.required;
+          $("audiobookInstructRequired").textContent = t("instruct.required");
+          const input = $("audiobookInstructInput");
+          input.disabled = !editable || !idle;
+          input.placeholder = instr.placeholder || "";
+          if (document.activeElement !== input && input.value !== ui.instruct) input.value = ui.instruct || "";
+          $("audiobookInstructHint").textContent = instr.hint || "";
+        } else {
+          instructField.hidden = true;
+        }
+      }
+    }
+    const formatSelect = $("audiobookFormat");
+    const job = selectedAudiobook(snap);
+    if (formatSelect && job) {
+      formatSelect.value = audiobookDraft(job).format;
+      formatSelect.disabled = !editable;
+    }
+    const speedSlider = $("audiobookSpeedSlider");
+    const volumeSlider = $("audiobookVolumeSlider");
+    const serverSpeed = Number(snap.settings.speed);
+    if (ui.speedHold != null && Math.abs(serverSpeed - ui.speedHold) < 0.005) ui.speedHold = null;
+    const shownSpeed = ui.speedHold != null ? ui.speedHold : serverSpeed;
+    if (speedSlider) {
+      if (document.activeElement !== speedSlider) speedSlider.value = String(Math.round(shownSpeed * 100));
+      speedSlider.disabled = !editable;
+      $("audiobookSpeedValue").textContent = fmtSpeed(speedSlider.value / 100);
+    }
+    if (volumeSlider) {
+      if (document.activeElement !== volumeSlider) volumeSlider.value = String(Math.round(Number(snap.settings.volume) * 100));
+      volumeSlider.disabled = !editable;
+      $("audiobookVolumeValue").textContent = `${volumeSlider.value} %`;
+    }
+    const advancedField = $("audiobookAdvancedField");
+    const seedInput = $("audiobookSeedInput");
+    if (advancedField && seedInput) {
+      const modelId = String(snap.active_model || (info && info.id) || "");
+      const caps = modelId ? generationCapabilitiesFor(snap, modelId) : {};
+      const controls = modelId ? visibleAdvancedControls(caps) : [];
+      const seedControl = controls.find((control) => control.id === "seed");
+      if (seedControl) {
+        advancedField.hidden = false;
+        seedInput.min = String(seedControl.min);
+        seedInput.max = String(seedControl.max);
+        const stored = String(ui.audiobookSeedByModel[modelId] ?? "");
+        if (document.activeElement !== seedInput && seedInput.value !== stored) seedInput.value = stored;
+        seedInput.placeholder = t("advanced.seedPlaceholder");
+        seedInput.disabled = !editable || !idle;
+        $("audiobookSeedHint").textContent = t("advanced.seedRange", { min: seedControl.min, max: seedControl.max });
+      } else {
+        advancedField.hidden = true;
+      }
+    }
+  }
+  function renderAudiobook(snap) {
+    if (!snap) return;
+    const list = Array.isArray(snap.audiobooks) ? snap.audiobooks : [];
+    ui.audiobooks = list;
+    if (ui.selectedAudiobookId && !list.some((job) => job && String(job.id) === ui.selectedAudiobookId)) {
+      ui.selectedAudiobookId = null;
+      setAudiobookStartError("");
+    }
+    if (!ui.selectedAudiobookId && list.length) {
+      const first = list.find((job) => job && job.id !== undefined && job.id !== null);
+      if (first) ui.selectedAudiobookId = String(first.id);
+    }
+    const chooseBtn = $("audiobookChooseBtn");
+    if (chooseBtn) chooseBtn.disabled = ui.audiobookImporting || ui.shutdown;
+    renderAudiobookList(snap, list);
+    const job = selectedAudiobook(snap);
+    const emptyNode = $("audiobookEmpty");
+    const detail = $("audiobookDetail");
+    const headTitle = $("audiobookHeadTitle");
+    const stateDot = $("audiobookStateDot");
+    const stateText = $("audiobookStateText");
+    if (!job) {
+      if (emptyNode) emptyNode.hidden = false;
+      if (detail) detail.hidden = true;
+      if (headTitle) headTitle.textContent = "–";
+      if (stateDot) stateDot.dataset.state = "idle";
+      if (stateText) stateText.textContent = t("audiobook.idle");
+      ui.audiobookChaptersSig = "";
+      return;
+    }
+    if (emptyNode) emptyNode.hidden = true;
+    if (detail) detail.hidden = false;
+    const draft = audiobookDraft(job);
+    const actions = audiobookActions(job);
+    const editable = actions.editable;
+    const stateInfo = audiobookStateInfo(job, snap);
+    const progress = audiobookProgress(job);
+    const title = String(job.title || "").trim() || t("audiobook.untitled");
+    const author = String(job.author || "").trim();
+    if (headTitle) headTitle.textContent = title;
+    if (stateDot) stateDot.dataset.state = stateInfo.dot;
+    if (stateText) stateText.textContent = stateInfo.label;
+    $("audiobookTitle").textContent = title;
+    const authorNode = $("audiobookAuthor");
+    authorNode.hidden = !author;
+    authorNode.textContent = author;
+    const emptyCount = emptyChapterIndices(job).length;
+    const countText = t("audiobook.chapterCount", { count: progress.totalChapters });
+    $("audiobookChaptersMeta").textContent = emptyCount > 0
+      ? `${countText} · ${t("audiobook.emptyCount", { count: emptyCount })}`
+      : countText;
+
+    const busy = ui.audiobookBusy || ui.audiobookImporting;
+    const startBtn = $("audiobookStartBtn");
+    const pauseBtn = $("audiobookPauseBtn");
+    const resumeBtn = $("audiobookResumeBtn");
+    const retryBtn = $("audiobookRetryBtn");
+    const cancelBtn = $("audiobookCancelBtn");
+    startBtn.hidden = !actions.start;
+    startBtn.disabled = !actions.start || busy;
+    pauseBtn.hidden = !actions.pause;
+    pauseBtn.disabled = !actions.pause || busy;
+    resumeBtn.hidden = !actions.resume;
+    resumeBtn.disabled = !actions.resume || busy;
+    retryBtn.hidden = !actions.retry;
+    retryBtn.disabled = !actions.retry || busy;
+    cancelBtn.hidden = !actions.cancel;
+    cancelBtn.disabled = !actions.cancel || busy;
+
+    const statusState = $("audiobookStatusState");
+    statusState.textContent = stateInfo.label;
+    statusState.className = `badge ${stateInfo.tone}`;
+    $("audiobookStatusTitle").textContent = title;
+    const chapterNode = $("audiobookStatusChapter");
+    if (progress.chapterTitle) {
+      chapterNode.hidden = false;
+      chapterNode.textContent = t("audiobook.statusChapter", { title: progress.chapterTitle });
+    } else {
+      chapterNode.hidden = true;
+      chapterNode.textContent = "";
+    }
+    const chapterPosNode = $("audiobookStatusChapterPos");
+    if (progress.chapterNumber !== null && progress.totalChapters > 0) {
+      chapterPosNode.hidden = false;
+      chapterPosNode.textContent = t("audiobook.statusChapterPos", { current: progress.chapterNumber, total: progress.totalChapters });
+    } else {
+      chapterPosNode.hidden = true;
+      chapterPosNode.textContent = "";
+    }
+    const segmentNode = $("audiobookStatusSegment");
+    if (progress.segmentNumber !== null && progress.totalSegments !== null) {
+      segmentNode.hidden = false;
+      segmentNode.textContent = t("audiobook.statusSegment", { current: progress.segmentNumber, total: progress.totalSegments });
+    } else {
+      segmentNode.hidden = true;
+      segmentNode.textContent = "";
+    }
+    const thermal = thermalDisplay(snap);
+    const tempsNode = $("audiobookStatusTemps");
+    if (thermal) {
+      tempsNode.hidden = false;
+      tempsNode.textContent = t("audiobook.statusTemps", {
+        cpu: formatTemperature(thermal.readings.cpu, UI_LANG),
+        gpus: thermal.gpusText,
+      });
+    } else {
+      tempsNode.hidden = true;
+      tempsNode.textContent = "";
+    }
+    const pauseNode = $("audiobookStatusPause");
+    if (stateInfo.reason) {
+      pauseNode.hidden = false;
+      pauseNode.textContent = t("audiobook.statusPause", { reason: stateInfo.reason });
+    } else {
+      pauseNode.hidden = true;
+      pauseNode.textContent = "";
+    }
+    const progressNode = $("audiobookStatusProgress");
+    if (progress.percent !== null) {
+      progressNode.hidden = false;
+      progressNode.textContent = t("audiobook.statusProgress", { percent: Math.round(progress.percent) });
+    } else {
+      progressNode.hidden = true;
+      progressNode.textContent = "";
+    }
+    const progressBar = $("audiobookProgressBar");
+    const progressWrap = $("audiobookProgress");
+    if (progress.percent !== null) {
+      progressBar.classList.remove("indeterminate");
+      progressBar.style.width = `${Math.max(0, Math.min(100, progress.percent))}%`;
+      progressWrap.setAttribute("aria-valuenow", String(Math.round(progress.percent)));
+    } else {
+      progressBar.classList.add("indeterminate");
+      progressBar.style.width = "";
+      progressWrap.removeAttribute("aria-valuenow");
+    }
+    const errorNode = $("audiobookError");
+    if (job.error) {
+      errorNode.hidden = false;
+      errorNode.textContent = translateMessage(String(job.error));
+    } else {
+      errorNode.hidden = true;
+      errorNode.textContent = "";
+    }
+    const filesNote = $("audiobookFilesNote");
+    if (filesNote) {
+      filesNote.hidden = audiobookState(job) !== "done";
+      const filesText = $("audiobookFilesText");
+      if (filesText) filesText.textContent = filesNote.hidden ? "" : t("audiobook.filesNote");
+    }
+
+    $("audiobookSelectAllBtn").disabled = !editable;
+    $("audiobookSelectNoneBtn").disabled = !editable;
+    const lockNote = $("audiobookLockNote");
+    if (lockNote) lockNote.hidden = editable;
+    const startError = $("audiobookStartError");
+    if (startError) {
+      startError.hidden = !ui.audiobookStartError;
+      startError.textContent = ui.audiobookStartError || "";
+    }
+    renderAudiobookChapters(job, draft, editable);
+    renderAudiobookOptions(snap, editable);
   }
 
   // ---------- transport buttons ----------
@@ -3485,6 +4514,7 @@
         if (ui.snapshot && result.settings) {
           ui.snapshot.settings.speed = result.settings.speed;
           ui.snapshot.settings.volume = result.settings.volume;
+          renderAudiobook(ui.snapshot);
         }
       } catch (err) { if (err.status === 403) handleAuthExpired(); else showError(err.message); }
     }, 120);
@@ -3557,6 +4587,178 @@
     renderFilePlayer();
   });
   $("fileVolume").addEventListener("input", () => { setFileVolume($("fileVolume").value); });
+
+  // ---------- audiobook tab listeners ----------
+  const audiobookFileInput = $("audiobookFileInput");
+  $("audiobookChooseBtn").addEventListener("click", () => {
+    if (!$("audiobookChooseBtn").disabled && audiobookFileInput) audiobookFileInput.click();
+  });
+  audiobookFileInput.addEventListener("change", async () => {
+    const files = Array.from(audiobookFileInput.files || []);
+    audiobookFileInput.value = "";
+    await importAudiobooks(files);
+  });
+  const audiobookDropZone = $("audiobookDropZone");
+  let audiobookDragDepth = 0;
+  audiobookDropZone.addEventListener("dragenter", (event) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    audiobookDragDepth += 1;
+    audiobookDropZone.classList.add("dragging");
+  });
+  audiobookDropZone.addEventListener("dragover", (event) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    audiobookDropZone.classList.add("dragging");
+  });
+  audiobookDropZone.addEventListener("dragleave", () => {
+    if (!audiobookDropZone.classList.contains("dragging")) return;
+    audiobookDragDepth = Math.max(0, audiobookDragDepth - 1);
+    if (audiobookDragDepth === 0) audiobookDropZone.classList.remove("dragging");
+  });
+  audiobookDropZone.addEventListener("drop", async (event) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    audiobookDragDepth = 0;
+    audiobookDropZone.classList.remove("dragging");
+    const files = event.dataTransfer ? event.dataTransfer.files : null;
+    if (files && files.length) await importAudiobooks(files);
+  });
+  $("audiobookStartBtn").addEventListener("click", onAudiobookStart);
+  $("audiobookPauseBtn").addEventListener("click", () => onAudiobookAction("pause"));
+  $("audiobookResumeBtn").addEventListener("click", () => onAudiobookAction("resume"));
+  $("audiobookRetryBtn").addEventListener("click", () => onAudiobookAction("retry"));
+  $("audiobookCancelBtn").addEventListener("click", () => onAudiobookAction("cancel"));
+  $("audiobookOpenFilesBtn").addEventListener("click", () => switchTab("files"));
+  $("audiobookSelectAllBtn").addEventListener("click", () => setAllAudiobookChapters(true));
+  $("audiobookSelectNoneBtn").addEventListener("click", () => setAllAudiobookChapters(false));
+  $("audiobookFormat").addEventListener("change", () => {
+    const job = selectedAudiobook();
+    if (!job || !audiobookActions(job).editable) return;
+    audiobookDraft(job).format = $("audiobookFormat").value === "m4b" ? "m4b" : "zip";
+  });
+  $("audiobookChapters").addEventListener("change", (event) => {
+    const target = event.target;
+    if (!target || target.type !== "checkbox") return;
+    const job = selectedAudiobook();
+    if (!job || !audiobookActions(job).editable) {
+      renderAudiobook(ui.snapshot);
+      return;
+    }
+    const index = Number(target.dataset.index);
+    const item = audiobookChapterItems(job)[index];
+    if (!item || item.empty) {
+      target.checked = false;
+      return;
+    }
+    const draft = audiobookDraft(job);
+    const set = new Set(normalizeAudiobookSelection(job, draft.selected));
+    if (target.checked) set.add(index);
+    else set.delete(index);
+    draft.selected = Array.from(set).sort((a, b) => a - b);
+    setAudiobookStartError("");
+    renderAudiobook(ui.snapshot);
+  });
+  $("audiobookModelSelect").addEventListener("change", async () => {
+    const select = $("audiobookModelSelect");
+    const modelId = select ? select.value : "";
+    if (!modelId) return;
+    const snap = ui.snapshot;
+    const model = snap && (snap.models || []).find((m) => m.id === modelId);
+    if (!snap || !model || !model.installed || snap.state !== "idle" || snap.task_active || snap.task) {
+      renderAudiobook(snap);
+      return;
+    }
+    select.disabled = true;
+    const result = await action("/api/models/activate", { model_id: modelId });
+    if (result) showToast(t("model.loadingToast", { name: modelName(model) }));
+    else await refreshState();
+    renderAudiobook(ui.snapshot);
+  });
+  $("audiobookLanguageSelect").addEventListener("change", async () => {
+    const lang = $("audiobookLanguageSelect").value;
+    ui.language = lang;
+    const info = activeInfo();
+    const nextVoice = info ? nextVoiceForLanguage(info.voices || [], ui.voiceId, lang) : null;
+    ui.voiceId = nextVoice ? nextVoice.id : "";
+    ui.activeModelRendered = null;
+    const result = await pushSelection({ language: lang, voice_id: ui.voiceId || null });
+    const updated = activeInfo();
+    const selection = (ui.snapshot && ui.snapshot.selection) || {};
+    const currentLang = selection.language || ui.language;
+    ui.language = currentLang;
+    const voices = updated ? voicesForLanguage(updated, currentLang) : [];
+    const selectedVoice = selection.voice_id || "";
+    if (selectedVoice && voices.some((v) => v.id === selectedVoice)) ui.voiceId = selectedVoice;
+    else if (!voices.some((v) => v.id === ui.voiceId)) ui.voiceId = voices.length ? voices[0].id : "";
+    if (result) await applyVoiceSpeed(voices.find((v) => v.id === ui.voiceId) || null);
+    if (ui.snapshot) {
+      ui.activeModelRendered = null;
+      renderControls(ui.snapshot);
+      renderAudiobook(ui.snapshot);
+    }
+  });
+  $("audiobookVoiceSelect").addEventListener("change", async () => {
+    ui.voiceId = $("audiobookVoiceSelect").value;
+    const info = activeInfo();
+    const chosen = info ? (info.voices || []).find((v) => v.id === ui.voiceId) : null;
+    ui.activeModelRendered = null;
+    await pushSelection({ voice_id: ui.voiceId || null });
+    await applyVoiceSpeed(chosen);
+    if (ui.snapshot) {
+      ui.activeModelRendered = null;
+      renderControls(ui.snapshot);
+      renderAudiobook(ui.snapshot);
+    }
+  });
+  $("audiobookInstructInput").addEventListener("input", () => {
+    ui.instruct = $("audiobookInstructInput").value;
+    const readInput = $("instructInput");
+    if (readInput && readInput.value !== ui.instruct) readInput.value = ui.instruct;
+    updateInstructExampleState(ui.snapshot ? ui.snapshot.state === "idle" : true);
+    updateDesignActive();
+    pushSelectionDebounced();
+  });
+  $("audiobookSpeedSlider").addEventListener("input", () => {
+    const value = $("audiobookSpeedSlider").value;
+    ui.speedHold = null;
+    $("speedSlider").value = value;
+    $("speedValue").textContent = fmtSpeed(Number(value) / 100);
+    $("audiobookSpeedValue").textContent = fmtSpeed(Number(value) / 100);
+    $("speakBtn").disabled = true;
+    pushSettingsDebounced();
+  });
+  $("audiobookSpeedSlider").addEventListener("change", () => { refreshState(); });
+  $("audiobookVolumeSlider").addEventListener("input", () => {
+    const value = $("audiobookVolumeSlider").value;
+    $("volumeSlider").value = value;
+    $("volumeValue").textContent = `${value} %`;
+    $("audiobookVolumeValue").textContent = `${value} %`;
+    if (player.gain && player.ctx) player.gain.gain.value = Number(value) / 100;
+    pushSettingsDebounced();
+  });
+  $("audiobookVolumeSlider").addEventListener("change", () => { refreshState(); });
+  $("audiobookSeedInput").addEventListener("input", () => {
+    const info = activeInfo();
+    const modelId = String((ui.snapshot && ui.snapshot.active_model) || (info && info.id) || "");
+    if (modelId) ui.audiobookSeedByModel[modelId] = $("audiobookSeedInput").value;
+  });
+
+  // ---------- temperature limit settings listeners ----------
+  const temperatureInput = $("temperatureLimitInput");
+  $("temperatureLimitSaveBtn").addEventListener("click", () => { saveTemperatureLimit(temperatureInput.value); });
+  $("temperatureLimitResetBtn").addEventListener("click", () => {
+    temperatureInput.value = String(TEMPERATURE_LIMIT_DEFAULT);
+    saveTemperatureLimit(TEMPERATURE_LIMIT_DEFAULT);
+  });
+  temperatureInput.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    saveTemperatureLimit(temperatureInput.value);
+  });
+  temperatureInput.addEventListener("input", () => { showTemperatureError(""); });
 
   // ---------- reading pauses and advanced seed controls ----------
   syncPauseInputs();

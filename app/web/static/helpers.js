@@ -461,6 +461,20 @@
     [/^Piper-Modell konnte nicht geladen werden: (.+)$/, "Piper model could not be loaded: $1"],
     [/^Piper-Synthese konnte nicht gestartet werden: (.+)$/, "Piper synthesis could not be started: $1"],
     [/^Piper-Synthese fehlgeschlagen: (.+)$/, "Piper synthesis failed: $1"],
+    // Host thermal guard messages
+    [/^Pausiert – Temperatur: Abkühlung nicht messbar \((.+)\)$/, "Paused – temperature: cooling cannot be measured ($1)"],
+    [/^Pausiert – Temperatur: Abkühlung läuft \((.+)\)$/, "Paused – temperature: cooling in progress ($1)"],
+    [/^Pausiert – Temperatur: Abkühlung (\d+)\/(.+) s bei höchstens (.+) °C \(Grenze (.+) °C\)$/,
+      "Paused – temperature: cooling $1/$2 s at max. $3 °C (limit $4 °C)"],
+    [/^Pausiert – Temperatur: (.+)$/, "Paused – temperature: $1"],
+    [/^Sensorfehler: Keine Temperaturwerte verfügbar – Start blockiert\.$/,
+      "Sensor error: no temperature readings available – start blocked."],
+    [/^Sensorfehler: (.+?) nicht verfügbar – Start blockiert\.$/, "Sensor error: $1 not available – start blocked."],
+    [/^Sensorfehler: (.+)$/, "Sensor error: $1"],
+    [/^Ungültige Temperaturgrenze: Bitte eine Zahl zwischen (\d+) und (\d+) °C eingeben\.$/,
+      "Invalid temperature limit: please enter a number between $1 and $2 °C."],
+    [/^Die Temperaturgrenze muss zwischen (\d+) und (\d+) °C liegen\.$/,
+      "The temperature limit must be between $1 and $2 °C."],
     [/^Anfrage fehlgeschlagen \(HTTP (\d+)\)\.$/, "Request failed (HTTP $1)."],
     [/^Unerwarteter Fehler: (.*)$/, "Unexpected error: $1"],
     [/^Aussprache-Eintrag „(.+?)“ gespeichert\.$/, "Pronunciation entry “$1” saved."],
@@ -791,7 +805,233 @@
     const entry = file && typeof file === "object" ? file : {};
     const raw = String(entry.filename || entry.title || entry.id || "audio").trim();
     const cleaned = raw.replace(/[\\/:*?"<>|\x00-\x1f]+/g, "_").replace(/\s+/g, " ").slice(0, 80).trim() || "audio";
-    return /\.wav$/i.test(cleaned) ? cleaned : `${cleaned}.wav`;
+    return /\.(wav|m4b|zip)$/i.test(cleaned) ? cleaned : `${cleaned}.wav`;
+  }
+
+  // ---------- audiobook, thermal and files helpers (pure, Node-testable) ----------
+  function isEpubFile(file) {
+    if (!file || typeof file !== "object") return false;
+    return /\.epub$/i.test(String(file.name || "").trim());
+  }
+
+  // Prepared files are distinguished by their existing filename / extension.
+  function fileKind(file) {
+    const entry = file && typeof file === "object" ? file : {};
+    const name = String(entry.filename || entry.title || "").trim().toLowerCase();
+    if (name.endsWith(".zip")) return "zip";
+    if (name.endsWith(".m4b")) return "m4b";
+    return "wav";
+  }
+
+  function fileCapabilities(file, canPlayM4b) {
+    const kind = fileKind(file);
+    if (kind === "zip") return { kind, playable: false, download: true, note: "zip" };
+    if (kind === "m4b") {
+      return canPlayM4b
+        ? { kind, playable: true, download: true, note: "" }
+        : { kind, playable: false, download: true, note: "m4b_unsupported" };
+    }
+    return { kind, playable: true, download: true, note: "" };
+  }
+
+  function temperatureValue(value) {
+    if (typeof value === "number") return Number.isFinite(value) ? value : null;
+    if (typeof value === "string" && value.trim() !== "") {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+    return null;
+  }
+
+  // Missing readings stay "–" and are never shown as 0 °C.
+  function formatTemperature(value, lang) {
+    const parsed = temperatureValue(value);
+    if (parsed === null) return "–";
+    const rounded = Math.round(parsed * 10) / 10;
+    const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+    return `${lang === "de" ? text.replace(".", ",") : text} °C`;
+  }
+
+  function thermalReadings(thermal) {
+    if (!thermal || typeof thermal !== "object" || Array.isArray(thermal)) return null;
+    const gpusRaw = thermal.gpus && typeof thermal.gpus === "object" && !Array.isArray(thermal.gpus)
+      ? thermal.gpus : {};
+    const gpus = Object.keys(gpusRaw).map((id) => ({ id, temp: temperatureValue(gpusRaw[id]) }));
+    return {
+      cpu: temperatureValue(thermal.cpu),
+      gpus,
+      limit: temperatureValue(thermal.limit),
+      state: String(thermal.state ?? ""),
+      reason: String(thermal.reason ?? ""),
+    };
+  }
+
+  // Classifies the host thermal state; missing/unknown states are never treated as safe.
+  function thermalBlocking(thermal) {
+    const readings = thermalReadings(thermal);
+    if (!readings) return { present: false, blocked: false, kind: "ok", reason: "", state: "", readings: null };
+    const state = readings.state.trim().toLowerCase();
+    let kind = "ok";
+    if (/sensor|error|fail|missing|unavailable|stale|lost/.test(state)) kind = "sensor_error";
+    else if (/cool|hyster|wait/.test(state)) kind = "cooldown";
+    else if (/paus|block|limit|hot|overheat|thermal|throttl|suspend/.test(state)) kind = "paused";
+    else if (!state || ["ok", "normal", "ready", "active", "monitoring", "idle", "running", "healthy", "good"].includes(state)) kind = "ok";
+    else kind = "paused";
+    return { present: true, blocked: kind !== "ok", kind, reason: readings.reason, state: readings.state, readings };
+  }
+
+  // Matches the host thermal service range (30–110 °C, default 87 °C, resume at limit − 20 °C).
+  const TEMPERATURE_LIMIT_DEFAULT = 87;
+  const TEMPERATURE_LIMIT_MIN = 30;
+  const TEMPERATURE_LIMIT_MAX = 110;
+  const TEMPERATURE_RESUME_DROP = 20;
+
+  function validateTemperatureLimit(raw) {
+    let value;
+    if (typeof raw === "number") {
+      value = raw;
+    } else if (typeof raw === "string") {
+      const text = raw.trim();
+      if (!/^-?(?:\d+\.?\d*|\.\d+)$/.test(text)) return { ok: false, error: "invalid" };
+      value = Number(text);
+    } else {
+      return { ok: false, error: "invalid" };
+    }
+    if (!Number.isFinite(value)) return { ok: false, error: "invalid" };
+    if (value < TEMPERATURE_LIMIT_MIN || value > TEMPERATURE_LIMIT_MAX) return { ok: false, error: "range" };
+    return { ok: true, value };
+  }
+
+  function numericIndex(value) {
+    if (typeof value === "number" && Number.isFinite(value) && Number.isInteger(value)) return value;
+    if (typeof value === "string" && /^-?\d+$/.test(value.trim())) return Number(value);
+    return null;
+  }
+
+  // Snapshot job -> reading status. chapter is the 0-based chapter index (display 1-based);
+  // segment is the count of completed segments in that chapter (0..segments). Progress uses
+  // completed units only, never an ETA.
+  function audiobookProgress(job) {
+    const entry = job && typeof job === "object" ? job : {};
+    const chapters = Array.isArray(entry.chapters) ? entry.chapters : [];
+    const totalChapters = chapters.length;
+    const state = String(entry.state || "imported");
+    let chapterIndex = numericIndex(entry.chapter);
+    if (chapterIndex !== null && chapterIndex < 0) chapterIndex = null;
+    const chapterTitle = chapterIndex !== null && chapterIndex < totalChapters
+      ? String(chapters[chapterIndex] ?? "") : "";
+    const chapterNumber = chapterIndex !== null && totalChapters > 0
+      ? Math.min(totalChapters, chapterIndex + 1) : null;
+    const segmentsValue = numericIndex(entry.segments);
+    const totalSegments = segmentsValue !== null && segmentsValue > 0 ? segmentsValue : null;
+    let segmentDone = numericIndex(entry.segment);
+    if (segmentDone !== null && segmentDone < 0) segmentDone = null;
+    const segmentNumber = segmentDone !== null && totalSegments !== null
+      ? Math.min(totalSegments, segmentDone) : null;
+    let percent = null;
+    if (state === "done") {
+      percent = 100;
+    } else if (state === "exporting") {
+      percent = null;
+    } else if (totalChapters > 0 && chapterIndex !== null) {
+      const completedSegments = segmentDone !== null && totalSegments !== null
+        ? Math.min(segmentDone, totalSegments) : 0;
+      const fraction = totalSegments ? completedSegments / totalSegments : 0;
+      const completedChapters = Math.min(chapterIndex, totalChapters);
+      percent = Math.max(0, Math.min(100, ((completedChapters + fraction) / totalChapters) * 100));
+    }
+    return {
+      state, totalChapters, chapterIndex, chapterNumber, chapterTitle,
+      totalSegments, segmentIndex: segmentDone, segmentNumber, percent,
+    };
+  }
+
+  function audiobookActions(job) {
+    const state = String((job && job.state) || "imported");
+    const active = ["queued", "generating", "paused", "exporting"].includes(state);
+    return {
+      editable: state === "imported",
+      start: state === "imported",
+      pause: ["queued", "generating", "exporting"].includes(state),
+      resume: state === "paused",
+      cancel: active || state === "error",
+      retry: state === "error" || state === "cancelled",
+    };
+  }
+
+  // empty_chapters holds 0-based chapter indices that contain no readable text.
+  function emptyChapterIndices(job) {
+    const chapters = job && Array.isArray(job.chapters) ? job.chapters : [];
+    const raw = job && Array.isArray(job.empty_chapters) ? job.empty_chapters : [];
+    const out = [];
+    for (const item of raw) {
+      const index = numericIndex(item);
+      if (index !== null && index >= 0 && index < chapters.length && !out.includes(index)) out.push(index);
+    }
+    out.sort((a, b) => a - b);
+    return out;
+  }
+
+  function audiobookChapterItems(job) {
+    const chapters = job && Array.isArray(job.chapters) ? job.chapters : [];
+    const empty = new Set(emptyChapterIndices(job));
+    return chapters.map((title, index) => ({
+      index,
+      title: String(title ?? ""),
+      empty: empty.has(index),
+    }));
+  }
+
+  // Keeps only valid, non-empty chapter indices in ascending order.
+  function normalizeAudiobookSelection(job, selected) {
+    const items = audiobookChapterItems(job);
+    const allowed = new Set(items.filter((item) => !item.empty).map((item) => item.index));
+    const raw = Array.isArray(selected) ? selected : [];
+    const out = [];
+    for (const item of raw) {
+      const index = numericIndex(item);
+      if (index !== null && allowed.has(index) && !out.includes(index)) out.push(index);
+    }
+    out.sort((a, b) => a - b);
+    return out;
+  }
+
+  function defaultAudiobookSelection(job) {
+    return audiobookChapterItems(job).filter((item) => !item.empty).map((item) => item.index);
+  }
+
+  // Builds POST /api/audiobook/start from the selected 0-based chapter indices and Read parameters.
+  function buildAudiobookStartPayload(id, chapters, format, params) {
+    const jobId = id === null || id === undefined ? "" : String(id).trim();
+    if (!jobId) return { ok: false, error: "id" };
+    if (format !== "zip" && format !== "m4b") return { ok: false, error: "format" };
+    const raw = Array.isArray(chapters) ? chapters : [];
+    const selected = [];
+    for (const item of raw) {
+      if (typeof item !== "number" || !Number.isInteger(item) || item < 0) return { ok: false, error: "chapters" };
+      if (!selected.includes(item)) selected.push(item);
+    }
+    selected.sort((a, b) => a - b);
+    if (!selected.length) return { ok: false, error: "chapters" };
+    const source = params && typeof params === "object" ? params : {};
+    const payload = { id: jobId, chapters: selected, format };
+    if (source.voice_id !== undefined) {
+      payload.voice_id = source.voice_id === null || source.voice_id === "" ? null : String(source.voice_id);
+    }
+    if (source.instruct !== undefined) payload.instruct = String(source.instruct ?? "");
+    if (source.speed !== undefined) {
+      const speed = Number(source.speed);
+      if (!Number.isFinite(speed)) return { ok: false, error: "params" };
+      payload.speed = speed;
+    }
+    if (source.volume !== undefined) {
+      const volume = Number(source.volume);
+      if (!Number.isFinite(volume)) return { ok: false, error: "params" };
+      payload.volume = volume;
+    }
+    if (source.pauses_ms !== undefined) payload.pauses_ms = source.pauses_ms;
+    if (source.generation !== undefined) payload.generation = source.generation;
+    return { ok: true, payload };
   }
 
   // Installed models and leftover partial downloads can be cleaned; active/busy checks stay in the UI.
@@ -944,5 +1184,12 @@
     serializePauseSettings, parseStoredPauseSettings,
     generationCapabilitiesFor, visibleAdvancedControls, validateGeneration,
     startupPlan, scheduleGap,
+    isEpubFile, fileKind, fileCapabilities,
+    temperatureValue, formatTemperature, thermalReadings, thermalBlocking,
+    TEMPERATURE_LIMIT_DEFAULT, TEMPERATURE_LIMIT_MIN, TEMPERATURE_LIMIT_MAX, TEMPERATURE_RESUME_DROP,
+    validateTemperatureLimit,
+    audiobookProgress, audiobookActions,
+    emptyChapterIndices, audiobookChapterItems, normalizeAudiobookSelection, defaultAudiobookSelection,
+    buildAudiobookStartPayload,
   };
 });

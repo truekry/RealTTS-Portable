@@ -1,0 +1,310 @@
+#!/usr/bin/env node
+"use strict";
+/*
+ * Standalone UI smoke test for the Audiobook tab, global host thermal status, temperature
+ * limit settings and Files-tab kinds. Serves the static frontend with a mocked API snapshot
+ * and drives headless Chrome via --dump-dom (no backend, no network, no packages).
+ * Run: node tests/audiobook_ui_smoke.js
+ * Exit code 0 = PASS or SKIP (Chrome missing), 1 = FAIL.
+ */
+const http = require("node:http");
+const os = require("node:os");
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const STATIC = path.join(__dirname, "..", "app", "web", "static");
+const CHROME_CANDIDATES = [
+  process.env.REALTTS_SMOKE_CHROME,
+  "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+].filter(Boolean);
+const CHROME = CHROME_CANDIDATES.find((candidate) => fs.existsSync(candidate)) || "";
+if (!CHROME) {
+  console.log("SKIP audiobook UI smoke: Chrome not found (set REALTTS_SMOKE_CHROME).");
+  process.exit(0);
+}
+
+const mockScript = `<script>
+window.__calls = [];
+window.__errors = [];
+window.addEventListener("error", (e) => window.__errors.push(String(e.message || e.error)));
+const snapshot = {
+  version: "1.5", boot_id: "b1", state_version: 1, state: "idle", can_stop: false, paused: false,
+  active_model: "m1", loaded_model: "m1",
+  settings: { volume: 0.8, speed: 1.0, temperature_limit: 87 },
+  selection: { language: "de", voice_id: "v1", instruct: "" },
+  active_model_info: {
+    id: "m1", name: "Model", name_en: "Model", engine: "piper", mode: "normal",
+    languages: [{ code: "de", label: "Deutsch", label_en: "German" }],
+    voices: [{ id: "v1", label: "Voice 1", language: "de" }],
+    instruction: { supported: false, required: false }, cloning: false, clones: [], designs: []
+  },
+  generation_capabilities: { m1: {} }, hardware: { gpu: { available: false } },
+  models: [{ id: "m1", name: "Model", name_en: "Model", installed: true, active: true, loaded: true,
+    engine: "piper", capabilities: {}, size: 100, languages: ["de"],
+    language_labels: ["Deutsch"], language_labels_en: ["German"] }],
+  audiobooks: [
+    { id: "a1", title: "Buch", author: "Autor", chapters: ["Kapitel 1", "", "Kapitel 2"],
+      empty_chapters: [1], state: "imported", chapter: -1, segment: 0, segments: 0, error: "" }
+  ],
+  thermal: { cpu: 60, gpus: { "0": 55 }, state: "ok", reason: "", limit: 87 },
+  files: [
+    { id: "wav1", filename: "Kapitel.wav", title: "Kapitel", size_bytes: 100, created_at: "2026-12-25T10:00:00Z" },
+    { id: "zip1", filename: "Buch.zip", title: "Buch", size_bytes: 200, created_at: "2026-12-25T10:00:00Z" },
+    { id: "m4b1", filename: "Buch.m4b", title: "Buch", size_bytes: 300, created_at: "2026-12-25T10:00:00Z" }
+  ]
+};
+function json(obj, status = 200) {
+  return new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json" } });
+}
+window.fetch = async (url, options = {}) => {
+  const method = (options.method || "GET").toUpperCase();
+  const headers = options.headers || {};
+  let body = options.body;
+  if (body && typeof body === "string" && String(headers["Content-Type"] || "").includes("json")) {
+    try { body = JSON.parse(body); } catch (e) {}
+  }
+  const call = { method, url: String(url), headers: { ...headers }, body };
+  if (body instanceof File || body instanceof Blob) {
+    call.isBlob = true; call.blobSize = body.size; call.blobName = body.name || ""; call.body = "<blob>";
+  }
+  window.__calls.push(call);
+  if (url === "/api/state") return json(JSON.parse(JSON.stringify(snapshot)));
+  if (url === "/api/settings") {
+    if (body && body.temperature_limit !== undefined) {
+      if (body.temperature_limit < 20 || body.temperature_limit > 120) return json({ ok: false, error: "Ungültige Temperaturgrenze." }, 400);
+      snapshot.settings.temperature_limit = body.temperature_limit;
+      if (snapshot.thermal) snapshot.thermal.limit = body.temperature_limit;
+    }
+    if (body && body.speed !== undefined) snapshot.settings.speed = body.speed;
+    if (body && body.volume !== undefined) snapshot.settings.volume = body.volume;
+    return json({ ok: true, settings: snapshot.settings });
+  }
+  if (url === "/api/audiobook/import") {
+    const job = { id: "a2", title: "Neu", author: "", chapters: ["K1"], empty_chapters: [],
+      state: "imported", chapter: -1, segment: 0, segments: 0, error: "" };
+    snapshot.audiobooks.push(job);
+    return json({ ok: true, ...job });
+  }
+  if (url === "/api/audiobook/start") {
+    const job = snapshot.audiobooks.find((j) => j.id === body.id);
+    if (job) { job.state = "generating"; job.chapter = 0; job.segment = 1; job.segments = 4; }
+    return json({ ok: true, ...job });
+  }
+  if (url === "/api/audiobook/action") {
+    const job = snapshot.audiobooks.find((j) => j.id === body.id);
+    if (job) {
+      if (body.action === "pause") job.state = "paused";
+      else if (body.action === "resume") job.state = "generating";
+      else if (body.action === "retry") job.state = "generating";
+      else if (body.action === "cancel") job.state = "cancelled";
+    }
+    return json({ ok: true, ...(job || { id: body.id, state: "cancelled" }) });
+  }
+  if (url === "/api/files") return json({ ok: true, files: snapshot.files });
+  if (url === "/api/pronunciation") return json({ ok: true, pronunciation: [] });
+  if (url === "/api/chapters") return json({ ok: true, chapters: [] });
+  return json({ ok: true });
+};
+window.__snapshot = snapshot;
+</script>`;
+
+const testScript = `<script>
+window.addEventListener("load", async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const results = [];
+  const check = (name, cond, detail) => results.push({ name, ok: !!cond, detail: cond ? "" : String(detail || "") });
+  try {
+    for (let i = 0; i < 50 && !document.querySelector("#gpuText").textContent.includes("Piper") && !document.querySelector("#gpuText").textContent.includes("No NVIDIA"); i++) await sleep(20);
+    await sleep(100);
+    // Global thermal pill
+    const thermalText = document.querySelector("#thermalText").textContent;
+    check("thermal pill visible", !document.querySelector("#thermalPill").hidden, "hidden");
+    check("thermal pill host labels", thermalText.includes("Host-CPU 60 °C") && thermalText.includes("Host-GPU 55 °C"), thermalText);
+    // Audiobook tab
+    document.querySelector("#tabBtnAudiobook").click();
+    check("audiobook panel visible", !document.querySelector("#tab-audiobook").hidden);
+    check("chapter count 3", document.querySelectorAll("#audiobookChapters input").length === 3);
+    const boxes = Array.from(document.querySelectorAll("#audiobookChapters input"));
+    check("empty chapter disabled+unchecked", boxes[1].disabled && !boxes[1].checked, JSON.stringify({ d: boxes[1].disabled, c: boxes[1].checked }));
+    check("non-empty selected by default", boxes[0].checked && boxes[2].checked);
+    check("empty badge visible", document.querySelectorAll("#audiobookChapters .badge").length === 1);
+    // select none -> start error
+    document.querySelector("#audiobookSelectNoneBtn").click();
+    document.querySelector("#audiobookStartBtn").click();
+    check("start validation error", !document.querySelector("#audiobookStartError").hidden && document.querySelector("#audiobookStartError").textContent.length > 0);
+    document.querySelector("#audiobookSelectAllBtn").click();
+    check("select all skips empty", (() => { const b = Array.from(document.querySelectorAll("#audiobookChapters input")); return b[0].checked && !b[1].checked && b[2].checked; })());
+    document.querySelector("#audiobookFormat").value = "m4b";
+    document.querySelector("#audiobookFormat").dispatchEvent(new Event("change"));
+    document.querySelector("#audiobookStartBtn").click();
+    await sleep(80);
+    const startCall = window.__calls.filter((c) => c.url === "/api/audiobook/start").pop();
+    check("start called", !!startCall, "missing");
+    check("start payload chapters", startCall && JSON.stringify(startCall.body.chapters) === "[0,2]", startCall && JSON.stringify(startCall.body));
+    check("start payload format", startCall && startCall.body.format === "m4b");
+    check("start payload read params", startCall && startCall.body.voice_id === "v1" && startCall.body.speed === 1 && startCall.body.volume === 0.8 && !!startCall.body.pauses_ms && !!startCall.body.generation, startCall && JSON.stringify(startCall.body));
+    check("started state disables options", document.querySelector("#audiobookFormat").disabled && document.querySelector("#audiobookChapters input").disabled);
+    check("status shows chapter/segment", document.querySelector("#audiobookStatusChapterPos").textContent.includes("1/3") && document.querySelector("#audiobookStatusSegment").textContent.includes("1/4"), document.querySelector("#audiobookStatus").textContent);
+    check("status shows progress", document.querySelector("#audiobookStatusProgress").textContent.includes("%"), document.querySelector("#audiobookStatusProgress").textContent);
+    check("pause visible", !document.querySelector("#audiobookPauseBtn").hidden && document.querySelector("#audiobookStartBtn").hidden);
+    // pause/resume actions
+    document.querySelector("#audiobookPauseBtn").click();
+    await sleep(80);
+    const pauseCall = window.__calls.filter((c) => c.url === "/api/audiobook/action").pop();
+    check("pause action payload", pauseCall && pauseCall.body.action === "pause" && pauseCall.body.id === "a1" && pauseCall.body.keep === true, pauseCall && JSON.stringify(pauseCall.body));
+    check("resume visible after pause", !document.querySelector("#audiobookResumeBtn").hidden);
+    // thermal pause state
+    window.__snapshot.thermal = { cpu: 88, gpus: { "0": 80, "1": 71 }, state: "paused", reason: "Temperaturgrenze erreicht", limit: 87 };
+    window.__snapshot.audiobooks[0].state = "paused";
+    await sleep(1900);
+    const tText = document.querySelector("#thermalText").textContent;
+    check("thermal paused pill", tText.includes("Host-CPU 88 °C") && tText.includes("Host-GPU 0 80 °C") && tText.includes("Host-GPU 1 71 °C"), tText);
+    check("thermal pause reason shown", !document.querySelector("#audiobookStatusPause").hidden && document.querySelector("#audiobookStatusPause").textContent.includes("Temperaturgrenze"), document.querySelector("#audiobookStatusPause").textContent);
+    check("paused thermal state label", document.querySelector("#audiobookStatusState").textContent.length > 0, document.querySelector("#audiobookStatusState").textContent);
+    // settings temperature limit
+    document.querySelector("#tabBtnSettings").click();
+    const tempInput = document.querySelector("#temperatureLimitInput");
+    check("temperature input default 87", tempInput.value === "87", tempInput.value);
+    check("thermal details host labels", document.querySelector("#thermalDetails").textContent.includes("Host-CPU 88 °C"), document.querySelector("#thermalDetails").textContent);
+    tempInput.value = "75";
+    document.querySelector("#temperatureLimitSaveBtn").click();
+    await sleep(100);
+    const saveCall = window.__calls.filter((c) => c.url === "/api/settings" && c.body && c.body.temperature_limit !== undefined).pop();
+    check("temperature save call", saveCall && saveCall.body.temperature_limit === 75, saveCall && JSON.stringify(saveCall.body));
+    check("temperature input held 75", tempInput.value === "75", tempInput.value);
+    tempInput.value = "abc";
+    const beforeInvalid = window.__calls.length;
+    document.querySelector("#temperatureLimitSaveBtn").click();
+    await sleep(30);
+    check("invalid temperature rejected client-side", !document.querySelector("#temperatureError").hidden && window.__calls.length === beforeInvalid, document.querySelector("#temperatureError").textContent);
+    tempInput.value = "90";
+    document.querySelector("#temperatureLimitResetBtn").click();
+    await sleep(100);
+    const resetCall = window.__calls.filter((c) => c.url === "/api/settings" && c.body && c.body.temperature_limit !== undefined).pop();
+    check("temperature reset sends 87", resetCall && resetCall.body.temperature_limit === 87, resetCall && JSON.stringify(resetCall.body));
+    // files tab
+    document.querySelector("#tabBtnFiles").click();
+    await sleep(120);
+    const rows = Array.from(document.querySelectorAll("#fileList .file-item"));
+    check("three files listed", rows.length === 3, String(rows.length));
+    const zipRow = rows.find((r) => r.dataset.id === "zip1");
+    const m4bRow = rows.find((r) => r.dataset.id === "m4b1");
+    const wavRow = rows.find((r) => r.dataset.id === "wav1");
+    const btnTexts = (row) => Array.from(row.querySelectorAll(".file-actions button")).map((b) => b.textContent);
+    check("zip has download+delete only", zipRow && btnTexts(zipRow).length === 2 && !btnTexts(zipRow).some((t) => /Play|Abspielen/i.test(t)), zipRow && JSON.stringify(btnTexts(zipRow)));
+    check("zip note shown", zipRow && zipRow.textContent.toLowerCase().includes("zip"));
+    check("m4b row present", !!m4bRow && btnTexts(m4bRow).some((t) => /Download|Herunterladen/i.test(t)));
+    check("wav keeps three actions", wavRow && btnTexts(wavRow).length === 3, wavRow && JSON.stringify(btnTexts(wavRow)));
+    check("m4b supports play in chrome", m4bRow && btnTexts(m4bRow).length === 3, m4bRow && JSON.stringify(btnTexts(m4bRow)));
+    // import via file input
+    document.querySelector("#tabBtnAudiobook").click();
+    const input = document.querySelector("#audiobookFileInput");
+    const dt = new DataTransfer();
+    dt.items.add(new File(["EPUBDATA"], "Mein Buch ü.epub", { type: "application/epub+zip" }));
+    input.files = dt.files;
+    input.dispatchEvent(new Event("change"));
+    await sleep(200);
+    const imp = window.__calls.find((c) => c.url === "/api/audiobook/import");
+    check("import raw body", imp && imp.isBlob && imp.blobSize === 8 && imp.blobName === "Mein Buch ü.epub", imp && JSON.stringify({ s: imp.blobSize, n: imp.blobName }));
+    check("import X-Filename encoded", imp && imp.headers["X-Filename"] === encodeURIComponent("Mein Buch ü.epub"), imp && imp.headers["X-Filename"]);
+    check("import token header", imp && imp.headers["X-App-Token"] === "tok", imp && imp.headers["X-App-Token"]);
+    check("imported job selected", document.querySelectorAll("#audiobookList .audiobook-item").length === 2 && document.querySelector("#audiobookTitle").textContent === "Neu", document.querySelector("#audiobookTitle").textContent);
+    // cancel keep=true then keep=false
+    window.__snapshot.audiobooks[0].state = "generating";
+    await sleep(1700);
+    document.querySelector("#audiobookList .audiobook-item").click();
+    await sleep(30);
+    const realConfirm = window.confirm;
+    window.confirm = () => true;
+    document.querySelector("#audiobookCancelBtn").click();
+    await sleep(100);
+    const cancel1 = window.__calls.filter((c) => c.url === "/api/audiobook/action").pop();
+    check("cancel keep true", cancel1 && cancel1.body.action === "cancel" && cancel1.body.keep === true, cancel1 && JSON.stringify(cancel1.body));
+    window.__snapshot.audiobooks[0].state = "generating";
+    await sleep(1700);
+    document.querySelector("#audiobookList .audiobook-item").click();
+    await sleep(30);
+    let asks = 0;
+    window.confirm = () => { asks += 1; return asks === 2; };
+    document.querySelector("#audiobookCancelBtn").click();
+    await sleep(100);
+    const cancel2 = window.__calls.filter((c) => c.url === "/api/audiobook/action").pop();
+    check("cancel keep false after two confirms", cancel2 && cancel2.body.action === "cancel" && cancel2.body.keep === false && asks === 2, cancel2 && JSON.stringify({ b: cancel2.body, asks }));
+    window.confirm = realConfirm;
+    window.__snapshot.audiobooks[0].state = "done";
+    await sleep(1700);
+    check("done state shows files note", !document.querySelector("#audiobookFilesNote").hidden && document.querySelector("#audiobookFilesText").textContent.length > 0, document.querySelector("#audiobookFilesNote").textContent);
+    document.querySelector("#audiobookOpenFilesBtn").click();
+    await sleep(30);
+    check("open files button switches to Files tab", !document.querySelector("#tab-files").hidden);
+  } catch (err) {
+    results.push({ name: "harness exception", ok: false, detail: String(err && err.stack || err) });
+  }
+  const pre = document.createElement("pre");
+  pre.id = "uiTestResult";
+  pre.textContent = JSON.stringify({ results, errors: window.__errors }, null, 2);
+  document.body.append(pre);
+});
+</script>`;
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/") {
+    let html = fs.readFileSync(path.join(STATIC, "index.html"), "utf8");
+    html = html.replace("__APP_TOKEN__", "tok").replace("__APP_MODE__", "local");
+    html = html.replace('<script src="/static/helpers.js" defer></script>', mockScript + '\n  <script src="/static/helpers.js" defer></script>');
+    html = html.replace("</body>", testScript + "\n</body>");
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(html);
+    return;
+  }
+  if (url.pathname.startsWith("/static/")) {
+    const file = path.join(STATIC, path.basename(url.pathname));
+    if (!fs.existsSync(file)) { res.writeHead(404); res.end(); return; }
+    const ext = path.extname(file);
+    const type = ext === ".js" ? "text/javascript" : ext === ".css" ? "text/css" : "image/svg+xml";
+    res.writeHead(200, { "Content-Type": type + "; charset=utf-8" });
+    res.end(fs.readFileSync(file));
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+
+server.listen(0, "127.0.0.1", () => {
+  const port = server.address().port;
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "realtts-audiobook-ui-"));
+  const child = spawn(CHROME, [
+    "--headless=new", "--disable-gpu", "--no-sandbox", "--mute-audio",
+    "--user-data-dir=" + profile, "--virtual-time-budget=12000",
+    "--dump-dom", `http://127.0.0.1:${port}/`
+  ], { stdio: ["ignore", "pipe", "pipe"] });
+  let out = "", errOut = "";
+  child.stdout.on("data", (d) => { out += d.toString(); });
+  child.stderr.on("data", (d) => { errOut += d.toString(); });
+  child.on("close", (code) => {
+    const match = out.match(/<pre id="uiTestResult">([\s\S]*?)<\/pre>/);
+    if (!match) {
+      console.error("NO RESULT code=" + code + " stderr:", errOut.slice(0, 2000));
+      console.error("stdout tail:", out.slice(-3000));
+      server.close();
+      process.exit(1);
+      return;
+    }
+    const decoded = match[1].replace(/&quot;/g, '"').replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+    let data;
+    try { data = JSON.parse(decoded); } catch (e) { console.error("bad JSON", decoded.slice(0, 2000)); server.close(); process.exit(1); return; }
+    let failed = 0;
+    for (const r of data.results) {
+      if (!r.ok) failed += 1;
+      console.log((r.ok ? "PASS " : "FAIL ") + r.name + (r.detail ? " -- " + r.detail : ""));
+    }
+    if (data.errors && data.errors.length) { console.log("PAGE ERRORS:", JSON.stringify(data.errors)); failed += 1; }
+    console.log(`TOTAL ${data.results.length}, FAILED ${failed}`);
+    server.close();
+    try { fs.rmSync(profile, { recursive: true, force: true }); } catch (e) {}
+    process.exit(failed ? 1 : 0);
+  });
+});
+
+
