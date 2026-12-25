@@ -21,7 +21,7 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 import core  # noqa: E402
-from core import clones, designs, pronunciation  # noqa: E402
+from core import clones, designs, pronunciation, segmentation  # noqa: E402
 from core import playback as playback_mod  # noqa: E402
 from core import settings as settings_mod  # noqa: E402
 from engines.base import AudioChunk, LoadCancelled, Voice  # noqa: E402
@@ -531,6 +531,41 @@ class AudiobookJobsTests(unittest.TestCase):
         for call in self.thermal.calls:
             self.assertEqual(call["gpu_ids"], ())
             self.assertTrue(callable(call["cancelled"]))
+
+    def test_audiobook_uses_paragraph_wav_segmentation_for_zip_and_m4b(self) -> None:
+        medium = " ".join(
+            f"Satz {i} mit ausreichend Text für mehrere Live-Segmente." for i in range(1, 9)
+        )
+        long_para = " ".join(
+            f"Das ist Satz Nummer {i} und er enthält genügend Wörter für eine längere Passage."
+            for i in range(1, 18)
+        )
+        text = f"Kurzer Absatz.\n\n{medium}\n\n{long_para}"
+        expected = [
+            span for span, _start, _end in segmentation.split_paragraph_spans(
+                text, max_chars=segmentation.MAX_PARAGRAPH_CHARS
+            )
+        ]
+        live_segments = segmentation.split_text_spans(medium, max_chars=220, first_max_chars=140)
+        self.assertGreater(len(live_segments), 1)
+        self.assertGreater(len(expected), 2)
+        self.assertTrue(all(len(span) <= segmentation.MAX_PARAGRAPH_CHARS for span in expected))
+        for fmt in ("zip", "m4b"):
+            with self.subTest(format=fmt):
+                source = self._source(
+                    [{"title": "Lang", "text": text}], title=f"Segmentbuch {fmt}",
+                )
+                job = self.service.audiobook_import(source, f"{fmt}.epub")
+                before = len(FakeEngine.synth_calls)
+                self.service.audiobook_start({
+                    "id": job["id"], "chapters": [0], "format": fmt,
+                })
+                done = self._wait_state(self.service, job["id"], "done", timeout=8.0)
+                self.assertEqual(done["error"], "")
+                self.assertEqual(done["segments"], len(expected))
+                self.assertEqual(
+                    [call["text"] for call in FakeEngine.synth_calls[before:]], expected,
+                )
 
     def test_engine_reservation_blocks_read_and_queues_second_job(self) -> None:
         gate = threading.Event()

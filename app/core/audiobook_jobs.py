@@ -1211,15 +1211,13 @@ class AudiobookJobManager:
                 "instruct": instruct, "language": language,
                 "generation": _plain(generation),
             }}
-        seg_cfg = model.get("segmentation") if isinstance(model.get("segmentation"), Mapping) else {}
-        max_chars = int(seg_cfg.get("max_chars", 220))
-        first_max_chars = int(seg_cfg.get("first_max_chars", 140))
         plans: list[dict] = []
         for chapter_index in selected:
             text = str(chapters[chapter_index].get("text") or "")
             live_text = text.replace("\r\n", "\n").replace("\r", "\n")
-            spans = segmentation.split_text_spans(
-                live_text, max_chars=max_chars, first_max_chars=first_max_chars
+            # Match rendered-WAV segmentation (whole paragraphs, long ones split at sentence/clause boundaries).
+            spans = segmentation.split_paragraph_spans(
+                live_text, max_chars=segmentation.MAX_PARAGRAPH_CHARS
             )
             if not spans:
                 raise _JobFailed(f"Kapitel „{chapter_titles[chapter_index]}“ enthält keinen Text.")
