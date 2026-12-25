@@ -1039,5 +1039,35 @@ class AudiobookJobsTests(unittest.TestCase):
         self.assertEqual(FakeEngine.load_count, 0)
 
 
+    def test_m4b_start_missing_ffmpeg_hint_is_reported_and_zip_still_starts(self) -> None:
+        source = self._source([
+            {"title": "Eins", "text": "Erster Satz."},
+        ], title="M4B ohne FFmpeg")
+        job = self.service.audiobook_import(source, "m4b.epub")
+        original = self.fake_export.check_format
+
+        def missing_ffmpeg(fmt):
+            if str(fmt).strip().lower() == "m4b":
+                raise self.fake_export.ExportError(
+                    "FFmpeg ist nicht installiert. Bitte zuerst in der Modellbibliothek unter "
+                    "„Andere/Others“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg."
+                )
+            return original(fmt)
+
+        with mock.patch.object(self.fake_export, "check_format", side_effect=missing_ffmpeg):
+            with self.assertRaises(ApiError) as ctx:
+                self.service.audiobook_start({"id": job["id"], "chapters": [0], "format": "m4b"})
+            self.assertEqual(ctx.exception.status, 400)
+            self.assertIn("Andere/Others", ctx.exception.message)
+            self.assertIn("WAV als ZIP-Archiv", ctx.exception.message)
+            self.assertEqual(self.fake_export.state["calls"], [])
+            started = self.service.audiobook_start({"id": job["id"], "chapters": [0], "format": "zip"})
+            self.assertEqual(started["id"], job["id"])
+            self._wait_state(self.service, job["id"], "done")
+            self._wait_runtime_free(self.service, job["id"])
+            calls = self.fake_export.state["calls"]
+            self.assertEqual([call["format"] for call in calls], ["wav_zip"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

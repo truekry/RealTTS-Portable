@@ -10,13 +10,14 @@ import shutil
 import socket
 import threading
 import time
+import zipfile
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from core.paths import CATALOG_FILE, MODELS_DIR, ROOT, resolve_relative
-from core.util import format_bytes
+from core.util import format_bytes, is_link_path
 from .catalog import load_catalog
 
 ProgressCallback = Callable[[int, int, str], None]
@@ -70,6 +71,10 @@ class ModelManager:
         return dest.with_name(dest.name + ".part")
 
     @staticmethod
+    def _extract_temp_path(dest: Path) -> Path:
+        return dest.with_name(f".{dest.name}.extract.tmp")
+
+    @staticmethod
     def _file_size(path: Path) -> int | None:
         try:
             return path.stat().st_size if path.is_file() else None
@@ -79,6 +84,17 @@ class ModelManager:
     @classmethod
     def part_file(cls, relative_path: str) -> Path:
         return cls._part_path(resolve_relative(relative_path))
+
+    @staticmethod
+    def _extract_targets(entry: dict) -> list[tuple[dict, Path]]:
+        return [(spec, resolve_relative(spec["path"])) for spec in entry.get("extract") or []]
+
+    @classmethod
+    def _extracted_complete(cls, entry: dict) -> bool:
+        specs = cls._extract_targets(entry)
+        return bool(specs) and all(
+            cls._file_size(target) == int(spec["size"]) for spec, target in specs
+        )
 
     # -- status / verification ---------------------------------------------
     def status(self, model_id: str) -> dict:
@@ -92,6 +108,31 @@ class ModelManager:
             size = int(entry["size"])
             total += size
             dest = resolve_relative(entry["path"])
+            specs = entry.get("extract") or []
+            if specs:
+                targets = self._extract_targets(entry)
+                if all(self._file_size(target) == int(spec["size"]) for spec, target in targets):
+                    have += size
+                    complete_files += 1
+                    continue
+                installed = False
+                archive_part = self._part_path(dest)
+                part_size = self._file_size(archive_part)
+                progress = 0
+                if part_size is not None:
+                    if part_size <= size:
+                        progress = max(progress, part_size)
+                    part_files += 1
+                archive_size = self._file_size(dest)
+                if archive_size is not None and archive_size <= size:
+                    progress = max(progress, archive_size)
+                target_bytes = sum(
+                    min(int(spec["size"]), self._file_size(target) or 0)
+                    for spec, target in targets
+                )
+                progress = max(progress, min(size, target_bytes))
+                have += progress
+                continue
             part = self._part_path(dest)
             if self._file_size(dest) == size:
                 have += size
@@ -119,6 +160,30 @@ class ModelManager:
         messages: list[str] = []
         for entry in model["files"]:
             self._check_cancel(cancel)
+            specs = entry.get("extract") or []
+            if specs:
+                for spec, dest in self._extract_targets(entry):
+                    self._check_cancel(cancel)
+                    name = dest.name
+                    if not dest.is_file():
+                        ok = False
+                        messages.append(f"{name}: Datei fehlt")
+                        continue
+                    actual_size = dest.stat().st_size
+                    expected_size = int(spec["size"])
+                    if actual_size != expected_size:
+                        ok = False
+                        messages.append(
+                            f"{name}: falsche Größe ({format_bytes(actual_size)} statt {format_bytes(expected_size)})"
+                        )
+                        continue
+                    digest = self._sha256(dest, cancel)
+                    if digest != str(spec["sha256"]).lower():
+                        ok = False
+                        messages.append(f"{name}: SHA-256 stimmt nicht (Datei beschädigt)")
+                    else:
+                        messages.append(f"{name}: OK")
+                continue
             dest = resolve_relative(entry["path"])
             name = dest.name
             if not dest.is_file():
@@ -177,6 +242,10 @@ class ModelManager:
                 continue
             self._part_path(dest).unlink(missing_ok=True)
             dest.unlink(missing_ok=True)
+            for _spec, target in self._extract_targets(entry):
+                self._extract_temp_path(target).unlink(missing_ok=True)
+                self._part_path(target).unlink(missing_ok=True)
+                target.unlink(missing_ok=True)
             parent = dest.parent
             try:
                 while parent != MODELS_DIR and MODELS_DIR in parent.parents and parent.is_dir() and not any(parent.iterdir()):
@@ -202,6 +271,7 @@ class ModelManager:
         # Invalid destination files and oversized partials are removed before the
         # free-space check so their space is actually free during this download.
         already_valid: set[int] = set()
+        archive_from_dest: set[int] = set()
         stale: list[Path] = []
         needed = 0
         report(0, total, "Prüfsumme vorhandener Dateien prüfen …")
@@ -209,6 +279,63 @@ class ModelManager:
         for index, entry in enumerate(model["files"]):
             dest = resolve_relative(entry["path"])
             size = int(entry["size"])
+            specs = entry.get("extract") or []
+            if specs:
+                targets = self._extract_targets(entry)
+                for _spec, target in targets:
+                    temp = self._extract_temp_path(target)
+                    if self._file_size(temp) is not None:
+                        stale.append(temp)
+                all_valid = True
+                for spec, target in targets:
+                    if self._file_size(target) != int(spec["size"]):
+                        all_valid = False
+                        break
+
+                    def on_target_hash(count: int, _name: str = target.name) -> None:
+                        nonlocal hashed_bytes
+                        hashed_bytes += count
+                        report(hashed_bytes, total, f"Prüfsumme vorhandener Dateien prüfen: {_name}")
+
+                    try:
+                        digest = self._sha256(target, cancel, on_read=on_target_hash)
+                    except OSError:
+                        all_valid = False
+                        break
+                    if digest != str(spec["sha256"]).lower():
+                        all_valid = False
+                        break
+                if all_valid:
+                    already_valid.add(index)
+                    for leftover in (dest, self._part_path(dest)):
+                        if self._file_size(leftover) is not None:
+                            stale.append(leftover)
+                    continue
+                for _spec, target in targets:
+                    if self._file_size(target) is not None:
+                        stale.append(target)
+                dest_size = self._file_size(dest)
+                if dest_size == size:
+                    def on_archive_hash(count: int, _name: str = dest.name) -> None:
+                        nonlocal hashed_bytes
+                        hashed_bytes += count
+                        report(hashed_bytes, total, f"Prüfsumme vorhandener Dateien prüfen: {_name}")
+
+                    if self._sha256(dest, cancel, on_read=on_archive_hash) == str(entry["sha256"]).lower():
+                        archive_from_dest.add(index)
+                        if self._file_size(self._part_path(dest)) is not None:
+                            stale.append(self._part_path(dest))
+                        continue
+                if dest_size is not None:
+                    stale.append(dest)
+                part = self._part_path(dest)
+                part_size = self._file_size(part)
+                if part_size is not None and part_size > size:
+                    stale.append(part)
+                    part_size = None
+                have = part_size if part_size is not None else 0
+                needed += size - have
+                continue
             dest_size = self._file_size(dest)
             if dest_size == size:
                 def on_hash_read(count: int, _name: str = dest.name) -> None:
@@ -246,6 +373,7 @@ class ModelManager:
             size = int(entry["size"])
             dest = resolve_relative(entry["path"])
             part = self._part_path(dest)
+            specs = entry.get("extract") or []
             dest.parent.mkdir(parents=True, exist_ok=True)
             if index in already_valid:
                 try:
@@ -253,7 +381,51 @@ class ModelManager:
                 except OSError as exc:
                     logging.debug("Veraltete Teildatei %s konnte nicht entfernt werden: %s", part.name, exc)
                 base += size
-                report(base, total, f"{dest.name} ist bereits vorhanden und geprüft")
+                label = (
+                    f"{dest.name} ist bereits entpackt und geprüft" if specs
+                    else f"{dest.name} ist bereits vorhanden und geprüft"
+                )
+                report(base, total, label)
+                continue
+            if specs:
+                if index in archive_from_dest:
+                    source = dest
+                    report(base, total, f"Archiv {dest.name} wird entpackt …")
+                else:
+                    if dest.is_file():
+                        dest.unlink()
+                    self._download_file(entry, part, base, total, report, cancel)
+                    report(base + size, total, f"Prüfsumme prüfen: {dest.name}")
+                    digest = self._sha256(part, cancel)
+                    if digest != str(entry["sha256"]).lower():
+                        try:
+                            part.unlink(missing_ok=True)
+                            removed_note = " und wurde entfernt"
+                        except OSError as cleanup_exc:
+                            logging.warning(
+                                "Beschädigte Teildatei %s konnte nicht entfernt werden: %s",
+                                part.name, cleanup_exc,
+                            )
+                            removed_note = ""
+                        raise DownloadError(
+                            f"Integritätsprüfung fehlgeschlagen für {dest.name}: Die heruntergeladene Datei "
+                            f"ist beschädigt (SHA-256 stimmt nicht){removed_note}. Bitte erneut herunterladen."
+                        )
+                    source = part
+                try:
+                    self._extract_archive(entry, source, cancel, report, base, total)
+                except DownloadError:
+                    try:
+                        source.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                try:
+                    source.unlink(missing_ok=True)
+                except OSError as exc:
+                    logging.warning("Archivdatei %s konnte nicht entfernt werden: %s", source.name, exc)
+                base += size
+                report(base, total, f"{dest.name} entpackt und geprüft")
                 continue
             if dest.is_file():
                 dest.unlink()
@@ -277,6 +449,105 @@ class ModelManager:
             base += size
             report(base, total, f"{dest.name} installiert und geprüft")
         logging.info("Modell %s vollständig heruntergeladen und geprüft", model_id)
+
+    @staticmethod
+    def _validate_archive_member(member: str) -> None:
+        if (
+            not isinstance(member, str) or not member or member.startswith("/")
+            or "\\" in member or ":" in member
+            or any(part in ("", ".", "..") for part in member.split("/"))
+        ):
+            raise DownloadError(f"Ungültiger Archiv-Eintrag: {member!r}.")
+
+    def _extract_archive(
+        self,
+        entry: dict,
+        archive_path: Path,
+        cancel: threading.Event,
+        report: ProgressCallback,
+        base: int,
+        total: int,
+    ) -> None:
+        specs = self._extract_targets(entry)
+        temps: list[tuple[Path, Path]] = []
+        try:
+            if is_link_path(archive_path):
+                raise DownloadError(f"Archiv {archive_path.name} ist ein Link und wird nicht entpackt.")
+            try:
+                archive = zipfile.ZipFile(archive_path, "r")
+            except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
+                raise DownloadError(
+                    f"Archiv {archive_path.name} konnte nicht gelesen werden: {exc}"
+                ) from None
+            with archive:
+                infos = {info.filename: info for info in archive.infolist()}
+                for spec, dest in specs:
+                    self._check_cancel(cancel)
+                    member = str(spec["member"])
+                    self._validate_archive_member(member)
+                    info = infos.get(member)
+                    if info is None or info.is_dir():
+                        raise DownloadError(
+                            f"Archiv {archive_path.name} enthält die Datei {member} nicht."
+                        )
+                    if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                        raise DownloadError(
+                            f"Archiv {archive_path.name}: {member} ist ein Link und wird nicht entpackt."
+                        )
+                    if is_link_path(dest):
+                        raise DownloadError(f"Zielpfad {dest.name} ist ein Link und wird nicht überschrieben.")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    temp = self._extract_temp_path(dest)
+                    if is_link_path(temp):
+                        raise DownloadError(f"Temporäre Datei {temp.name} ist ein Link.")
+                    temps.append((temp, dest))
+                    expected = int(spec["size"])
+                    written = 0
+                    digest = hashlib.sha256()
+                    try:
+                        with archive.open(info, "r") as source, open(temp, "wb") as out:
+                            while True:
+                                self._check_cancel(cancel)
+                                chunk = source.read(_HASH_CHUNK)
+                                if not chunk:
+                                    break
+                                written += len(chunk)
+                                if written > expected:
+                                    raise DownloadError(
+                                        f"Archiv {archive_path.name}: {member} ist größer als erwartet."
+                                    )
+                                digest.update(chunk)
+                                out.write(chunk)
+                    except DownloadError:
+                        raise
+                    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+                        raise DownloadError(
+                            f"Archiv {archive_path.name} konnte nicht entpackt werden: {exc}"
+                        ) from None
+                    if written != expected:
+                        raise DownloadError(
+                            f"Archiv {archive_path.name}: {dest.name} hat eine unerwartete Größe."
+                        )
+                    if digest.hexdigest() != str(spec["sha256"]).lower():
+                        raise DownloadError(
+                            f"Entpackte Datei {dest.name} ist beschädigt (SHA-256 stimmt nicht)."
+                        )
+                    report(base + int(entry["size"]), total, f"Entpackt und geprüft: {dest.name}")
+            self._check_cancel(cancel)
+            for temp, dest in temps:
+                try:
+                    os.replace(temp, dest)
+                except OSError as exc:
+                    raise DownloadError(
+                        f"Entpackte Datei {dest.name} konnte nicht veröffentlicht werden: {exc}"
+                    ) from None
+            temps.clear()
+        finally:
+            for temp, _dest in temps:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _download_file(
         self,

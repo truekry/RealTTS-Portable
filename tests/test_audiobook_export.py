@@ -76,11 +76,43 @@ class FormatCheckTests(unittest.TestCase):
             with self.assertRaises(exporter.ExportError) as ctx:
                 exporter.check_format("m4b")
         self.assertIn("FFmpeg", str(ctx.exception))
+        self.assertIn("Andere/Others", str(ctx.exception))
         with mock.patch.object(exporter, "find_ffmpeg", return_value="ffmpeg"), \
              mock.patch.object(exporter, "find_ffprobe", return_value=None):
             with self.assertRaises(exporter.ExportError) as ctx:
                 exporter.check_format("m4b")
         self.assertIn("FFprobe", str(ctx.exception))
+        self.assertIn("Andere/Others", str(ctx.exception))
+
+    def test_lookup_uses_only_managed_ffmpeg_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin" / "ffmpeg"
+            fake_bin.mkdir(parents=True)
+            bin_ffmpeg = fake_bin / "ffmpeg.exe"
+            bin_ffmpeg.write_bytes(b"MZ")
+            path_dir = root / "path"
+            path_dir.mkdir()
+            path_ffmpeg = path_dir / "ffmpeg.exe"
+            path_ffmpeg.write_bytes(b"MZ")
+            env_ffmpeg = root / "env-ffmpeg.exe"
+            env_ffmpeg.write_bytes(b"MZ")
+            with mock.patch.object(exporter.paths, "ROOT", root), \
+                 mock.patch.dict("os.environ", {
+                     "PATH": str(path_dir),
+                     "REALTTS_FFMPEG": str(env_ffmpeg),
+                     "REALTTS_FFPROBE": str(env_ffmpeg),
+                 }), \
+                 mock.patch.object(exporter.shutil, "which", side_effect=AssertionError("PATH lookup forbidden")):
+                self.assertIsNone(exporter.find_ffmpeg())
+                self.assertIsNone(exporter.find_ffprobe())
+                managed = root / "models" / "ffmpeg"
+                managed.mkdir(parents=True)
+                (managed / "ffmpeg.exe").write_bytes(b"MZ")
+                self.assertEqual(exporter.find_ffmpeg(), str(managed / "ffmpeg.exe"))
+                self.assertIsNone(exporter.find_ffprobe())
+                (managed / "ffprobe.exe").write_bytes(b"MZ")
+                self.assertEqual(exporter.find_ffprobe(), str(managed / "ffprobe.exe"))
 
     def test_unknown_format_rejected(self) -> None:
         for bad in ("mp3", "", None, "wav2"):
@@ -255,7 +287,18 @@ class M4bExportTests(unittest.TestCase):
                     "Buch", "Autor", [("A", self.wavs[0])], "m4b", self.out_dir, None,
                 )
         self.assertIn("FFmpeg", str(ctx.exception))
+        self.assertIn("Andere/Others", str(ctx.exception))
+        self.assertIn("WAV als ZIP-Archiv funktioniert", str(ctx.exception))
         self.assertFalse(self.out_dir.exists() and any(self.out_dir.iterdir()))
+
+    def test_wav_zip_exports_without_any_ffmpeg(self) -> None:
+        with mock.patch.object(exporter, "find_ffmpeg", return_value=None), \
+             mock.patch.object(exporter, "find_ffprobe", return_value=None):
+            result = exporter.export_book(
+                "Buch", "Autor", [("A", self.wavs[0])], "wav_zip", self.out_dir, None,
+            )
+        self.assertEqual(result, self.out_dir / "Buch.zip")
+        self.assertTrue(result.is_file())
 
     def test_checkpoint_abort_before_encoding(self) -> None:
         def abort():

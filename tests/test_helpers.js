@@ -24,6 +24,8 @@ const {
   snapshotPlayerAction,
   shouldSendFinish,
   modelDetailSignature,
+  modelIsOther,
+  modelMatches,
   editedVoiceSpeedTarget,
   modelListSignature,
   voicesSignature,
@@ -1033,7 +1035,7 @@ test("static UI exposes icon transport, files tab and audiobook tab without play
     assert.ok(modelsSlice.includes(`id="${id}"`), `#tab-models missing ${id}`);
   }
   const filterChips = [...modelsSlice.matchAll(/data-filter="([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(filterChips, ["all", "installed", "cpu", "gpu"], "filter chips must be all/installed/cpu/gpu");
+  assert.deepEqual(filterChips, ["all", "installed", "cpu", "gpu", "other"], "filter chips must be all/installed/cpu/gpu/other");
   assert.equal(modelsSlice.includes("detailToggle") || modelsSlice.includes('id="modelDetail"'), false,
     "old inline detail toggle must be gone");
   assert.ok(html.includes('id="modelInfoDialog"') && html.includes('id="modelInfoCloseBtn"')
@@ -1056,7 +1058,7 @@ test("static UI exposes icon transport, files tab and audiobook tab without play
   assert.equal(renderAdvancedBody.includes("active_model"), false,
     "renderAdvancedPanel must not rely on active_model alone");
 
-  for (const key of ["nav.read", "nav.models", "filter.cpu", "filter.gpu"]) {
+  for (const key of ["nav.read", "nav.models", "filter.cpu", "filter.gpu", "filter.other", "meta.other", "feat.other"]) {
     assert.ok(app.includes(`"${key}"`), `missing i18n key ${key}`);
   }
   assert.ok(app.includes('"nav.read": "Read"') && app.includes('"nav.read": "Vorlesen"'),
@@ -1065,6 +1067,9 @@ test("static UI exposes icon transport, files tab and audiobook tab without play
     "nav.models i18n missing");
   assert.ok(app.includes('"filter.cpu": "CPU"') && app.includes('"filter.gpu": "GPU"'),
     "filter.cpu/gpu i18n missing");
+  assert.ok(app.includes('"filter.other": "Others"') && app.includes('"filter.other": "Andere/Others"'),
+    "filter.other i18n missing");
+  assert.ok(app.includes('"meta.other": "Andere/Others"') && app.includes("modelIsOther"), "other category UI missing");
   assert.equal(app.includes('"filter.piper"') || app.includes('"filter.cloning"'),
     false, "old piper/cloning filter keys must be removed");
 
@@ -1806,4 +1811,91 @@ test("static UI wires Audiobook tab, host thermal status, temperature limit and 
   assert.ok(app.includes('"thermal.disabled": "Temperaturüberwachung deaktiviert"'));
   assert.ok(app.includes('"settings.thermalDisableWarning": "Without temperature monitoring'));
   assert.ok(app.includes('"settings.thermalDisableWarning": "Ohne Temperaturüberwachung'));
+});
+
+test("modelMatches keeps other-category tools out of CPU/GPU filters", () => {
+  const snap = { language_labels: { de: "Deutsch" }, language_labels_en: { de: "German" } };
+  const piper = {
+    id: "piper-de-kerstin-medium", engine: "piper", category: "tts", name: "Piper",
+    installed: true, capabilities: { gpu: false }, languages: ["de"],
+  };
+  const qwen = {
+    id: "qwen3-tts-0.6b", engine: "qwen", category: "tts", name: "Qwen",
+    installed: false, capabilities: { gpu: true }, languages: ["de"],
+  };
+  const ffmpeg = {
+    id: "ffmpeg-win64", engine: "ffmpeg", category: "other", name: "FFmpeg (Windows x64)",
+    description: "FFmpeg/FFprobe für den M4B-Export", installed: true,
+    capabilities: { gpu: false, streaming: false }, languages: [],
+  };
+  assert.equal(modelIsOther(ffmpeg), true);
+  assert.equal(modelIsOther(piper), false);
+  assert.equal(modelIsOther({ id: "legacy", engine: "piper" }), false);
+  assert.equal(modelIsOther(null), false);
+
+  for (const filter of ["all", "installed", "other"]) {
+    assert.equal(modelMatches(ffmpeg, filter, "", snap), true, `${filter} must list other models`);
+  }
+  for (const filter of ["cpu", "gpu"]) {
+    assert.equal(modelMatches(ffmpeg, filter, "", snap), false, `${filter} must not list other models`);
+  }
+  assert.equal(modelMatches(ffmpeg, "installed", "", snap), true);
+  ffmpeg.installed = false;
+  assert.equal(modelMatches(ffmpeg, "installed", "", snap), false);
+  ffmpeg.installed = true;
+
+  assert.equal(modelMatches(piper, "all", "", snap), true);
+  assert.equal(modelMatches(piper, "installed", "", snap), true);
+  assert.equal(modelMatches(piper, "cpu", "", snap), true);
+  assert.equal(modelMatches(piper, "gpu", "", snap), false);
+  assert.equal(modelMatches(piper, "other", "", snap), false);
+  assert.equal(modelMatches(qwen, "gpu", "", snap), true);
+  assert.equal(modelMatches(qwen, "cpu", "", snap), false);
+  assert.equal(modelMatches(qwen, "installed", "", snap), false);
+  assert.equal(modelMatches(qwen, "all", "deutsch", snap), true);
+
+  assert.equal(modelMatches(ffmpeg, "other", "ffmpeg", snap), true);
+  assert.equal(modelMatches(ffmpeg, "all", "m4b", snap), true);
+  assert.equal(modelMatches(ffmpeg, "other", "piper", snap), false);
+
+  const legacy = { id: "old-piper", engine: "piper", name: "Old", installed: true, capabilities: { gpu: false } };
+  assert.equal(modelMatches(legacy, "cpu", "", snap), true);
+  assert.equal(modelMatches(legacy, "other", "", snap), false);
+});
+
+test("translateMessage translates missing FFmpeg and FFprobe hints", () => {
+  const ffmpegDe = "FFmpeg ist nicht installiert. Bitte zuerst in der Modellbibliothek unter „Andere/Others“ " +
+    "FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg.";
+  const ffmpegEn = "FFmpeg is not installed. Please download FFmpeg first in the Model Library under " +
+    "“Andere/Others”. WAV as ZIP archive also works without FFmpeg.";
+  const ffprobeDe = "FFprobe ist nicht installiert. Bitte zuerst in der Modellbibliothek unter „Andere/Others“ " +
+    "FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg.";
+  const ffprobeEn = "FFprobe is not installed. Please download FFmpeg first in the Model Library under " +
+    "“Andere/Others”. WAV as ZIP archive also works without FFmpeg.";
+  assert.equal(translateMessage(ffmpegDe, "en"), ffmpegEn);
+  assert.equal(translateMessage(ffprobeDe, "en"), ffprobeEn);
+  assert.equal(translateMessage(ffmpegDe, "de"), ffmpegDe);
+  assert.equal(translateMessage(ffmpegEn, "en"), ffmpegEn);
+  assert.equal(
+    translateMessage("Dieses Werkzeug kann nicht als aktives TTS-Modell geladen werden. " +
+      "Es wird nur für den M4B-Export benötigt.", "en"),
+    "This tool cannot be loaded as the active TTS model. It is only needed for M4B export.");
+});
+
+test("static UI hides activation for other models and filters them from active dropdowns", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const app = fs.readFileSync(path.join(__dirname, "..", "app", "web", "static", "app.js"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "..", "app", "web", "static", "styles.css"), "utf8");
+  assert.ok(app.includes("modelIsOther, modelMatches"));
+  assert.ok(app.includes("modelMatches(m, ui.filter, query, snap)"));
+  assert.ok(app.includes('t("meta.other")'));
+  assert.ok(app.includes("svgIcon(other ? ICONS.other : (gpu ? ICONS.gpu : ICONS.cpu))"));
+  assert.ok(app.includes("activateBtn.hidden = !model.installed || other;"));
+  assert.ok(app.includes("activateBtn.disabled = other || activeLoaded || !idle || taskActive;"));
+  assert.equal((app.match(/filter\(\(m\) => m\.installed && !modelIsOther\(m\)\)/g) || []).length, 2,
+    "both active-model dropdowns must exclude other models");
+  assert.ok(app.includes("if (!model || modelIsOther(model)) return;"));
+  assert.ok(app.includes("if (modelIsOther(model)) {") && app.includes('features.push(t("feat.other"))'));
+  assert.ok(css.includes('.model-item[data-engine="ffmpeg"] .model-icon'));
 });

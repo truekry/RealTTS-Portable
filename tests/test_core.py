@@ -19,6 +19,7 @@ import threading
 import time
 import unittest
 import wave
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -711,10 +712,14 @@ class CatalogTests(unittest.TestCase):
         shared_tokenizers = 0
         for model in models:
             caps = model["capabilities"]
+            self.assertIn(model.get("category"), ("tts", "other"), model["id"])
             for key in ("streaming", "speed_control", "gpu", "voice_cloning"):
                 self.assertIn(key, caps, model["id"])
             for entry in model["files"]:
-                self.assertIn("/resolve/", entry["url"])
+                if model["engine"] == "ffmpeg":
+                    self.assertIn("/releases/download/", entry["url"])
+                else:
+                    self.assertIn("/resolve/", entry["url"])
                 self.assertIn(model["revision"], entry["url"])
                 self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
                 if entry["path"].endswith(".onnx"):
@@ -723,7 +728,71 @@ class CatalogTests(unittest.TestCase):
             if model["engine"] == "qwen":
                 self.assertIn("tokenizer", " ".join(f["path"] for f in model["files"]))
                 shared_tokenizers += sum(1 for f in model["files"] if "tokenizer" in f["path"])
+            if model["engine"] == "ffmpeg":
+                self.assertEqual(model["category"], "other")
+                self.assertEqual(model["id"], "ffmpeg-win64")
+                self.assertFalse(any(bool(v) for v in caps.values()), model["id"])
+                archive = model["files"][0]
+                self.assertTrue(archive["path"].endswith(".zip"))
+                targets = {item["path"]: item for item in archive["extract"]}
+                self.assertEqual(set(targets), {
+                    "models/ffmpeg/ffmpeg.exe", "models/ffmpeg/ffprobe.exe",
+                    "models/ffmpeg/LICENSE.txt",
+                })
+                for item in targets.values():
+                    self.assertTrue(item["member"].startswith("ffmpeg-9.1-essentials_build/"))
+                    self.assertRegex(item["sha256"], r"^[0-9a-f]{64}$")
+                self.assertIn("GPL-3.0-or-later", model["license"])
+                self.assertTrue(model["license_note_en"])
         self.assertGreaterEqual(shared_tokenizers, 4)  # Qwen models share the same tokenizer file
+
+    def test_category_default_validation_and_archive_entries(self) -> None:
+        base = {
+            "id": "x", "engine": "piper", "name": "x", "languages": ["de"],
+            "files": [{"path": "models/x.onnx", "url": "https://example.org/x", "size": 1, "sha256": "0" * 64}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "models.json"
+            path.write_text(json.dumps({"models": [base]}), encoding="utf-8")
+            self.assertEqual(load_catalog(path)[0]["category"], "tts")
+            for category in ("tts", "other"):
+                model = json.loads(json.dumps(base))
+                model["category"] = category
+                path.write_text(json.dumps({"models": [model]}), encoding="utf-8")
+                self.assertEqual(load_catalog(path)[0]["category"], category)
+            for bad in ("tool", None, 1, ""):
+                model = json.loads(json.dumps(base))
+                model["category"] = bad
+                path.write_text(json.dumps({"models": [model]}), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_catalog(path)
+            archive = {
+                "id": "ff", "engine": "ffmpeg", "category": "other", "name": "FF", "languages": [],
+                "files": [{
+                    "path": "models/ff/pkg.zip", "url": "https://example.org/pkg.zip",
+                    "size": 10, "sha256": "a" * 64,
+                    "extract": [
+                        {"member": "pkg/bin/tool.exe", "path": "models/ff/tool.exe", "size": 5, "sha256": "b" * 64},
+                    ],
+                }],
+            }
+            path.write_text(json.dumps({"models": [archive]}), encoding="utf-8")
+            self.assertEqual(load_catalog(path)[0]["files"][0]["extract"][0]["size"], 5)
+            bad_extracts = [
+                [], {"member": "../tool.exe", "path": "models/ff/tool.exe", "size": 5, "sha256": "b" * 64},
+                {"member": "/tool.exe", "path": "models/ff/tool.exe", "size": 5, "sha256": "b" * 64},
+                {"member": "a\\tool.exe", "path": "models/ff/tool.exe", "size": 5, "sha256": "b" * 64},
+                {"member": "pkg/tool.exe", "path": "../tool.exe", "size": 5, "sha256": "b" * 64},
+                {"member": "pkg/tool.exe", "path": "models/ff/tool.exe", "size": 0, "sha256": "b" * 64},
+                {"member": "pkg/tool.exe", "path": "models/ff/tool.exe", "size": 5, "sha256": "abc"},
+                {"member": "pkg/tool.exe", "path": "models/ff/pkg.zip", "size": 5, "sha256": "b" * 64},
+            ]
+            for extract in bad_extracts:
+                model = json.loads(json.dumps(archive))
+                model["files"][0]["extract"] = extract
+                path.write_text(json.dumps({"models": [model]}), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=repr(extract)):
+                    load_catalog(path)
 
     def test_rejects_http_and_parent_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1220,6 +1289,187 @@ class DownloadTests(_TempModelsTestCase):
                     manager.download("selftest")
         self.assertIn("SHA-256", str(ctx.exception))
         self.assertTrue(self.part.exists())
+
+
+class ArchiveModelTests(_TempModelsTestCase):
+    ARCHIVE_REL = "models/_selftest_archive/pkg.zip"
+    DIR_REL = "models/_selftest_archive"
+    MEMBERS = (
+        ("pkg/bin/ffmpeg.exe", "ffmpeg.exe", b"ffmpeg-binary"),
+        ("pkg/bin/ffprobe.exe", "ffprobe.exe", b"ffprobe-binary"),
+    )
+
+    def setUp(self) -> None:
+        self.base = paths.resolve_relative(self.DIR_REL)
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    @staticmethod
+    def _zip(entries: dict[str, bytes]) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+        return buffer.getvalue()
+
+    def _archive(self) -> tuple[bytes, list[dict]]:
+        payload = self._zip({member: data for member, _dest, data in self.MEMBERS})
+        extract = [
+            {
+                "member": member,
+                "path": f"{self.DIR_REL}/{dest}",
+                "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+            for member, dest, data in self.MEMBERS
+        ]
+        return payload, extract
+
+    def _manager(self, url: str, payload: bytes, extract: list[dict]) -> ModelManager:
+        model = {
+            "id": "selftest-archive", "engine": "ffmpeg", "category": "other",
+            "name": "Archiv", "languages": [],
+            "files": [{
+                "path": self.ARCHIVE_REL, "url": url,
+                "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
+                "extract": extract,
+            }],
+        }
+        manager = ModelManager.__new__(ModelManager)
+        manager._models = [model]
+        manager._by_id = {"selftest-archive": model}
+        return manager
+
+    def test_archive_download_extracts_verifies_and_deletes(self) -> None:
+        payload, extract = self._archive()
+        progress: list[tuple[int, int, str]] = []
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload, extract)
+            before = manager.status("selftest-archive")
+            self.assertFalse(before["installed"])
+            self.assertEqual(manager.total_bytes(manager.get("selftest-archive")), len(payload))
+            manager.download(
+                "selftest-archive", progress=lambda done, total, label: progress.append((done, total, label)),
+            )
+            self.assertEqual(server.handler.state["requests"], 1)
+        self.assertEqual((self.base / "ffmpeg.exe").read_bytes(), b"ffmpeg-binary")
+        self.assertEqual((self.base / "ffprobe.exe").read_bytes(), b"ffprobe-binary")
+        self.assertEqual(sorted(p.name for p in self.base.iterdir()), ["ffmpeg.exe", "ffprobe.exe"])
+        self.assertFalse(paths.resolve_relative(self.ARCHIVE_REL).exists())
+        self.assertFalse(ModelManager.part_file(self.ARCHIVE_REL).exists())
+        status = manager.status("selftest-archive")
+        self.assertTrue(status["installed"])
+        self.assertEqual(status["have"], len(payload))
+        ok, messages = manager.verify("selftest-archive")
+        self.assertTrue(ok, messages)
+        self.assertEqual(messages, ["ffmpeg.exe: OK", "ffprobe.exe: OK"])
+        self.assertEqual(progress[-1][:2], (len(payload), len(payload)))
+        self.assertIn("entpackt", progress[-1][2])
+        manager.delete("selftest-archive")
+        self.assertFalse(self.base.exists())
+
+    def test_archive_resume_from_part_and_reuse_existing_archive(self) -> None:
+        payload, extract = self._archive()
+        split = len(payload) // 2
+        self.base.mkdir(parents=True)
+        part = ModelManager.part_file(self.ARCHIVE_REL)
+        part.write_bytes(payload[:split])
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload, extract)
+            manager.download("selftest-archive")
+            self.assertEqual(server.handler.seen_ranges, [f"bytes={split}-"])
+        self.assertEqual((self.base / "ffmpeg.exe").read_bytes(), b"ffmpeg-binary")
+        self.assertEqual((self.base / "ffprobe.exe").read_bytes(), b"ffprobe-binary")
+        self.assertFalse(part.exists())
+
+        # A complete verified archive left on disk is extracted without a network request.
+        (self.base / "ffprobe.exe").unlink()
+        archive = paths.resolve_relative(self.ARCHIVE_REL)
+        archive.write_bytes(payload)
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload, extract)
+            self.assertFalse(manager.status("selftest-archive")["installed"])
+            manager.download("selftest-archive")
+            self.assertEqual(server.handler.state["requests"], 0)
+        self.assertEqual((self.base / "ffprobe.exe").read_bytes(), b"ffprobe-binary")
+        self.assertEqual((self.base / "ffmpeg.exe").read_bytes(), b"ffmpeg-binary")
+        self.assertFalse(archive.exists())
+
+    def test_archive_cancel_during_extraction_keeps_part_and_resumes(self) -> None:
+        payload, extract = self._archive()
+        cancel = threading.Event()
+
+        def stop_after_first(done, total, label):
+            if label.startswith("Entpackt und geprüft:"):
+                cancel.set()
+
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload, extract)
+            with self.assertRaises(DownloadCancelled):
+                manager.download("selftest-archive", progress=stop_after_first, cancel=cancel)
+            self.assertEqual(server.handler.state["requests"], 1)
+            self.assertFalse((self.base / "ffmpeg.exe").exists())
+            self.assertFalse((self.base / "ffprobe.exe").exists())
+            self.assertFalse(any(p.name.endswith(".extract.tmp") for p in self.base.iterdir()))
+            self.assertTrue(ModelManager.part_file(self.ARCHIVE_REL).exists())
+            manager.download("selftest-archive")
+            self.assertEqual(server.handler.state["requests"], 1)
+        self.assertEqual((self.base / "ffmpeg.exe").read_bytes(), b"ffmpeg-binary")
+        self.assertEqual((self.base / "ffprobe.exe").read_bytes(), b"ffprobe-binary")
+        self.assertFalse(ModelManager.part_file(self.ARCHIVE_REL).exists())
+
+    def test_archive_rejects_zip_slip_missing_member_and_bad_hash(self) -> None:
+        shutil.rmtree(self.base, ignore_errors=True)
+        with _Server(self._zip({"../evil.txt": b"evil"}), "ok") as server:
+            payload = server.handler.payload
+            extract = [{
+                "member": "../evil.txt", "path": f"{self.DIR_REL}/evil.txt",
+                "size": 4, "sha256": hashlib.sha256(b"evil").hexdigest(),
+            }]
+            manager = self._manager(server.url, payload, extract)
+            with self.assertRaises(DownloadError) as ctx:
+                manager.download("selftest-archive")
+            self.assertIn("Ungültiger Archiv-Eintrag", str(ctx.exception))
+        self.assertFalse((self.base / "evil.txt").exists())
+        self.assertFalse((self.base.parent / "evil.txt").exists())
+        shutil.rmtree(self.base, ignore_errors=True)
+        payload, extract = self._archive()
+        missing = dict(extract[0], member="pkg/bin/missing.exe")
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload, [missing])
+            with self.assertRaises(DownloadError) as ctx:
+                manager.download("selftest-archive")
+            self.assertIn("enthält die Datei", str(ctx.exception))
+        self.assertFalse((self.base / "ffmpeg.exe").exists())
+        self.assertFalse(any(p.name.endswith(".extract.tmp") for p in self.base.iterdir()))
+
+        payload, extract = self._archive()
+        bad = dict(extract[0], sha256=hashlib.sha256(b"other-binary").hexdigest())
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload, [bad])
+            with self.assertRaises(DownloadError) as ctx:
+                manager.download("selftest-archive")
+            self.assertIn("beschädigt", str(ctx.exception))
+        self.assertFalse((self.base / "ffmpeg.exe").exists())
+        self.assertFalse(any(p.name.endswith(".extract.tmp") for p in self.base.iterdir()))
+
+    def test_archive_status_partial_verify_corrupt_and_redelete(self) -> None:
+        payload, extract = self._archive()
+        with _Server(payload, "ok") as server:
+            manager = self._manager(server.url, payload, extract)
+            manager.download("selftest-archive")
+        (self.base / "ffmpeg.exe").write_bytes(b"X" * len(b"ffmpeg-binary"))
+        ok, messages = manager.verify("selftest-archive")
+        self.assertFalse(ok)
+        self.assertTrue(any("ffmpeg.exe: SHA-256" in message for message in messages), messages)
+        (self.base / "ffprobe.exe").unlink()
+        status = manager.status("selftest-archive")
+        self.assertFalse(status["installed"])
+        self.assertGreater(status["have"], 0)
+        manager.delete("selftest-archive")
+        self.assertFalse(self.base.exists())
 
 
 def _wav_bytes(seconds: float, rate: int = 24000, freq: float = 330.0) -> bytes:

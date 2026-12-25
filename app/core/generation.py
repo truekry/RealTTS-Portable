@@ -951,6 +951,8 @@ def runtime_identity(model: dict, *, fresh: bool = False) -> dict:
 
 
 def capabilities(model: dict) -> dict:
+    if (model or {}).get("category") == "other":
+        return {}
     engine = str((model or {}).get("engine", ""))
     if engine not in _SEED_ENGINES:
         return {}

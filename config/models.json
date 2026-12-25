@@ -1815,6 +1815,62 @@
         "max_chars": 400
       },
       "playback_buffer_seconds": 60.0
+    },
+    {
+      "id": "ffmpeg-win64",
+      "engine": "ffmpeg",
+      "category": "other",
+      "name": "FFmpeg (Windows x64)",
+      "name_en": "FFmpeg (Windows x64)",
+      "description": "FFmpeg/FFprobe für den M4B-Export von Hörbüchern; wird nur für M4B benötigt, WAV/ZIP funktioniert ohne.",
+      "description_en": "FFmpeg/FFprobe for M4B audiobook export; only needed for M4B, WAV/ZIP works without.",
+      "languages": [],
+      "license": "GPL-3.0-or-later (Build von GyanD/codexffmpeg 9.1, FFmpeg 9.1)",
+      "license_note": "FFmpeg/FFprobe stammen aus dem Windows-Build GyanD/codexffmpeg Release 9.1 (ffmpeg-9.1-essentials_build.zip, Basis FFmpeg 9.1) und stehen unter GPL-3.0-or-later. Quellcode: https://github.com/FFmpeg/FFmpeg und Build-Skripte: https://github.com/GyanD/codexffmpeg. Wird nur für den M4B-Export benötigt; WAV/ZIP funktioniert ohne FFmpeg.",
+      "license_note_en": "FFmpeg/FFprobe come from the GyanD/codexffmpeg Windows build release 9.1 (ffmpeg-9.1-essentials_build.zip, based on FFmpeg 9.1) and are licensed under GPL-3.0-or-later. Source code: https://github.com/FFmpeg/FFmpeg and build scripts: https://github.com/GyanD/codexffmpeg. Only needed for M4B export; WAV/ZIP works without FFmpeg.",
+      "source": "https://github.com/FFmpeg/FFmpeg",
+      "revision": "9.1",
+      "requires": {
+        "gpu": false,
+        "notes": "Windows x64; wird nur für den M4B-Export von Hörbüchern benötigt (Download ca. 119 MB). WAV/ZIP funktioniert ohne FFmpeg.",
+        "notes_en": "Windows x64; only needed for M4B audiobook export (download approx. 119 MB). WAV/ZIP works without FFmpeg."
+      },
+      "capabilities": {
+        "streaming": false,
+        "speed_control": false,
+        "gpu": false,
+        "voice_cloning": false,
+        "instruction_control": false,
+        "voice_design": false
+      },
+      "files": [
+        {
+          "path": "models/ffmpeg/ffmpeg-9.1-essentials_build.zip",
+          "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
+          "size": 119467219,
+          "sha256": "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+          "extract": [
+            {
+              "member": "ffmpeg-9.1-essentials_build/bin/ffmpeg.exe",
+              "path": "models/ffmpeg/ffmpeg.exe",
+              "size": 110590976,
+              "sha256": "ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07"
+            },
+            {
+              "member": "ffmpeg-9.1-essentials_build/bin/ffprobe.exe",
+              "path": "models/ffmpeg/ffprobe.exe",
+              "size": 110374912,
+              "sha256": "df0199f606faa88e9ad192732a7c3987acfb647663534c297772e17730611a08"
+            },
+            {
+              "member": "ffmpeg-9.1-essentials_build/LICENSE",
+              "path": "models/ffmpeg/LICENSE.txt",
+              "size": 35147,
+              "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+            }
+          ]
+        }
+      ]
     }
   ]
 }

@@ -364,6 +364,13 @@
     "Piper-Modelldateien fehlen. Bitte das Modell im Modellmanager herunterladen.":
       "Piper model files are missing. Please download the model in the model manager.",
     "Piper-Modell ist nicht geladen.": "The Piper model is not loaded.",
+    // Audiobook export tool (FFmpeg from Model Library > Others)
+    "FFmpeg ist nicht installiert. Bitte zuerst in der Modellbibliothek unter „Andere/Others“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg.":
+      "FFmpeg is not installed. Please download FFmpeg first in the Model Library under “Andere/Others”. WAV as ZIP archive also works without FFmpeg.",
+    "FFprobe ist nicht installiert. Bitte zuerst in der Modellbibliothek unter „Andere/Others“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg.":
+      "FFprobe is not installed. Please download FFmpeg first in the Model Library under “Andere/Others”. WAV as ZIP archive also works without FFmpeg.",
+    "Dieses Werkzeug kann nicht als aktives TTS-Modell geladen werden. Es wird nur für den M4B-Export benötigt.":
+      "This tool cannot be loaded as the active TTS model. It is only needed for M4B export.",
   };
   const DE_EN_PATTERNS = [
     [/^Synthese wird vorbereitet\s*(?:…|\.\.\.|\.)?$/, "Preparing synthesis …"],
@@ -688,6 +695,35 @@
     const clones = (Array.isArray(info.clones) ? info.clones : []).map((c) => [c && c.id, c && c.name]);
     const designs = (Array.isArray(info.designs) ? info.designs : []).map((d) => [d && d.id, d && d.name]);
     return JSON.stringify([info.id, lang, clones, designs, voices.length, voices]);
+  }
+
+  // ---------- model category / library filter ----------
+  function modelIsOther(model) {
+    return !!model && typeof model === "object" && model.category === "other";
+  }
+  function modelMatches(model, filter, query, snap) {
+    const entry = model && typeof model === "object" ? model : {};
+    const caps = entry.capabilities || {};
+    const other = modelIsOther(entry);
+    if (filter === "installed" && !entry.installed) return false;
+    if (filter === "other" && !other) return false;
+    if ((filter === "cpu" || filter === "gpu") && other) return false;
+    if (filter === "gpu" && !(caps.gpu || entry.engine === "qwen" || entry.engine === "omnivoice")) return false;
+    if (filter === "cpu" && !(!caps.gpu || entry.engine === "piper")) return false;
+    const term = query === null || query === undefined ? "" : String(query).trim().toLowerCase();
+    if (term) {
+      const snapObj = snap && typeof snap === "object" ? snap : {};
+      const globalDe = snapObj.language_labels || {};
+      const globalEn = snapObj.language_labels_en || {};
+      const langNames = (entry.languages || []).flatMap((code) => [globalDe[code], globalEn[code]]).filter(Boolean);
+      const haystack = [
+        entry.name, entry.name_en, entry.description, entry.description_en,
+        entry.id, entry.engine, entry.category, ...(entry.language_labels || []),
+        ...(entry.language_labels_en || []), ...(entry.languages || []), ...langNames,
+      ].join(" ").toLowerCase();
+      if (!haystack.includes(term)) return false;
+    }
+    return true;
   }
 
   // ---------- model detail panel signature ----------
@@ -1179,7 +1215,7 @@
     nextStateVersion, retryFinish,
     pollDelay, audioPumpAction, audioResponseAction, audioBufferDecision,
     playbackPauseDecision, snapshotPlayerAction, shouldSendFinish,
-    modelDetailSignature, editedVoiceSpeedTarget,
+    modelDetailSignature, modelIsOther, modelMatches, editedVoiceSpeedTarget,
     modelListSignature, voicesSignature,
     cpToUtf16, utf16ToCp, normalizeNewlines, selectionLeftEdge, selectionSuffix,
     makeChapterSession, makeRequestId, modelCleanupState,

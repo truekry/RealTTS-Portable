@@ -167,6 +167,13 @@ class WebApiTests(unittest.TestCase):
             header_token = self.token
         return _http_json(self.base, method, path, body, token=header_token, **kwargs)
 
+    def test_m4b_format_check_reports_other_category_hint(self) -> None:
+        with mock.patch("core.audiobook_export.find_ffmpeg", return_value=None):
+            with self.assertRaises(ApiError) as ctx:
+                self.service._validate_export_format("m4b")
+        self.assertIn("Andere/Others", ctx.exception.message)
+        self.assertIn("WAV als ZIP-Archiv", ctx.exception.message)
+
     def test_epub_upload_checks_auth_and_removes_temporary_file(self):
         url = "/api/audiobook/import"
         body = b"epub test payload"
@@ -2360,6 +2367,49 @@ class StartupActivationTests(unittest.TestCase):
             self.assertTrue(_FakeEngine.load_started.is_set())
             service.playback.stop()
 
+    def test_other_category_is_never_active_but_download_verify_delete_work(self) -> None:
+        config = self.root / "config"
+        config.mkdir(parents=True, exist_ok=True)
+        (config / "settings.json").write_text(
+            json.dumps({"active_model": "ffmpeg-win64"}), encoding="utf-8",
+        )
+        with self._install_patch("ffmpeg-win64"), \
+                mock.patch("core.playback.PlaybackController.preload") as preload:
+            service = AppService()
+            self.addCleanup(service.shutdown)
+            snap = service.snapshot()
+            self.assertIsNone(snap["active_model"])
+            self.assertIsNone(service.active_model_id)
+            self.assertIsNone(service.settings.get("active_model"))
+            self.assertNotIn("ffmpeg-win64", service.playback._models)
+            preload.assert_not_called()
+            with self.assertRaises(ApiError) as ctx:
+                service.activate_model("ffmpeg-win64")
+            self.assertEqual(ctx.exception.status, 409)
+            self.assertIn("nicht als aktives TTS-Modell", ctx.exception.message)
+            self.assertIn("M4B", ctx.exception.message)
+            self.assertIsNone(service.active_model_id)
+            self.assertIsNone(service.settings.get("active_model"))
+
+            not_installed = {"installed": False, "have": 0, "total": 10, "part_files": 0,
+                             "complete_files": 0, "file_count": 1}
+            installed = dict(not_installed, installed=True, have=10, complete_files=1)
+            with mock.patch.object(service.manager, "status", return_value=not_installed), \
+                    mock.patch.object(service.tasks, "start_download", return_value=True) as start_dl:
+                self.assertEqual(service.start_download("ffmpeg-win64"), {"ok": True})
+                start_dl.assert_called_once_with("ffmpeg-win64")
+            service.task = None
+            with mock.patch.object(service.manager, "status", return_value=installed), \
+                    mock.patch.object(service.tasks, "start_verify", return_value=True) as start_verify:
+                self.assertEqual(service.verify_model("ffmpeg-win64"), {"ok": True})
+                start_verify.assert_called_once_with("ffmpeg-win64")
+            service.task = None
+            with mock.patch.object(service.manager, "status", return_value=installed), \
+                    mock.patch.object(service.manager, "delete") as delete_model:
+                self.assertEqual(service.delete_model("ffmpeg-win64"), {"ok": True})
+                delete_model.assert_called_once_with("ffmpeg-win64")
+            self.assertIn("gelöscht", service.status_message)
+
     def test_invalid_saved_active_model_type_starts_cleanly(self) -> None:
         config = self.root / "config"
         config.mkdir(parents=True, exist_ok=True)
@@ -2936,6 +2986,12 @@ class RegistryErrorTests(unittest.TestCase):
             self.assertTrue(model["license_note_en"], model["id"])
             self.assertTrue(model["requires"].get("notes_en"), model["id"])
             self.assertEqual(len(model["language_labels_en"]), len(model["languages"]), model["id"])
+            self.assertIn(model["category"], ("tts", "other"), model["id"])
+        ffmpeg = next(m for m in snap["models"] if m["id"] == "ffmpeg-win64")
+        self.assertEqual(ffmpeg["category"], "other")
+        self.assertEqual(ffmpeg["languages"], [])
+        self.assertFalse(any(bool(v) for v in ffmpeg["capabilities"].values()))
+        self.assertEqual(snap["generation_capabilities"]["ffmpeg-win64"], {})
         info = snap["active_model_info"]
         self.assertIsNotNone(info)
         de = next(item for item in info["languages"] if item["code"] == "de")

@@ -58,18 +58,22 @@ class _Chapter(NamedTuple):
 # -- format / tool checks --------------------------------------------------------
 
 
+FFMPEG_MISSING_MESSAGE = (
+    "FFmpeg ist nicht installiert. Bitte zuerst in der Modellbibliothek unter "
+    "„Andere/Others“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg."
+)
+FFPROBE_MISSING_MESSAGE = (
+    "FFprobe ist nicht installiert. Bitte zuerst in der Modellbibliothek unter "
+    "„Andere/Others“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg."
+)
+
+
 def _find_tool(name: str) -> str | None:
-    env = (os.environ.get("REALTTS_" + name.upper()) or "").strip()
-    if env:
-        candidate = Path(env)
-        if candidate.is_file():
-            return str(candidate)
-    exe = name + (".exe" if os.name == "nt" else "")
-    for rel in ((f"bin/ffmpeg/{exe}", f"bin/ffmpeg/bin/{exe}")):
-        bundled = Path(paths.ROOT) / rel
-        if bundled.is_file():
-            return str(bundled)
-    return shutil.which(name)
+    """Only the managed copy downloaded via the model library is ever used."""
+    candidate = Path(paths.ROOT) / "models" / "ffmpeg" / f"{name}.exe"
+    if is_link_path(candidate):
+        return None
+    return str(candidate) if candidate.is_file() else None
 
 
 def find_ffmpeg() -> str | None:
@@ -93,16 +97,10 @@ def _run_tool(cmd: list[str]) -> subprocess.CompletedProcess:
 def _require_m4b_tools() -> tuple[str, str]:
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
-        raise ExportError(
-            "FFmpeg wurde nicht gefunden. Der M4B-Export ist erst verfügbar, wenn FFmpeg "
-            "bereitsteht; WAV als ZIP-Archiv funktioniert auch ohne FFmpeg."
-        )
+        raise ExportError(FFMPEG_MISSING_MESSAGE)
     ffprobe = find_ffprobe()
     if not ffprobe:
-        raise ExportError(
-            "FFprobe wurde nicht gefunden; der erzeugte M4B-Export könnte nicht geprüft "
-            "werden. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg."
-        )
+        raise ExportError(FFPROBE_MISSING_MESSAGE)
     result = _run_tool([ffmpeg, "-hide_banner", "-nostdin", "-encoders"])
     if result.returncode != 0:
         raise ExportError(

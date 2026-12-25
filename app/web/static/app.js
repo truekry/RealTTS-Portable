@@ -8,7 +8,7 @@
     errorBannerView,
     nextStateVersion, retryFinish, pollDelay, audioPumpAction, audioResponseAction,
     audioBufferDecision, playbackPauseDecision, snapshotPlayerAction, shouldSendFinish,
-    modelDetailSignature, editedVoiceSpeedTarget,
+    modelDetailSignature, modelIsOther, modelMatches, editedVoiceSpeedTarget,
     modelListSignature, voicesSignature,
     normalizeNewlines, selectionLeftEdge, selectionSuffix, makeChapterSession,
     makeRequestId, modelCleanupState, preparedFileName,
@@ -58,6 +58,9 @@
       "filter.installed": "Installed",
       "filter.cpu": "CPU",
       "filter.gpu": "GPU",
+      "filter.other": "Others",
+      "meta.other": "Andere/Others",
+      "feat.other": "Tool for M4B audiobook export (not a TTS voice)",
       "badge.active": "active",
       "badge.installed": "installed",
       "badge.partial": "partially loaded",
@@ -468,6 +471,9 @@
       "filter.installed": "Installiert",
       "filter.cpu": "CPU",
       "filter.gpu": "GPU",
+      "filter.other": "Andere/Others",
+      "meta.other": "Andere/Others",
+      "feat.other": "Werkzeug für den M4B-Export (keine TTS-Stimme)",
       "badge.active": "aktiv",
       "badge.installed": "installiert",
       "badge.partial": "teilweise geladen",
@@ -934,6 +940,7 @@
   const ICONS = {
     gpu: '<rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/>',
     cpu: '<rect x="6" y="6" width="12" height="12" rx="2.5"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
+    other: '<path d="M14.7 6.3a4 4 0 0 0-5 5L3 18l3 3 6.7-6.7a4 4 0 0 0 5-5l-2.6 2.6-2.4-.6-.6-2.4z"/>',
     waveform: '<path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/>',
     trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
     play: '<path d="M7 4.8v14.4a1 1 0 0 0 1.5.86l11.6-7.2a1 1 0 0 0 0-1.72L8.5 3.94A1 1 0 0 0 7 4.8z"/>',
@@ -1376,7 +1383,9 @@
     // error banner (local UI error or server error / voice library read failure)
     renderErrorBanner();
     if (!ui.selectedModelId || !snap.models.some((m) => m.id === ui.selectedModelId)) {
-      ui.selectedModelId = snap.active_model || (snap.models.find((m) => m.installed) || snap.models[0] || {}).id || null;
+      ui.selectedModelId = snap.active_model
+        || (snap.models.find((m) => m.installed && !modelIsOther(m))
+          || snap.models.find((m) => !modelIsOther(m)) || snap.models[0] || {}).id || null;
     }
     renderHeader();
     renderModels();
@@ -1627,30 +1636,10 @@
     if (!model) return "";
     return (UI_LANG === "en" && model.description_en) || model.description || "";
   }
-  function modelMatches(model, filter, query) {
-    const caps = model.capabilities || {};
-    if (filter === "installed" && !model.installed) return false;
-    if (filter === "gpu" && !(caps.gpu || model.engine === "qwen" || model.engine === "omnivoice")) return false;
-    if (filter === "cpu" && !(!caps.gpu || model.engine === "piper")) return false;
-    if (query) {
-      const snap = ui.snapshot || {};
-      const globalDe = snap.language_labels || {};
-      const globalEn = snap.language_labels_en || {};
-      const langNames = (model.languages || []).flatMap((code) => [globalDe[code], globalEn[code]]).filter(Boolean);
-      const haystack = [
-        model.name, model.name_en, model.description, model.description_en,
-        model.id, model.engine, ...(model.language_labels || []), ...(model.language_labels_en || []),
-        ...(model.languages || []), ...langNames,
-      ].join(" ").toLowerCase();
-      if (!haystack.includes(query)) return false;
-    }
-    return true;
-  }
-
   function renderModels() {
     const snap = ui.snapshot;
     const query = ui.search.trim().toLowerCase();
-    const visible = snap.models.filter((m) => modelMatches(m, ui.filter, query));
+    const visible = snap.models.filter((m) => modelMatches(m, ui.filter, query, snap));
     const installed = snap.models.filter((m) => m.installed).length;
     $("librarySummary").textContent = t("library.summary", {
       total: snap.models.length, installed,
@@ -1680,16 +1669,21 @@
       }
       for (const model of visible) {
         const caps = model.capabilities || {};
+        const other = modelIsOther(model);
         const gpu = !!caps.gpu;
         const langLabels = modelLanguageLabels(model);
         const shownLangs = langLabels.length ? langLabels : (model.language_labels || []);
         const langs = shownLangs.length <= 2
           ? shownLangs.join(", ")
           : t("meta.languages", { count: shownLangs.length });
-        const meta = [gpu ? "GPU" : "CPU", langs, formatBytes(model.size)];
-        if (caps.voice_cloning) meta.push("Voice Cloning");
-        else if (caps.voice_design) meta.push(t("meta.voiceDesign"));
-        else if (caps.instruction_control) meta.push(t("meta.voiceStyle"));
+        const meta = other
+          ? [t("meta.other"), formatBytes(model.size)]
+          : [gpu ? "GPU" : "CPU", langs, formatBytes(model.size)];
+        if (!other) {
+          if (caps.voice_cloning) meta.push("Voice Cloning");
+          else if (caps.voice_design) meta.push(t("meta.voiceDesign"));
+          else if (caps.instruction_control) meta.push(t("meta.voiceStyle"));
+        }
         const selected = model.id === ui.selectedModelId;
         list.append(el("button", {
           class: "model-item",
@@ -1700,7 +1694,7 @@
           title: `${modelName(model)} – ${modelDescription(model)}`,
           onclick: () => selectModel(model.id),
         }, [
-          el("span", { class: "model-icon" }, [svgIcon(gpu ? ICONS.gpu : ICONS.cpu)]),
+          el("span", { class: "model-icon" }, [svgIcon(other ? ICONS.other : (gpu ? ICONS.gpu : ICONS.cpu))]),
           el("span", { class: "model-item-main" }, [
             el("span", { class: "model-name-row" }, [
               el("span", { class: "model-name", text: modelName(model) }),
@@ -1793,11 +1787,12 @@
 
     const idle = snap.state === "idle";
     const taskActive = !!snap.task_active || !!snap.task;
+    const other = modelIsOther(model);
     downloadBtn.hidden = !!model.installed;
     downloadBtn.disabled = !!model.installed || taskActive || !!snap.task;
-    activateBtn.hidden = !model.installed;
+    activateBtn.hidden = !model.installed || other;
     const activeLoaded = !!model.active && !!model.loaded;
-    activateBtn.disabled = activeLoaded || !idle || taskActive;
+    activateBtn.disabled = other || activeLoaded || !idle || taskActive;
     activateBtn.textContent = activeLoaded ? t("model.activeBtn") : (model.active ? t("model.loadBtn") : t("model.activate"));
     verifyBtn.hidden = !model.installed;
     verifyBtn.disabled = !model.installed || taskActive;
@@ -1861,12 +1856,16 @@
     title.textContent = modelName(model);
     const caps = model.capabilities || {};
     const features = [];
-    features.push(caps.gpu ? t("feat.gpu") : t("feat.cpu"));
-    features.push(caps.streaming === "chunked" ? t("feat.chunked") : t("feat.sentence"));
-    if (caps.speed_control) features.push(t("feat.speed"));
-    if (caps.voice_cloning) features.push(t("feat.cloning"));
-    if (caps.voice_design) features.push(t("feat.design"));
-    if (caps.instruction_control) features.push(t("feat.style"));
+    if (modelIsOther(model)) {
+      features.push(t("feat.other"));
+    } else {
+      features.push(caps.gpu ? t("feat.gpu") : t("feat.cpu"));
+      features.push(caps.streaming === "chunked" ? t("feat.chunked") : t("feat.sentence"));
+      if (caps.speed_control) features.push(t("feat.speed"));
+      if (caps.voice_cloning) features.push(t("feat.cloning"));
+      if (caps.voice_design) features.push(t("feat.design"));
+      if (caps.instruction_control) features.push(t("feat.style"));
+    }
     const sizeText = `${formatBytes(model.size)}${model.installed ? "" : model.have > 0 ? ` ${t("detail.loaded", { size: formatBytes(model.have) })}` : ""}`;
     const licenseNote = (UI_LANG === "en" && model.license_note_en) || model.license_note;
     const requiresNotes = (UI_LANG === "en" && model.requires?.notes_en) || model.requires?.notes;
@@ -1911,7 +1910,7 @@
     const model = activeModel();
     const select = $("activeModelSelect");
     if (select) {
-      const installed = (snap.models || []).filter((m) => m.installed);
+      const installed = (snap.models || []).filter((m) => m.installed && !modelIsOther(m));
       const optSig = JSON.stringify([UI_LANG, installed.map((m) => [m.id, modelName(m)])]);
       if (optSig !== ui.activeSelectSig) {
         ui.activeSelectSig = optSig;
@@ -1965,7 +1964,7 @@
     if (!modelId) return;
     const snap = ui.snapshot;
     const model = snap && (snap.models || []).find((m) => m.id === modelId);
-    if (!snap || !model || !model.installed || snap.state !== "idle" || snap.task_active || snap.task) {
+    if (!snap || !model || modelIsOther(model) || !model.installed || snap.state !== "idle" || snap.task_active || snap.task) {
       renderActive();
       return;
     }
@@ -4167,7 +4166,7 @@
   function renderAudiobookOptions(snap, editable) {
     const info = activeInfo();
     const model = activeModel();
-    const installed = (snap.models || []).filter((m) => m.installed);
+    const installed = (snap.models || []).filter((m) => m.installed && !modelIsOther(m));
     const idle = snap.state === "idle";
     const taskActive = !!snap.task_active || !!snap.task;
     const modelSelect = $("audiobookModelSelect");
@@ -4903,7 +4902,7 @@
   });
   $("activateBtn").addEventListener("click", async () => {
     const model = selectedModel();
-    if (!model) return;
+    if (!model || modelIsOther(model)) return;
     const result = await action("/api/models/activate", { model_id: model.id });
     if (result) showToast(t("model.loadingToast", { name: modelName(model) }));
   });

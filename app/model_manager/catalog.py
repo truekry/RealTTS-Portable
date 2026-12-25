@@ -8,21 +8,64 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_CATEGORIES = ("tts", "other")
+
+
+def _validate_relative_path(value: object, where: str, label: str) -> None:
+    if not isinstance(value, str) or not value or Path(value).is_absolute() or ".." in Path(value).parts:
+        raise ValueError(f"{where}: ungültiger relativer {label}: {value!r}")
+
+
+def _validate_hash_size(size: object, sha256: object, where: str) -> None:
+    if isinstance(size, bool):
+        raise ValueError(f"{where}: ungültige Dateigröße.")
+    try:
+        size_value = int(size)
+    except (TypeError, ValueError):
+        raise ValueError(f"{where}: ungültige Dateigröße.") from None
+    if size_value <= 0:
+        raise ValueError(f"{where}: ungültige Dateigröße.")
+    if not _SHA256_RE.match(str(sha256).lower()):
+        raise ValueError(f"{where}: ungültige SHA-256-Prüfsumme.")
+
+
+def _validate_extract_entry(entry: object, where: str) -> None:
+    if not isinstance(entry, dict):
+        raise ValueError(f"{where}: ungültiger Archiv-Eintrag.")
+    for key in ("member", "path", "size", "sha256"):
+        if key not in entry:
+            raise ValueError(f"{where}: Archiv-Eintrag ohne Feld '{key}'.")
+    member = entry["member"]
+    if (
+        not isinstance(member, str) or not member or member.startswith("/")
+        or "\\" in member or ":" in member
+    ):
+        raise ValueError(f"{where}: ungültiger Archiv-Member: {member!r}")
+    if any(part in ("", ".", "..") for part in member.split("/")):
+        raise ValueError(f"{where}: unsicherer Archiv-Member: {member!r}")
+    _validate_relative_path(entry["path"], where, "Zielpfad")
+    _validate_hash_size(entry["size"], entry["sha256"], where)
 
 
 def _validate_file(entry: dict, where: str) -> None:
     for key in ("path", "url", "size", "sha256"):
         if key not in entry:
             raise ValueError(f"{where}: Dateieintrag ohne Feld '{key}'.")
-    if not isinstance(entry["path"], str) or not entry["path"] or Path(entry["path"]).is_absolute() or ".." in Path(entry["path"]).parts:
-        raise ValueError(f"{where}: ungültiger relativer Dateipfad: {entry['path']!r}")
+    _validate_relative_path(entry["path"], where, "Dateipfad")
     parsed = urlparse(str(entry["url"]))
     if parsed.scheme != "https" or not parsed.netloc:
         raise ValueError(f"{where}: Download-URL muss https sein: {entry['url']!r}")
-    if int(entry["size"]) <= 0:
-        raise ValueError(f"{where}: ungültige Dateigröße.")
-    if not _SHA256_RE.match(str(entry["sha256"]).lower()):
-        raise ValueError(f"{where}: ungültige SHA-256-Prüfsumme.")
+    _validate_hash_size(entry["size"], entry["sha256"], where)
+    if "extract" in entry:
+        extract = entry["extract"]
+        if not isinstance(extract, list) or not extract:
+            raise ValueError(f"{where}: 'extract' muss eine nicht leere Liste sein.")
+        targets = set()
+        for item in extract:
+            _validate_extract_entry(item, where)
+            if item["path"] == entry["path"] or item["path"] in targets:
+                raise ValueError(f"{where}: doppelter Extraktionszielpfad: {item['path']!r}")
+            targets.add(item["path"])
 
 
 def load_catalog(path: Path) -> list[dict]:
@@ -46,9 +89,15 @@ def load_catalog(path: Path) -> list[dict]:
         for key in ("engine", "name", "languages", "files"):
             if key not in model:
                 raise ValueError(f"Modell {model_id}: Pflichtfeld '{key}' fehlt.")
+        category = model.get("category", "tts")
+        if category not in _CATEGORIES:
+            raise ValueError(f"Modell {model_id}: ungültige Kategorie: {category!r}")
+        model["category"] = category
         files = model["files"]
         if not isinstance(files, list) or not files:
             raise ValueError(f"Modell {model_id}: keine Dateien definiert.")
         for entry in files:
+            if not isinstance(entry, dict):
+                raise ValueError(f"Modell {model_id}: ungültiger Dateieintrag.")
             _validate_file(entry, f"Modell {model_id}")
     return models

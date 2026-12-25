@@ -257,5 +257,45 @@ class AudiobookHttpIntegrationTests(unittest.TestCase):
         self.assertEqual(body, output.read_bytes())
 
 
+    def test_m4b_without_managed_ffmpeg_reports_hint_and_zip_still_exports(self) -> None:
+        status, _headers, body = self._request(
+            "POST", "/api/audiobook/import", _epub_bytes(),
+            {
+                "Content-Type": "application/epub+zip",
+                "X-Filename": urllib.parse.quote("Ohne FFmpeg.epub"),
+            },
+        )
+        self.assertEqual(status, 200, body)
+        imported = json.loads(body)
+        with mock.patch("core.audiobook_export.find_ffmpeg", return_value=None), \
+                mock.patch("core.audiobook_export.find_ffprobe", return_value=None):
+            status, _headers, body = self._json_post("/api/audiobook/start", {
+                "id": imported["id"], "chapters": [0], "format": "m4b",
+                "voice_id": "fake:de",
+            })
+            self.assertEqual(status, 400, body)
+            error = json.loads(body).get("error", "")
+            self.assertIn("Andere/Others", error)
+            self.assertIn("WAV als ZIP-Archiv", error)
+            job = next(item for item in self.service.snapshot()["audiobooks"]
+                       if item["id"] == imported["id"])
+            self.assertEqual(job["state"], "imported")
+            self.assertEqual(job["error"], "")
+            status, _headers, body = self._json_post("/api/audiobook/start", {
+                "id": imported["id"], "chapters": [0], "format": "zip",
+                "voice_id": "fake:de",
+            })
+            self.assertEqual(status, 200, body)
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline:
+                job = next(item for item in self.service.snapshot()["audiobooks"]
+                           if item["id"] == imported["id"])
+                if job["state"] in ("done", "error", "cancelled"):
+                    break
+                time.sleep(0.02)
+        self.assertEqual(job["state"], "done", job)
+        self.assertTrue((self.root / "cache" / "audiobook_files" / "Die Reise.zip").is_file())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -39,10 +39,24 @@ const snapshot = {
     voices: [{ id: "v1", label: "Voice 1", language: "de" }],
     instruction: { supported: false, required: false }, cloning: false, clones: [], designs: []
   },
-  generation_capabilities: { m1: {} }, hardware: { gpu: { available: false } },
-  models: [{ id: "m1", name: "Model", name_en: "Model", installed: true, active: true, loaded: true,
-    engine: "piper", capabilities: {}, size: 100, languages: ["de"],
-    language_labels: ["Deutsch"], language_labels_en: ["German"] }],
+  generation_capabilities: { m1: {}, "ffmpeg-win64": {} }, hardware: { gpu: { available: false } },
+  models: [
+    { id: "m1", name: "Model", name_en: "Model", installed: true, active: true, loaded: true,
+      engine: "piper", category: "tts", capabilities: { gpu: false, streaming: "sentence" }, size: 100,
+      languages: ["de"], language_labels: ["Deutsch"], language_labels_en: ["German"] },
+    { id: "ffmpeg-win64", name: "FFmpeg (Windows x64)", name_en: "FFmpeg (Windows x64)",
+      description: "FFmpeg/FFprobe für den M4B-Export von Hörbüchern; wird nur für M4B benötigt, WAV/ZIP funktioniert ohne.",
+      description_en: "FFmpeg/FFprobe for M4B audiobook export; only needed for M4B, WAV/ZIP works without.",
+      installed: true, active: false, loaded: false, engine: "ffmpeg", category: "other",
+      capabilities: { streaming: false, speed_control: false, gpu: false, voice_cloning: false,
+        instruction_control: false, voice_design: false },
+      size: 119467219, languages: [], language_labels: [], language_labels_en: [],
+      license: "GPL-3.0-or-later (Build von GyanD/codexffmpeg 9.1, FFmpeg 9.1)",
+      license_note: "FFmpeg/FFprobe aus GyanD/codexffmpeg 9.1, GPL-3.0-or-later.",
+      license_note_en: "FFmpeg/FFprobe from GyanD/codexffmpeg 9.1, GPL-3.0-or-later.",
+      source: "https://github.com/FFmpeg/FFmpeg", revision: "9.1",
+      requires: { gpu: false, notes: "Nur für M4B.", notes_en: "Only for M4B." } }
+  ],
   audiobooks: [
     { id: "a1", title: "Buch", author: "Autor", chapters: ["Kapitel 1", "", "Kapitel 2"],
       empty_chapters: [1], state: "imported", chapter: -1, segment: 0, segments: 0, error: "" }
@@ -319,6 +333,48 @@ window.addEventListener("load", async () => {
     document.querySelector("#audiobookOpenFilesBtn").click();
     await sleep(30);
     check("open files button switches to Files tab", !document.querySelector("#tab-files").hidden);
+
+    // Model Library: Other category (FFmpeg) filtering, selection and active dropdowns.
+    document.querySelector("#tabBtnModels").click();
+    await sleep(80);
+    const otherChip = document.querySelector('.chip[data-filter="other"]');
+    check("other filter chip present", !!otherChip && otherChip.textContent.trim().length > 0, otherChip && otherChip.textContent);
+    const ffmpegItem = () => document.querySelector('#modelList .model-item[data-id="ffmpeg-win64"]');
+    const m1Item = () => document.querySelector('#modelList .model-item[data-id="m1"]');
+    check("all filter lists both models", !!ffmpegItem() && !!m1Item());
+    const ffmpegSub = ffmpegItem().querySelector(".model-sub").textContent;
+    check("other model meta label", ffmpegSub.includes("Andere/Others") && !/CPU|GPU/.test(ffmpegSub), ffmpegSub);
+    otherChip.click();
+    await sleep(40);
+    check("other filter shows only ffmpeg", !!ffmpegItem() && !m1Item());
+    document.querySelector('.chip[data-filter="cpu"]').click();
+    await sleep(40);
+    check("cpu filter excludes other", !ffmpegItem() && !!m1Item());
+    document.querySelector('.chip[data-filter="gpu"]').click();
+    await sleep(40);
+    check("gpu filter excludes other", !ffmpegItem());
+    document.querySelector('.chip[data-filter="all"]').click();
+    await sleep(40);
+    ffmpegItem().click();
+    await sleep(40);
+    check("other selection hides activate", document.querySelector("#activateBtn").hidden);
+    check("other selection keeps download/verify/delete/info", document.querySelector("#downloadBtn").hidden &&
+      !document.querySelector("#verifyBtn").hidden && !document.querySelector("#deleteBtn").hidden &&
+      !document.querySelector("#modelInfoBtn").hidden,
+      JSON.stringify({ d: document.querySelector("#downloadBtn").hidden, v: document.querySelector("#verifyBtn").hidden,
+        x: document.querySelector("#deleteBtn").hidden, i: document.querySelector("#modelInfoBtn").hidden }));
+    document.querySelector("#modelInfoBtn").click();
+    await sleep(40);
+    const infoText = document.querySelector("#modelInfoBody").textContent;
+    check("other info dialog shows tool hint without CPU sentence", /M4B/.test(infoText) &&
+      !/CPU/.test(infoText) && !/sentence by sentence|Satz für Satz/.test(infoText), infoText);
+    document.querySelector("#modelInfoCloseBtn").click();
+    const activeValues = Array.from(document.querySelectorAll("#activeModelSelect option")).map((o) => o.value);
+    check("active model dropdown excludes other", activeValues.includes("m1") && !activeValues.includes("ffmpeg-win64"),
+      JSON.stringify(activeValues));
+    const audiobookValues = Array.from(document.querySelectorAll("#audiobookModelSelect option")).map((o) => o.value);
+    check("audiobook model dropdown excludes other", audiobookValues.includes("m1") && !audiobookValues.includes("ffmpeg-win64"),
+      JSON.stringify(audiobookValues));
   } catch (err) {
     results.push({ name: "harness exception", ok: false, detail: String(err && err.stack || err) });
   }

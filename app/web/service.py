@@ -164,6 +164,10 @@ def _is_cloning_model(model: dict) -> bool:
     return bool(model.get("capabilities", {}).get("voice_cloning"))
 
 
+def _is_other_model(model: dict) -> bool:
+    return model.get("category") == "other"
+
+
 class AppService:
     WARN_INTERVAL_SECONDS = 60.0
     PREPARE_ORPHAN_SECONDS = 300.0
@@ -234,7 +238,8 @@ class AppService:
             on_state_changed=self._on_task_state_changed,
         )
         self.playback = PlaybackController(
-            self.manager.models(), playback_callbacks, thermal=self.thermal,
+            [m for m in self.manager.models() if not _is_other_model(m)],
+            playback_callbacks, thermal=self.thermal,
         )
         self.audiobook_files = AudiobookFileStore()
         self.tasks = TaskController(self.manager, task_callbacks, thermal=self.thermal)
@@ -250,7 +255,10 @@ class AppService:
     # -- startup -----------------------------------------------------------------
     def _initial_active_model(self) -> str | None:
         active = self.settings.get("active_model")
-        installed = {m["id"] for m in self.manager.models() if self.manager.status(m["id"])["installed"]}
+        installed = {
+            m["id"] for m in self.manager.models()
+            if not _is_other_model(m) and self.manager.status(m["id"])["installed"]
+        }
         if active not in installed:
             active = None
             if self.settings.get("active_model") is not None:
@@ -774,6 +782,7 @@ class AppService:
                     "description": model.get("description", ""),
                     "description_en": model.get("description_en") or model.get("description", ""),
                     "engine": model["engine"],
+                    "category": model.get("category", "tts"),
                     "mode": _model_mode(model),
                     "languages": list(model.get("languages", [])),
                     "language_labels": [language_label(str(c)) for c in model.get("languages", [])],
@@ -1516,6 +1525,12 @@ class AppService:
     def activate_model(self, model_id: str) -> dict:
         if not self.manager.has(model_id):
             raise ApiError("Unbekanntes Modell.", 404)
+        if _is_other_model(self.manager.get(model_id)):
+            raise ApiError(
+                "Dieses Werkzeug kann nicht als aktives TTS-Modell geladen werden. "
+                "Es wird nur für den M4B-Export benötigt.",
+                409,
+            )
         with self._lock:
             if self.state != "idle":
                 raise ApiError("Modellwechsel ist während Wiedergabe oder Laden nicht möglich.", 409)
