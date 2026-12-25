@@ -272,10 +272,14 @@ def _prepare_app(root: Path, events_path: Path):
 
     import web.service as service_mod  # noqa: PLC0415
     import web.server as server_mod  # noqa: PLC0415
+    import core.thermal as thermal_mod  # noqa: PLC0415
     from core.hardware import GpuInfo  # noqa: PLC0415
 
     service_mod.detect_gpu = lambda: GpuInfo(False, error="GPU detection skipped (browser smoke test).")
     service_mod.create_engine = fake_create_engine
+    # The fake engine does no real compute; keep the host temperature guard below its limit.
+    thermal_mod.read_cpu_temperature = lambda: 45.0
+    thermal_mod.read_gpu_temperatures = lambda: {}
 
     service = service_mod.AppService()
     server = server_mod.create_server(service, host="127.0.0.1", port=0, server_mode=False)

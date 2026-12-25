@@ -60,6 +60,14 @@ Open **Info** in the library for languages, features, source and license. Other 
 
 > **Storage limits:** Up to 200,000 characters per text and two hours per render. Saved audio has a 4 GiB quota with 512 MiB of free disk space reserved. If a render would exceed the limits, download and remove older recordings in **Files**, or split the text into shorter sections.
 
+## Temperature guard
+
+The backend monitors the temperature of the **host PC** (where RealTTS runs) and pauses all compute work — reading, rendered WAVs, voice previews, model loading and Audiobook jobs — at the configured limit. The default is **87 °C**; it can be changed under **Settings → Temperature monitoring** (allowed range 30–110 °C, reset to 87 °C). Work resumes automatically once all monitored sensors stay at or below **limit − 20 °C** (67 °C by default) for **30 seconds**. The state and sensor values are delivered by the host to every browser client.
+
+- **Sensors:** NVIDIA GPUs via `nvidia-smi`; AMD/Intel GPUs and CPU package/core temperature via the WMI namespaces of a running LibreHardwareMonitor/OpenHardwareMonitor (`root/LibreHardwareMonitor` or `root/OpenHardwareMonitor`); CPU fallback via the ACPI thermal zone (`MSAcpi_ThermalZoneTemperature`, usually requires administrator rights and may be unavailable).
+- **Missing or stale sensor values are never treated as 0 °C.** The affected start is blocked (or a running job pauses) and the reason is shown. CPU-only engines such as Piper do not require a GPU sensor; GPU engines require a temperature reading for the involved GPU.
+- The guard is an application-level threshold, not a replacement for hardware/driver protection. It does not control fans or clocks and does not insert thermal pauses into exported audio files.
+
 ## Updating and rollback
 
 Close RealTTS and back up your data before updating. For an exact release and easy rollback, extract the new ZIP into a **new folder** and keep the previous one.

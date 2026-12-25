@@ -12,12 +12,14 @@ from pathlib import Path
 from typing import Any
 
 from .paths import SETTINGS_FILE
+from .thermal import DEFAULT_TEMPERATURE_LIMIT, validate_temperature_limit
 from .util import clamp
 
 DEFAULTS: dict[str, Any] = {
     "active_model": None,
     "volume": 0.8,
     "speed": 1.0,
+    "temperature_limit": DEFAULT_TEMPERATURE_LIMIT,
     "voice_by_model": {},
     "language_by_model": {},
     "instruct_by_model": {},
@@ -62,6 +64,11 @@ class Settings:
                 try:
                     self._data[key] = clamp(value, low, high)
                 except (TypeError, ValueError):
+                    self._data[key] = deepcopy(default)
+            elif key == "temperature_limit":
+                try:
+                    self._data[key] = validate_temperature_limit(value)
+                except ValueError:
                     self._data[key] = deepcopy(default)
             else:
                 self._data[key] = value
@@ -114,6 +121,8 @@ class Settings:
             value = clamp(value, 0.0, 1.0)
         elif key == "speed":
             value = clamp(value, 0.5, 2.0)
+        elif key == "temperature_limit":
+            value = validate_temperature_limit(value)
         self._data[key] = value
         if save:
             self.save()

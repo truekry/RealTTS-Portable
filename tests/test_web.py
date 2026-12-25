@@ -37,6 +37,7 @@ from core import playback as playback_mod  # noqa: E402
 from core import prepared_files  # noqa: E402
 from core import pronunciation  # noqa: E402
 from core import settings as settings_mod  # noqa: E402
+from core import thermal as thermal_mod  # noqa: E402
 from engines.base import AudioChunk, LoadCancelled, Voice  # noqa: E402
 from model_manager.manager import ModelManager  # noqa: E402
 from version import VERSION  # noqa: E402
@@ -66,6 +67,8 @@ def _isolated_voice_patches(root: Path) -> list:
         mock.patch.object(designs, "DESIGNS_FILE", root / "voices" / "qwen" / "designs.json"),
         mock.patch.object(pronunciation, "PRONUNCIATION_FILE", root / "voices" / "pronunciation.json"),
         mock.patch.object(settings_mod, "SETTINGS_FILE", root / "config" / "settings.json"),
+        mock.patch.object(thermal_mod, "read_cpu_temperature", return_value=45.0),
+        mock.patch.object(thermal_mod, "read_gpu_temperatures", return_value={"0": 40.0}),
         mock.patch.object(playback_mod, "LOGS_DIR", root / "logs"),
         mock.patch.object(playback_mod, "METRICS_FILE", root / "logs" / "metrics.jsonl"),
         mock.patch("core.paths.CACHE_DIR", root / "cache"),
@@ -3424,18 +3427,24 @@ class HardeningWebTests(unittest.TestCase):
         ):
             status, payload, _ = self.post("/api/settings", body)
             self.assertEqual(status, 400, (body, payload))
-            self.assertEqual(self.state()["settings"], {"volume": 0.8, "speed": 1.0})
+            self.assertEqual(
+                self.state()["settings"], {"volume": 0.8, "speed": 1.0, "temperature_limit": 87.0},
+            )
         raw = b'{"speed": NaN, "volume": 0.5}'
         status, payload, _ = _http_json(
             self.base, "POST", "/api/settings", None, token=self.token, origin=self.base,
             raw_body=raw, content_type="application/json",
         )
         self.assertEqual(status, 400, payload)
-        self.assertEqual(self.state()["settings"], {"volume": 0.8, "speed": 1.0})
+        self.assertEqual(
+            self.state()["settings"], {"volume": 0.8, "speed": 1.0, "temperature_limit": 87.0},
+        )
         status, payload, _ = self.post("/api/speak", {"text": "Hallo.", "speed": 1.5, "volume": "laut"})
         self.assertEqual(status, 400, payload)
         self.assertEqual(self.state()["state"], "idle")
-        self.assertEqual(self.state()["settings"], {"volume": 0.8, "speed": 1.0})
+        self.assertEqual(
+            self.state()["settings"], {"volume": 0.8, "speed": 1.0, "temperature_limit": 87.0},
+        )
         self.assertAlmostEqual(self.service.playback.current_speed(), 1.0)
         status, payload, _ = self.post("/api/settings", {"volume": 0.4, "speed": 1.25})
         self.assertEqual(status, 200, payload)

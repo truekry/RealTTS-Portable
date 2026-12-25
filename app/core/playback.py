@@ -20,12 +20,14 @@ from collections import deque
 from contextlib import nullcontext
 from types import MappingProxyType
 
+from engines.base import LOAD_CANCELLED_MESSAGE, LoadCancelled
 from engines.registry import create_engine
 from . import chapter_store, performance, prepared_files, pronunciation, segmentation
 from . import generation as generation_options
 from .audio import OUTPUT_RATE, ChunkProcessor
 from .paths import LOGS_DIR, METRICS_FILE, ROOT
 from .segmentation import split_text_spans
+from .thermal import ThermalCancelled
 from .util import exception_type as _exception_type, format_seconds
 
 _SILENCE_CHUNK_BYTES = 48 * 250  # 250 ms of s16le mono at 24 kHz, bounded for backpressure/cancel
@@ -120,6 +122,17 @@ def _validate_pauses(value):
 
 def _validate_generation(model: dict, value):
     return generation_options.validate_generation(model, value)
+
+
+def _model_gpu_ids(model: dict) -> tuple[str, ...]:
+    """GPUs involved when this engine runs (CPU-only engines require no GPU sensor)."""
+    engine = str((model or {}).get("engine") or "")
+    if engine == "qwen":
+        return ("0",)
+    if engine == "omnivoice":
+        backend = str(os.environ.get("REALTTS_OMNIVOICE_BACKEND", "")).strip().lower()
+        return () if backend == "cpu" else ("0",)
+    return ()
 
 
 _DICTIONARY_LOCK = threading.Lock()
@@ -448,9 +461,11 @@ class PlaybackController:
     METRICS_MAX_BYTES = 2 * 1024 * 1024
     MAX_QUEUED_COMMANDS = _MAX_QUEUED_COMMANDS
 
-    def __init__(self, models: list[dict], callbacks: PlaybackCallbacks | None = None) -> None:
+    def __init__(self, models: list[dict], callbacks: PlaybackCallbacks | None = None, *,
+                 thermal=None) -> None:
         self._models = {model["id"]: model for model in models}
         self.callbacks = callbacks or PlaybackCallbacks()
+        self._thermal = thermal
         self._commands = _CommandQueue(self.MAX_QUEUED_COMMANDS)
         self._cond = threading.Condition()
         self._cancel = threading.Event()
@@ -1010,17 +1025,29 @@ class PlaybackController:
             if announce:
                 self.callbacks.on_status("Modell entladen (Arbeitsspeicher/VRAM freigegeben).")
 
+    def _thermal_ready(self, model: dict, cancelled) -> bool:
+        """Block on the shared thermal lock; False when the wait was cancelled."""
+        if self._thermal is None:
+            return not (callable(cancelled) and cancelled())
+        try:
+            self._thermal.checkpoint(gpu_ids=_model_gpu_ids(model), cancelled=cancelled)
+            return True
+        except ThermalCancelled:
+            return False
+
     def _ensure_loaded(self, model_id: str, cancel: threading.Event | None = None) -> float:
         if self._adapter is not None and self._loaded_model_id == model_id:
             return 0.0
         if model_id not in self._models:
             raise RuntimeError(f"Unbekanntes Modell: {model_id!r}")
-        self._do_unload()
+        cancel = self._cancel if cancel is None else cancel
         model = self._models[model_id]
+        if not self._thermal_ready(model, lambda: bool(cancel is not None and cancel.is_set())):
+            raise LoadCancelled(LOAD_CANCELLED_MESSAGE)
+        self._do_unload()
         self.callbacks.on_status(f"Lade Modell „{model['name']}“ … (einmalig, bitte warten)")
         started = time.perf_counter()
         adapter = create_engine(model)
-        cancel = self._cancel if cancel is None else cancel
         try:
             adapter.load(ROOT, cancel=cancel)
         except Exception:
@@ -1380,6 +1407,15 @@ class PlaybackController:
                 if self._job_aborted(feed, job):
                     aborted = True
                     break
+                if not self._thermal_ready(model_config, lambda: self._job_aborted(feed, job)):
+                    aborted = True
+                    break
+                if not self._wait_while_paused(feed, job):
+                    aborted = True
+                    break
+                if self._job_aborted(feed, job):
+                    aborted = True
+                    break
                 last_meta = {"index": seg_index, "start": seg_start, "end": seg_end, "text": segment}
                 segment_started = time.perf_counter()
                 spoken_segment = dictionary.apply(segment)
@@ -1625,6 +1661,12 @@ class PlaybackController:
             writer = self.prepared_files.open_writer(text, filename=job.get("filename"))
             stopped = False
             for index, (segment, _seg_start, _seg_end) in enumerate(segments):
+                if aborted():
+                    stopped = True
+                    break
+                if not self._thermal_ready(model, aborted):
+                    stopped = True
+                    break
                 if aborted():
                     stopped = True
                     break

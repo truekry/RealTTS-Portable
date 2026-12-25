@@ -7,6 +7,8 @@ import threading
 
 from model_manager.manager import DownloadCancelled, DownloadError, ModelManager
 
+from .thermal import ThermalCancelled
+
 
 class TaskCallbacks:
     """Observer hooks; all are called from the task worker thread."""
@@ -22,9 +24,11 @@ class TaskCallbacks:
 
 
 class TaskController:
-    def __init__(self, manager: ModelManager, callbacks: TaskCallbacks | None = None) -> None:
+    def __init__(self, manager: ModelManager, callbacks: TaskCallbacks | None = None, *,
+                 thermal=None) -> None:
         self._manager = manager
         self.callbacks = callbacks or TaskCallbacks()
+        self._thermal = thermal
         self._lock = threading.Lock()
         self._notify_lock = threading.RLock()
         self._thread: threading.Thread | None = None
@@ -102,11 +106,23 @@ class TaskController:
             if self._kind == "download" and self._cancel is not None:
                 self._cancel.set()
 
+    def _thermal_ready(self, cancel: threading.Event) -> bool:
+        if self._thermal is None:
+            return not cancel.is_set()
+        try:
+            self._thermal.checkpoint(gpu_ids=(), cancelled=cancel.is_set)
+            return True
+        except ThermalCancelled:
+            return False
+
     def _download_worker(self, model_id: str, cancel: threading.Event) -> None:
         def progress(done: int, total: int, label: str) -> None:
             self.callbacks.on_progress(model_id, int(done), int(total), label)
 
         outcome, message = "finished", ""
+        if not self._thermal_ready(cancel):
+            self.callbacks.on_download_cancelled(model_id)
+            return
         try:
             self._manager.download(model_id, progress=progress, cancel=cancel)
         except DownloadCancelled:
@@ -128,6 +144,9 @@ class TaskController:
         return self._start("verify", model_id, self._verify_worker)
 
     def _verify_worker(self, model_id: str, cancel: threading.Event) -> None:
+        if not self._thermal_ready(cancel):
+            self.callbacks.on_verify_finished(model_id, False, ["Integritätsprüfung abgebrochen."])
+            return
         try:
             ok, messages = self._manager.verify(model_id, cancel=cancel)
         except Exception as exc:  # noqa: BLE001

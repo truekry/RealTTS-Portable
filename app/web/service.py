@@ -29,6 +29,7 @@ from core.playback import PlaybackCallbacks, PlaybackController, encode_chunk_re
 from core.prepared_files import MAX_PREPARED_TEXT_CHARS, TEXT_TOO_LONG_MESSAGE, PreparedFileIndexError
 from core.settings import Settings
 from core.tasks import TaskCallbacks, TaskController
+from core.thermal import ThermalMonitor, validate_temperature_limit
 from core.util import clamp, exception_type as _exception_type
 from engines.base import Voice
 from engines.registry import create_engine
@@ -172,6 +173,7 @@ class AppService:
         self.manager = ModelManager()
         self.settings = Settings()
         self.gpu = detect_gpu()
+        self.thermal = ThermalMonitor(limit=float(self.settings.get("temperature_limit")))
 
         self._lock = threading.RLock()
         self.state = "idle"  # idle | loading | playing
@@ -228,9 +230,11 @@ class AppService:
             on_verify_finished=self._on_verify_finished,
             on_state_changed=self._on_task_state_changed,
         )
-        self.playback = PlaybackController(self.manager.models(), playback_callbacks)
+        self.playback = PlaybackController(
+            self.manager.models(), playback_callbacks, thermal=self.thermal,
+        )
         self.audiobook_files = AudiobookFileStore()
-        self.tasks = TaskController(self.manager, task_callbacks)
+        self.tasks = TaskController(self.manager, task_callbacks, thermal=self.thermal)
         self._audiobook_jobs = AudiobookJobManager(
             try_acquire_engine=self._try_acquire_audiobook_engine,
             release_engine=self._release_audiobook_engine,
@@ -262,7 +266,10 @@ class AppService:
             self._audiobook_jobs.shutdown()
         except Exception as exc:  # noqa: BLE001
             logging.error("Hörbuchaufträge konnten beim Beenden nicht gestoppt werden (%s)", _exception_type(exc))
-        self.playback.shutdown()
+        try:
+            self.playback.shutdown()
+        finally:
+            self.thermal.shutdown()
 
     # -- active job / prepare lease (lock held) ----------------------------------------
     def _begin_job_locked(self, kind: str, **fields) -> dict:
@@ -815,9 +822,11 @@ class AppService:
                 "paused": self.paused,
                 "active_model": self.active_model_id,
                 "loaded_model": self.playback.loaded_model_id(),
+                "thermal": self.thermal.snapshot(),
                 "settings": {
                     "volume": float(self.settings.get("volume")),
                     "speed": float(self.settings.get("speed")),
+                    "temperature_limit": float(self.thermal.limit),
                 },
                 "selection": selection,
                 "active_model_info": active_info,
@@ -1318,9 +1327,15 @@ class AppService:
         accepted = self.playback.audio_finished(utterance_id, owner=owner)
         return {"ok": True, "accepted": bool(accepted)}
 
-    def set_settings(self, volume=None, speed=None) -> dict:
+    def set_settings(self, volume=None, speed=None, temperature_limit=None) -> dict:
         volume_value = None if volume is None else clamp(_as_float(volume, "Lautstärke"), 0.0, 1.0)
         speed_value = None if speed is None else clamp(_as_float(speed, "Sprechtempo"), 0.5, 2.0)
+        limit_value = None
+        if temperature_limit is not None:
+            try:
+                limit_value = validate_temperature_limit(temperature_limit)
+            except ValueError as exc:
+                raise ApiError(str(exc) or "Ungültige Temperaturgrenze.") from exc
         with self._lock:
             changed = False
             if volume_value is not None:
@@ -1332,9 +1347,18 @@ class AppService:
                     changed = True
                 self.settings.set("speed", speed_value, save=False)
                 self.playback.set_speed(speed_value)
+            if limit_value is not None:
+                if abs(float(self.settings.get("temperature_limit")) - limit_value) > 1e-9:
+                    changed = True
+                self.settings.set("temperature_limit", limit_value, save=False)
+                self.thermal.set_limit(limit_value)
             if changed:
                 self.settings.save()
-            return {"settings": {"volume": float(self.settings.get("volume")), "speed": float(self.settings.get("speed"))}}
+            return {"settings": {
+                "volume": float(self.settings.get("volume")),
+                "speed": float(self.settings.get("speed")),
+                "temperature_limit": float(self.thermal.limit),
+            }}
 
     def set_selection(self, voice_id=None, language=None, instruct=None) -> dict:
         with self._lock:

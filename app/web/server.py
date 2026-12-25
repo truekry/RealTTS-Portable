@@ -121,7 +121,9 @@ _POST_ROUTES = {
     "/api/pause": lambda s, d: s.pause_playback(),
     "/api/resume": lambda s, d: s.resume_playback(),
     "/api/stop": lambda s, d, o: s.stop_playback(d.get("request_id"), o),
-    "/api/settings": lambda s, d: s.set_settings(d.get("volume"), d.get("speed")),
+    "/api/settings": lambda s, d: s.set_settings(
+        d.get("volume"), d.get("speed"), d.get("temperature_limit")
+    ),
     "/api/selection": lambda s, d: s.set_selection(d.get("voice_id"), d.get("language"), d.get("instruct")),
     "/api/audio/finished": lambda s, d, o: s.audio_finished(str(d.get("utterance_id") or ""), owner=o),
     "/api/models/download": lambda s, d: s.start_download(
