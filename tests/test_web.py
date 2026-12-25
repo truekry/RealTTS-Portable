@@ -171,7 +171,7 @@ class WebApiTests(unittest.TestCase):
         with mock.patch("core.audiobook_export.find_ffmpeg", return_value=None):
             with self.assertRaises(ApiError) as ctx:
                 self.service._validate_export_format("m4b")
-        self.assertIn("Andere/Others", ctx.exception.message)
+        self.assertIn("„Andere“", ctx.exception.message)
         self.assertIn("WAV als ZIP-Archiv", ctx.exception.message)
 
     def test_epub_upload_checks_auth_and_removes_temporary_file(self):

@@ -60,11 +60,11 @@ class _Chapter(NamedTuple):
 
 FFMPEG_MISSING_MESSAGE = (
     "FFmpeg ist nicht installiert. Bitte zuerst in der Modellbibliothek unter "
-    "„Andere/Others“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg."
+    "„Andere“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg."
 )
 FFPROBE_MISSING_MESSAGE = (
     "FFprobe ist nicht installiert. Bitte zuerst in der Modellbibliothek unter "
-    "„Andere/Others“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg."
+    "„Andere“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg."
 )
 
 

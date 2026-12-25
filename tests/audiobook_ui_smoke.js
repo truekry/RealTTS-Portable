@@ -343,7 +343,7 @@ window.addEventListener("load", async () => {
     const m1Item = () => document.querySelector('#modelList .model-item[data-id="m1"]');
     check("all filter lists both models", !!ffmpegItem() && !!m1Item());
     const ffmpegSub = ffmpegItem().querySelector(".model-sub").textContent;
-    check("other model meta label", ffmpegSub.includes("Andere/Others") && !/CPU|GPU/.test(ffmpegSub), ffmpegSub);
+    check("other model meta label", ffmpegSub.includes("Others") && !ffmpegSub.includes("Andere") && !/CPU|GPU/.test(ffmpegSub), ffmpegSub);
     otherChip.click();
     await sleep(40);
     check("other filter shows only ffmpeg", !!ffmpegItem() && !m1Item());

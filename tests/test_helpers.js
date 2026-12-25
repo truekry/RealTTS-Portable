@@ -1067,9 +1067,10 @@ test("static UI exposes icon transport, files tab and audiobook tab without play
     "nav.models i18n missing");
   assert.ok(app.includes('"filter.cpu": "CPU"') && app.includes('"filter.gpu": "GPU"'),
     "filter.cpu/gpu i18n missing");
-  assert.ok(app.includes('"filter.other": "Others"') && app.includes('"filter.other": "Andere/Others"'),
+  assert.ok(app.includes('"filter.other": "Others"') && app.includes('"filter.other": "Andere"'),
     "filter.other i18n missing");
-  assert.ok(app.includes('"meta.other": "Andere/Others"') && app.includes("modelIsOther"), "other category UI missing");
+  assert.ok(app.includes('"meta.other": "Others"') && app.includes('"meta.other": "Andere"')
+    && app.includes("modelIsOther"), "other category UI missing");
   assert.equal(app.includes('"filter.piper"') || app.includes('"filter.cloning"'),
     false, "old piper/cloning filter keys must be removed");
 
@@ -1864,14 +1865,14 @@ test("modelMatches keeps other-category tools out of CPU/GPU filters", () => {
 });
 
 test("translateMessage translates missing FFmpeg and FFprobe hints", () => {
-  const ffmpegDe = "FFmpeg ist nicht installiert. Bitte zuerst in der Modellbibliothek unter „Andere/Others“ " +
+  const ffmpegDe = "FFmpeg ist nicht installiert. Bitte zuerst in der Modellbibliothek unter „Andere“ " +
     "FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg.";
   const ffmpegEn = "FFmpeg is not installed. Please download FFmpeg first in the Model Library under " +
-    "“Andere/Others”. WAV as ZIP archive also works without FFmpeg.";
-  const ffprobeDe = "FFprobe ist nicht installiert. Bitte zuerst in der Modellbibliothek unter „Andere/Others“ " +
+    "“Others”. WAV as ZIP archive also works without FFmpeg.";
+  const ffprobeDe = "FFprobe ist nicht installiert. Bitte zuerst in der Modellbibliothek unter „Andere“ " +
     "FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg.";
   const ffprobeEn = "FFprobe is not installed. Please download FFmpeg first in the Model Library under " +
-    "“Andere/Others”. WAV as ZIP archive also works without FFmpeg.";
+    "“Others”. WAV as ZIP archive also works without FFmpeg.";
   assert.equal(translateMessage(ffmpegDe, "en"), ffmpegEn);
   assert.equal(translateMessage(ffprobeDe, "en"), ffprobeEn);
   assert.equal(translateMessage(ffmpegDe, "de"), ffmpegDe);

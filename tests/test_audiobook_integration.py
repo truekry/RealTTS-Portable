@@ -275,7 +275,7 @@ class AudiobookHttpIntegrationTests(unittest.TestCase):
             })
             self.assertEqual(status, 400, body)
             error = json.loads(body).get("error", "")
-            self.assertIn("Andere/Others", error)
+            self.assertIn("„Andere“", error)
             self.assertIn("WAV als ZIP-Archiv", error)
             job = next(item for item in self.service.snapshot()["audiobooks"]
                        if item["id"] == imported["id"])

@@ -76,13 +76,13 @@ class FormatCheckTests(unittest.TestCase):
             with self.assertRaises(exporter.ExportError) as ctx:
                 exporter.check_format("m4b")
         self.assertIn("FFmpeg", str(ctx.exception))
-        self.assertIn("Andere/Others", str(ctx.exception))
+        self.assertIn("„Andere“", str(ctx.exception))
         with mock.patch.object(exporter, "find_ffmpeg", return_value="ffmpeg"), \
              mock.patch.object(exporter, "find_ffprobe", return_value=None):
             with self.assertRaises(exporter.ExportError) as ctx:
                 exporter.check_format("m4b")
         self.assertIn("FFprobe", str(ctx.exception))
-        self.assertIn("Andere/Others", str(ctx.exception))
+        self.assertIn("„Andere“", str(ctx.exception))
 
     def test_lookup_uses_only_managed_ffmpeg_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -287,7 +287,7 @@ class M4bExportTests(unittest.TestCase):
                     "Buch", "Autor", [("A", self.wavs[0])], "m4b", self.out_dir, None,
                 )
         self.assertIn("FFmpeg", str(ctx.exception))
-        self.assertIn("Andere/Others", str(ctx.exception))
+        self.assertIn("„Andere“", str(ctx.exception))
         self.assertIn("WAV als ZIP-Archiv funktioniert", str(ctx.exception))
         self.assertFalse(self.out_dir.exists() and any(self.out_dir.iterdir()))
 

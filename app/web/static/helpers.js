@@ -365,10 +365,10 @@
       "Piper model files are missing. Please download the model in the model manager.",
     "Piper-Modell ist nicht geladen.": "The Piper model is not loaded.",
     // Audiobook export tool (FFmpeg from Model Library > Others)
-    "FFmpeg ist nicht installiert. Bitte zuerst in der Modellbibliothek unter „Andere/Others“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg.":
-      "FFmpeg is not installed. Please download FFmpeg first in the Model Library under “Andere/Others”. WAV as ZIP archive also works without FFmpeg.",
-    "FFprobe ist nicht installiert. Bitte zuerst in der Modellbibliothek unter „Andere/Others“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg.":
-      "FFprobe is not installed. Please download FFmpeg first in the Model Library under “Andere/Others”. WAV as ZIP archive also works without FFmpeg.",
+    "FFmpeg ist nicht installiert. Bitte zuerst in der Modellbibliothek unter „Andere“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg.":
+      "FFmpeg is not installed. Please download FFmpeg first in the Model Library under “Others”. WAV as ZIP archive also works without FFmpeg.",
+    "FFprobe ist nicht installiert. Bitte zuerst in der Modellbibliothek unter „Andere“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg.":
+      "FFprobe is not installed. Please download FFmpeg first in the Model Library under “Others”. WAV as ZIP archive also works without FFmpeg.",
     "Dieses Werkzeug kann nicht als aktives TTS-Modell geladen werden. Es wird nur für den M4B-Export benötigt.":
       "This tool cannot be loaded as the active TTS model. It is only needed for M4B export.",
   };

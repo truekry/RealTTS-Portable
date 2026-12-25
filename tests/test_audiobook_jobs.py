@@ -1050,7 +1050,7 @@ class AudiobookJobsTests(unittest.TestCase):
             if str(fmt).strip().lower() == "m4b":
                 raise self.fake_export.ExportError(
                     "FFmpeg ist nicht installiert. Bitte zuerst in der Modellbibliothek unter "
-                    "„Andere/Others“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg."
+                    "„Andere“ FFmpeg herunterladen. WAV als ZIP-Archiv funktioniert auch ohne FFmpeg."
                 )
             return original(fmt)
 
@@ -1058,7 +1058,7 @@ class AudiobookJobsTests(unittest.TestCase):
             with self.assertRaises(ApiError) as ctx:
                 self.service.audiobook_start({"id": job["id"], "chapters": [0], "format": "m4b"})
             self.assertEqual(ctx.exception.status, 400)
-            self.assertIn("Andere/Others", ctx.exception.message)
+            self.assertIn("„Andere“", ctx.exception.message)
             self.assertIn("WAV als ZIP-Archiv", ctx.exception.message)
             self.assertEqual(self.fake_export.state["calls"], [])
             started = self.service.audiobook_start({"id": job["id"], "chapters": [0], "format": "zip"})
