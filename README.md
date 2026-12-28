@@ -78,8 +78,8 @@ Close RealTTS and back up your data before updating. For an exact release and ea
 
 | Installed version | How to update |
 | --- | --- |
-| **1.5** | With the app closed, back up `cache/audiobooks/`. Extract the contents of [RealTTS-Portable-1.5-to-1.5.1-update.zip](https://github.com/truekry/RealTTS-Portable/releases/download/v1.5.1/RealTTS-Portable-1.5-to-1.5.1-update.zip) directly into the existing 1.5 folder next to `Start.bat` and allow file replacement. |
-| **1.3.1, 1.4, 1.4.1 or 1.4.2** | Run **`Update.bat`** for the latest commit on `main`. It shows download progress, checks integrity and rolls back failed updates. It preserves user data and the embedded Python runtime. |
+| **1.3.1 to 1.5** | With the app closed, run **`Update.bat`** for the latest commit on `main`. It shows download progress, checks integrity and rolls back failed updates. It preserves user data, saved audiobook jobs and the embedded Python runtime. |
+| **1.5 with the update ZIP** | Back up `cache/audiobooks/`. For an offline update or this exact release, extract the contents of [RealTTS-Portable-1.5-to-1.5.1-update.zip](https://github.com/truekry/RealTTS-Portable/releases/download/v1.5.1/RealTTS-Portable-1.5-to-1.5.1-update.zip) directly into the existing 1.5 folder next to `Start.bat` and allow file replacement. |
 | **1.2 or 1.3** | **Use a fresh ZIP.** The old updater could fall back to an unverified TLS connection. |
 
 For a fresh installation, copy the following from the closed app. To roll back to the previous folder, back up or remove `cache/audiobooks/` first, because starting the old 1.5 would delete it. Keep the new `config/models.json` with its corresponding program version.
