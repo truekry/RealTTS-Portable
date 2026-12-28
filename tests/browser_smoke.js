@@ -1356,30 +1356,33 @@ async function main() {
           readLabel: btnText('tabBtnRead'),
           modelsLabel: btnText('tabBtnModels'),
           modelsPanel: !!document.getElementById('tab-models'),
+          audiobookPanel: !!document.getElementById('tab-audiobook'),
         };
       })()`);
       expect(!readCheck.sidebar && !readCheck.modelList && !readCheck.modelSearch && !readCheck.librarySummary,
         "Read tab still contains model library: " + JSON.stringify(readCheck));
-      expect(readCheck.activeSelect && readCheck.modelsPanel, "activeModelSelect/#tab-models missing");
+      expect(readCheck.activeSelect && readCheck.modelsPanel && readCheck.audiobookPanel,
+        "activeModelSelect/#tab-models/#tab-audiobook missing");
       expectEqual(readCheck.tabOrder,
-        ["tabBtnRead", "tabBtnModels", "tabBtnVoices", "tabBtnPronunciation", "tabBtnFiles", "tabBtnSettings"],
-        "six main tabs order");
+        ["tabBtnRead", "tabBtnAudiobook", "tabBtnModels", "tabBtnVoices", "tabBtnPronunciation", "tabBtnFiles", "tabBtnSettings"],
+        "seven main tabs order");
       expectEqual(readCheck.tabLabels, {
         tabBtnRead: "Read",
+        tabBtnAudiobook: "Audiobook",
         tabBtnModels: "Model Library",
         tabBtnVoices: "Clone & Design",
         tabBtnPronunciation: "Pronunciation Dictionary",
         tabBtnFiles: "Files",
         tabBtnSettings: "Settings",
-      }, "six main tab labels");
+      }, "seven main tab labels");
       expect(readCheck.readLabel === "Read" && readCheck.modelsLabel === "Model Library",
         "tab labels wrong: " + JSON.stringify({ read: readCheck.readLabel, models: readCheck.modelsLabel }));
 
       await clickSelector("#tabBtnModels", { requireEnabled: false });
       await sleep(160);
       const chips = await evalPage(`Array.from(document.querySelectorAll('#tab-models .chip')).map((c) => ({ filter: c.dataset.filter || '', text: (c.textContent || '').replace(/\\s+/g, ' ').trim() }))`);
-      expectEqual(chips.map((c) => c.filter), ["all", "installed", "cpu", "gpu"], "filter chips");
-      expectEqual(chips.map((c) => c.text), ["All", "Installed", "CPU", "GPU"], "filter labels");
+      expectEqual(chips.map((c) => c.filter), ["all", "installed", "cpu", "gpu", "other"], "filter chips");
+      expectEqual(chips.map((c) => c.text), ["All", "Installed", "CPU", "GPU", "Others"], "filter labels");
       const itemIds = async () => await evalPage(`Array.from(document.querySelectorAll('#modelList .model-item')).map((el) => el.dataset.id || '')`);
       const waitIds = async (label, check, timeout = 5000) => await pollUntil(async () => ({
         ids: await itemIds(),
@@ -2939,7 +2942,7 @@ async function main() {
           prepare: text('prepareBtn'), pauseSummary: text('pauseSummary'),
           advancedTitle: (() => { const h = document.querySelector('#advancedPanel h3'); return h ? (h.textContent || '').replace(/\\s+/g, ' ').trim() : ''; })(),
           advancedHidden: !!document.getElementById('advancedPanel')?.hidden,
-          readTab: text('tabBtnRead'), modelsTab: text('tabBtnModels'),
+          readTab: text('tabBtnRead'), audiobookTab: text('tabBtnAudiobook'), modelsTab: text('tabBtnModels'),
           filters: Array.from(document.querySelectorAll('#tab-models .chip')).map((c) => (c.textContent || '').replace(/\\s+/g, ' ').trim()),
           sentence: label('pauseSentence'), line: label('pauseLine'), paragraph: label('pauseParagraph'),
           modeSwitches: document.querySelectorAll('#modeToggle, [role="switch"]').length,
@@ -2957,8 +2960,9 @@ async function main() {
       expect(/Erweiterte Stimm-Einstellungen/.test(labels.advancedTitle), "German advanced settings title missing: " + JSON.stringify(labels.advancedTitle));
       expect(labels.advancedHidden === true, "advancedPanel must stay hidden for fake CPU model: " + JSON.stringify(labels.advancedHidden));
       expect(labels.readTab === "Vorlesen", "German Read tab label missing: " + JSON.stringify(labels.readTab));
+      expect(labels.audiobookTab === "Hörbuch", "German Audiobook tab label missing: " + JSON.stringify(labels.audiobookTab));
       expect(labels.modelsTab === "Modellbibliothek", "German Model Library tab label missing: " + JSON.stringify(labels.modelsTab));
-      expectEqual(labels.filters, ["Alle", "Installiert", "CPU", "GPU"], "German model filter labels");
+      expectEqual(labels.filters, ["Alle", "Installiert", "CPU", "GPU", "Andere"], "German model filter labels");
 
       await clickSelector("#tabBtnRead", { requireEnabled: false });
       await sleep(150);

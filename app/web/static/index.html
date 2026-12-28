@@ -241,9 +241,11 @@
                       <button id="audiobookPauseBtn" class="btn" type="button" data-i18n="audiobook.pause">Pause</button>
                       <button id="audiobookResumeBtn" class="btn" type="button" data-i18n="audiobook.resume">Resume</button>
                       <button id="audiobookRetryBtn" class="btn" type="button" data-i18n="audiobook.retry">Retry</button>
+                      <button id="audiobookStopBtn" class="btn" type="button" data-i18n="audiobook.stop" data-i18n-title="audiobook.stopHint">Stop</button>
                       <button id="audiobookCancelBtn" class="btn ghost danger" type="button" data-i18n="audiobook.cancel">Cancel</button>
                     </div>
                   </div>
+                  <p id="audiobookStopHint" class="small muted" data-i18n="audiobook.stopHint" hidden>Stop finishes the current chunk first. The job can be resumed even after a restart.</p>
 
                   <div id="audiobookStatus" class="audiobook-status" role="status" aria-live="polite">
                     <span id="audiobookStatusState" class="badge"></span>

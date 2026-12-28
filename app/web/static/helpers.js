@@ -989,13 +989,15 @@
   function audiobookActions(job) {
     const state = String((job && job.state) || "imported");
     const active = ["queued", "generating", "paused", "exporting"].includes(state);
+    const unfinished = active || ["imported", "stopping", "stopped", "error"].includes(state);
     return {
       editable: state === "imported",
       start: state === "imported",
       pause: ["queued", "generating", "exporting"].includes(state),
-      resume: state === "paused",
-      cancel: active || state === "error",
-      retry: state === "error" || state === "cancelled",
+      stop: active,
+      resume: state === "paused" || state === "stopped",
+      cancel: unfinished,
+      retry: state === "error",
     };
   }
 

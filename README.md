@@ -20,12 +20,12 @@
 
 ![RealTTS Portable reading a short story with OmniVoice and highlighting the current sentence](docs/screenshots/read.png)
 
-**Version 1.4.3** focuses on reliable playback, long renders and protecting saved audio. The planned feature set is complete. Future updates will focus on significant bugs and features requested by users.
+**Version 1.5.1** makes audiobook jobs resumable after a restart and adds a new Stop button that finishes the current segment. Updates keep existing jobs and finished files.
 
 ## Quick start
 
-1. Download **`RealTTS-Portable-1.4.3-win64.zip`** from [Releases](https://github.com/truekry/RealTTS-Portable/releases/latest). Choose the Windows asset: GitHub's automatic source archives omit the embedded Python runtime.
-2. Extract the ZIP to a writable folder and double-click **`Start.bat`**. Keep the console open. Your browser opens at `http://127.0.0.1:8765/` by default.
+1. Download **[RealTTS-Portable-1.5.1-win64.zip](https://github.com/truekry/RealTTS-Portable/releases/download/v1.5.1/RealTTS-Portable-1.5.1-win64.zip)** and extract it to a writable folder.
+2. Double-click **`Start.bat`** in that folder. Keep the console open. Your browser opens at `http://127.0.0.1:8765/` by default.
 3. Open **Model Library**, choose a model, click **Download**, then **Load as active**. On later launches, pick an installed model from **Active model** in **Read**.
 4. Paste text or drop a text file into the editor. Press **Ctrl + Enter** to listen, or choose **Render** to save a WAV in **Files**.
 
@@ -60,16 +60,29 @@ Open **Info** in the library for languages, features, source and license. Other 
 
 > **Storage limits:** Up to 200,000 characters per text and two hours per render. Saved audio has a 4 GiB quota with 512 MiB of free disk space reserved. If a render would exceed the limits, download and remove older recordings in **Files**, or split the text into shorter sections.
 
+## Audiobooks
+
+Import an EPUB, choose chapters, voice and output format (ZIP or M4B), then start the job. Rendering runs in the background, one job at a time.
+
+| Action | What happens |
+| --- | --- |
+| **Pause** | Pauses a queued or running job. Resume it later from the same job. |
+| **Stop** | Stops after the current segment. Resume later, even after a restart; jobs never resume automatically. |
+| **Cancel** | Deletes the job and its intermediate files after confirmation. |
+
 ## Updating and rollback
 
 Close RealTTS and back up your data before updating. For an exact release and easy rollback, extract the new ZIP into a **new folder** and keep the previous one.
 
+> **Warning:** Starting the old 1.5 version deletes the audiobook job cache (`cache/audiobooks/`). Do not launch 1.5 again before updating.
+
 | Installed version | How to update |
 | --- | --- |
+| **1.5** | With the app closed, back up `cache/audiobooks/`. Extract the contents of [RealTTS-Portable-1.5-to-1.5.1-update.zip](https://github.com/truekry/RealTTS-Portable/releases/download/v1.5.1/RealTTS-Portable-1.5-to-1.5.1-update.zip) directly into the existing 1.5 folder next to `Start.bat` and allow file replacement. |
 | **1.3.1, 1.4, 1.4.1 or 1.4.2** | Run **`Update.bat`** for the latest commit on `main`. It shows download progress, checks integrity and rolls back failed updates. It preserves user data and the embedded Python runtime. |
 | **1.2 or 1.3** | **Use a fresh ZIP.** The old updater could fall back to an unverified TLS connection. |
 
-For a fresh installation, copy the following from the closed app. To roll back, reopen the previous folder. Keep the new `config/models.json` with its corresponding program version.
+For a fresh installation, copy the following from the closed app. To roll back to the previous folder, back up or remove `cache/audiobooks/` first, because starting the old 1.5 would delete it. Keep the new `config/models.json` with its corresponding program version.
 
 | Keep | Contains |
 | --- | --- |
@@ -77,6 +90,8 @@ For a fresh installation, copy the following from the closed app. To roll back, 
 | `voices/` | Reference audio, voice profiles and pronunciation dictionary |
 | `models/` | Downloaded model weights and resumable partial downloads |
 | **`cache/prepared_files/`** | **Saved recordings. Copy this whole folder, including `index.json` and the WAVs.** |
+| **`cache/audiobooks/`** | **Audiobook jobs. Keep this folder when updating to 1.5.1.** |
+| `cache/audiobook_files/` | Finished audiobook files (`index.json` and ZIP/M4B outputs), kept separately from saved recordings. |
 
 If `index.json` goes missing, RealTTS leaves the WAVs in place and blocks new saves. Restore the matching index from backup, or move the recordings to a safe folder before rendering again.
 

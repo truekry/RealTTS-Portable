@@ -29,7 +29,7 @@ window.__calls = [];
 window.__errors = [];
 window.addEventListener("error", (e) => window.__errors.push(String(e.message || e.error)));
 const snapshot = {
-  version: "1.5", boot_id: "b1", state_version: 1, state: "idle", can_stop: false, paused: false,
+  version: "1.5.1", boot_id: "b1", state_version: 1, state: "idle", can_stop: false, paused: false,
   active_model: "m1", loaded_model: "m1",
   settings: { volume: 0.8, speed: 1.0, temperature_limit: 87, thermal_monitoring: true },
   selection: { language: "de", voice_id: "v1", instruct: "" },
@@ -104,7 +104,8 @@ window.fetch = async (url, options = {}) => {
     return json({ ok: true, settings: snapshot.settings });
   }
   if (url === "/api/audiobook/import") {
-    const job = { id: "a2", title: "Neu", author: "", chapters: ["K1"], empty_chapters: [],
+    window.__jobSeq = (window.__jobSeq || 1) + 1;
+    const job = { id: "a" + window.__jobSeq, title: "Neu", author: "", chapters: ["K1"], empty_chapters: [],
       state: "imported", chapter: -1, segment: 0, segments: 0, error: "" };
     snapshot.audiobooks.push(job);
     return json({ ok: true, ...job });
@@ -116,11 +117,16 @@ window.fetch = async (url, options = {}) => {
   }
   if (url === "/api/audiobook/action") {
     const job = snapshot.audiobooks.find((j) => j.id === body.id);
+    if (body.action === "cancel") {
+      snapshot.audiobooks = snapshot.audiobooks.filter((j) => j.id !== body.id);
+      return json({ ok: true, id: body.id, state: "cancelled" });
+    }
     if (job) {
       if (body.action === "pause") job.state = "paused";
-      else if (body.action === "resume") job.state = "generating";
+      else if (body.action === "stop") {
+        if (["queued", "generating", "paused", "exporting"].includes(job.state)) job.state = "stopping";
+      } else if (body.action === "resume") job.state = "generating";
       else if (body.action === "retry") job.state = "generating";
-      else if (body.action === "cancel") job.state = "cancelled";
     }
     return json({ ok: true, ...(job || { id: body.id, state: "cancelled" }) });
   }
@@ -181,6 +187,8 @@ window.addEventListener("load", async () => {
         JSON.stringify({ scrollHeight: chaptersNode.scrollHeight, clientHeight: chaptersNode.clientHeight }));
       for (const extra of extras) extra.remove();
     }
+    check("stop button and hint hidden for imported job",
+      document.querySelector("#audiobookStopBtn").hidden && document.querySelector("#audiobookStopHint").hidden);
     // select none -> start error
     document.querySelector("#audiobookSelectNoneBtn").click();
     document.querySelector("#audiobookStartBtn").click();
@@ -200,12 +208,53 @@ window.addEventListener("load", async () => {
     check("status shows chapter/segment", document.querySelector("#audiobookStatusChapterPos").textContent.includes("1/3") && document.querySelector("#audiobookStatusSegment").textContent.includes("1/4"), document.querySelector("#audiobookStatus").textContent);
     check("status shows progress", document.querySelector("#audiobookStatusProgress").textContent.includes("%"), document.querySelector("#audiobookStatusProgress").textContent);
     check("pause visible", !document.querySelector("#audiobookPauseBtn").hidden && document.querySelector("#audiobookStartBtn").hidden);
-    // pause/resume actions
+    // stop button position, label and explanation
+    const actionButtons = Array.from(document.querySelectorAll(".audiobook-actions button"));
+    const pauseIndex = actionButtons.indexOf(document.querySelector("#audiobookPauseBtn"));
+    const stopIndex = actionButtons.indexOf(document.querySelector("#audiobookStopBtn"));
+    const cancelIndex = actionButtons.indexOf(document.querySelector("#audiobookCancelBtn"));
+    check("stop button between pause and cancel", pauseIndex >= 0 && stopIndex > pauseIndex && stopIndex < cancelIndex,
+      JSON.stringify({ pauseIndex, stopIndex, cancelIndex }));
+    check("stop button label and hint", document.querySelector("#audiobookStopBtn").textContent === "Stop" &&
+      !document.querySelector("#audiobookStopHint").hidden &&
+      /current chunk/i.test(document.querySelector("#audiobookStopHint").textContent) &&
+      /restart/i.test(document.querySelector("#audiobookStopHint").textContent),
+      document.querySelector("#audiobookStopHint").textContent);
+    check("stop visible while generating", !document.querySelector("#audiobookStopBtn").hidden && !document.querySelector("#audiobookCancelBtn").hidden);
+    // pause/stop/resume actions
     document.querySelector("#audiobookPauseBtn").click();
     await sleep(80);
     const pauseCall = window.__calls.filter((c) => c.url === "/api/audiobook/action").pop();
-    check("pause action payload", pauseCall && pauseCall.body.action === "pause" && pauseCall.body.id === "a1" && pauseCall.body.keep === true, pauseCall && JSON.stringify(pauseCall.body));
-    check("resume visible after pause", !document.querySelector("#audiobookResumeBtn").hidden);
+    check("pause action payload", pauseCall && pauseCall.body.action === "pause" && pauseCall.body.id === "a1" && !("keep" in pauseCall.body), pauseCall && JSON.stringify(pauseCall.body));
+    check("resume visible after pause", !document.querySelector("#audiobookResumeBtn").hidden && !document.querySelector("#audiobookStopBtn").hidden);
+    document.querySelector("#audiobookStopBtn").click();
+    await sleep(80);
+    const stopCall = window.__calls.filter((c) => c.url === "/api/audiobook/action").pop();
+    check("stop action payload", stopCall && stopCall.body.action === "stop" && stopCall.body.id === "a1" && !("keep" in stopCall.body), stopCall && JSON.stringify(stopCall.body));
+    const stoppingLabel = document.querySelector("#audiobookStatusState").textContent;
+    check("stopping state hides stop and resume", /Stopping|Wird gestoppt/.test(stoppingLabel) &&
+      document.querySelector("#audiobookStopBtn").hidden && document.querySelector("#audiobookStopHint").hidden &&
+      document.querySelector("#audiobookResumeBtn").hidden &&
+      document.querySelector("#audiobookPauseBtn").hidden && !document.querySelector("#audiobookCancelBtn").hidden,
+      JSON.stringify({ label: stoppingLabel, stop: document.querySelector("#audiobookStopBtn").hidden,
+        hint: document.querySelector("#audiobookStopHint").hidden,
+        resume: document.querySelector("#audiobookResumeBtn").hidden, cancel: document.querySelector("#audiobookCancelBtn").hidden }));
+    window.__snapshot.audiobooks[0].state = "stopped";
+    await sleep(1700);
+    const stoppedLabel = document.querySelector("#audiobookStatusState").textContent;
+    check("stopped state offers resume and keeps progress", /Stopped|Gestoppt/.test(stoppedLabel) &&
+      !document.querySelector("#audiobookResumeBtn").hidden && document.querySelector("#audiobookStopBtn").hidden &&
+      document.querySelector("#audiobookStopHint").hidden &&
+      !document.querySelector("#audiobookCancelBtn").hidden && document.querySelector("#audiobookStatusProgress").textContent.includes("%"),
+      JSON.stringify({ label: stoppedLabel, progress: document.querySelector("#audiobookStatusProgress").textContent,
+        resume: document.querySelector("#audiobookResumeBtn").hidden, hint: document.querySelector("#audiobookStopHint").hidden }));
+    document.querySelector("#audiobookResumeBtn").click();
+    await sleep(80);
+    const resumeCall = window.__calls.filter((c) => c.url === "/api/audiobook/action").pop();
+    check("resume from stopped payload", resumeCall && resumeCall.body.action === "resume" && resumeCall.body.id === "a1" && !("keep" in resumeCall.body),
+      resumeCall && JSON.stringify(resumeCall.body));
+    check("pause and stop visible after resume", !document.querySelector("#audiobookPauseBtn").hidden && !document.querySelector("#audiobookStopBtn").hidden &&
+      document.querySelector("#audiobookResumeBtn").hidden);
     // thermal pause state
     window.__snapshot.thermal = { cpu: 88, gpus: { "0": 80, "1": 71 }, state: "paused", reason: "Temperaturgrenze erreicht", limit: 87 };
     window.__snapshot.audiobooks[0].state = "paused";
@@ -305,31 +354,91 @@ window.addEventListener("load", async () => {
     check("import X-Filename encoded", imp && imp.headers["X-Filename"] === encodeURIComponent("Mein Buch ü.epub"), imp && imp.headers["X-Filename"]);
     check("import token header", imp && imp.headers["X-App-Token"] === "tok", imp && imp.headers["X-App-Token"]);
     check("imported job selected", document.querySelectorAll("#audiobookList .audiobook-item").length === 2 && document.querySelector("#audiobookTitle").textContent === "Neu", document.querySelector("#audiobookTitle").textContent);
-    // cancel keep=true then keep=false
-    window.__snapshot.audiobooks[0].state = "generating";
-    await sleep(1700);
-    document.querySelector("#audiobookList .audiobook-item").click();
-    await sleep(30);
+    // cancel deletes the job and its data permanently after one clear confirmation
     const realConfirm = window.confirm;
-    window.confirm = () => true;
-    document.querySelector("#audiobookCancelBtn").click();
-    await sleep(100);
-    const cancel1 = window.__calls.filter((c) => c.url === "/api/audiobook/action").pop();
-    check("cancel keep true", cancel1 && cancel1.body.action === "cancel" && cancel1.body.keep === true, cancel1 && JSON.stringify(cancel1.body));
-    window.__snapshot.audiobooks[0].state = "generating";
-    await sleep(1700);
-    document.querySelector("#audiobookList .audiobook-item").click();
-    await sleep(30);
     let asks = 0;
-    window.confirm = () => { asks += 1; return asks === 2; };
+    let confirmText = "";
+    window.confirm = (message) => { asks += 1; confirmText = String(message || ""); return true; };
+    const actionsBeforeCancel = window.__calls.filter((c) => c.url === "/api/audiobook/action").length;
     document.querySelector("#audiobookCancelBtn").click();
     await sleep(100);
-    const cancel2 = window.__calls.filter((c) => c.url === "/api/audiobook/action").pop();
-    check("cancel keep false after two confirms", cancel2 && cancel2.body.action === "cancel" && cancel2.body.keep === false && asks === 2, cancel2 && JSON.stringify({ b: cancel2.body, asks }));
+    const cancelCalls = window.__calls.filter((c) => c.url === "/api/audiobook/action").slice(actionsBeforeCancel);
+    const cancelCall = cancelCalls[cancelCalls.length - 1];
+    check("cancel sends one action without keep", asks === 1 && cancelCalls.length === 1 && cancelCall &&
+      cancelCall.body.action === "cancel" && cancelCall.body.id === "a2" && !("keep" in cancelCall.body),
+      cancelCall && JSON.stringify({ body: cancelCall.body, asks, count: cancelCalls.length }));
+    check("cancel confirmation names permanent data loss", /permanently delete|dauerhaft l/i.test(confirmText) &&
+      /intermediate data|Zwischendaten/i.test(confirmText) && confirmText.includes("Neu"), confirmText);
+    check("deleted job removed from list and next job selected", window.__snapshot.audiobooks.length === 1 &&
+      document.querySelectorAll("#audiobookList .audiobook-item").length === 1 &&
+      document.querySelector("#audiobookTitle").textContent === "Buch",
+      document.querySelector("#audiobookTitle").textContent);
+    check("actions follow loaded job after deletion", !document.querySelector("#audiobookResumeBtn").hidden &&
+      !document.querySelector("#audiobookStopBtn").hidden && !document.querySelector("#audiobookCancelBtn").hidden &&
+      document.querySelector("#audiobookStartBtn").hidden,
+      JSON.stringify({ resume: document.querySelector("#audiobookResumeBtn").hidden,
+        stop: document.querySelector("#audiobookStopBtn").hidden, cancel: document.querySelector("#audiobookCancelBtn").hidden }));
+    asks = 0;
+    window.confirm = () => { asks += 1; return false; };
+    const actionsBeforeRefuse = window.__calls.filter((c) => c.url === "/api/audiobook/action").length;
+    document.querySelector("#audiobookCancelBtn").click();
+    await sleep(50);
+    check("cancel does nothing when confirmation is declined", asks === 1 &&
+      window.__calls.filter((c) => c.url === "/api/audiobook/action").length === actionsBeforeRefuse &&
+      window.__snapshot.audiobooks.length === 1,
+      JSON.stringify({ asks, remaining: window.__snapshot.audiobooks.length }));
     window.confirm = realConfirm;
     window.__snapshot.audiobooks[0].state = "done";
     await sleep(1700);
     check("done state shows files note", !document.querySelector("#audiobookFilesNote").hidden && document.querySelector("#audiobookFilesText").textContent.length > 0, document.querySelector("#audiobookFilesNote").textContent);
+    check("done state hides stop hint", document.querySelector("#audiobookStopHint").hidden && document.querySelector("#audiobookStopBtn").hidden);
+    // Newly loaded job: list and actions update; cancelled jobs cannot be retried and vanish.
+    window.__snapshot.audiobooks.push({ id: "a3", title: "Geladen", author: "", chapters: ["K"], empty_chapters: [],
+      state: "imported", chapter: -1, segment: 0, segments: 0, error: "" });
+    await sleep(1700);
+    check("newly loaded job appears in list", document.querySelectorAll("#audiobookList .audiobook-item").length === 2);
+    document.querySelectorAll("#audiobookList .audiobook-item")[1].click();
+    await sleep(30);
+    check("newly loaded job actions", document.querySelector("#audiobookTitle").textContent === "Geladen" &&
+      !document.querySelector("#audiobookStartBtn").hidden && !document.querySelector("#audiobookStartBtn").disabled &&
+      !document.querySelector("#audiobookCancelBtn").hidden && document.querySelector("#audiobookStopBtn").hidden &&
+      document.querySelector("#audiobookPauseBtn").hidden && document.querySelector("#audiobookResumeBtn").hidden &&
+      document.querySelector("#audiobookRetryBtn").hidden,
+      JSON.stringify({ start: document.querySelector("#audiobookStartBtn").hidden,
+        cancel: document.querySelector("#audiobookCancelBtn").hidden, stop: document.querySelector("#audiobookStopBtn").hidden }));
+    window.__snapshot.audiobooks[1].state = "cancelled";
+    await sleep(1700);
+    const cancelledLabel = document.querySelector("#audiobookStatusState").textContent;
+    check("cancelled job offers no retry", /Cancelled|Abgebrochen/.test(cancelledLabel) &&
+      document.querySelector("#audiobookRetryBtn").hidden && document.querySelector("#audiobookStartBtn").hidden &&
+      document.querySelector("#audiobookCancelBtn").hidden && document.querySelector("#audiobookResumeBtn").hidden,
+      JSON.stringify({ label: cancelledLabel, retry: document.querySelector("#audiobookRetryBtn").hidden }));
+    window.__snapshot.audiobooks.splice(1, 1);
+    await sleep(1700);
+    check("deleted job disappears and selection falls back", document.querySelectorAll("#audiobookList .audiobook-item").length === 1 &&
+      document.querySelector("#audiobookTitle").textContent === "Buch" && !document.querySelector("#audiobookFilesNote").hidden,
+      document.querySelector("#audiobookTitle").textContent);
+    // Restored started job keeps server-side chapter selection and format after browser restart.
+    window.__snapshot.audiobooks.push({ id: "a4", title: "Restored", author: "", chapters: ["Eins", "Zwei", "Drei"],
+      empty_chapters: [], selected_chapters: [0, 2], format: "m4b",
+      state: "stopped", chapter: 0, segment: 1, segments: 3, error: "" });
+    await sleep(1700);
+    document.querySelectorAll("#audiobookList .audiobook-item")[1].click();
+    await sleep(30);
+    const restoredBoxes = Array.from(document.querySelectorAll("#audiobookChapters input"));
+    check("restored job shows stored chapter selection and format", restoredBoxes.length === 3 &&
+      restoredBoxes[0].checked && !restoredBoxes[1].checked && restoredBoxes[2].checked &&
+      restoredBoxes.every((box) => box.disabled) &&
+      document.querySelector("#audiobookFormat").value === "m4b" && document.querySelector("#audiobookFormat").disabled &&
+      document.querySelector("#audiobookStopHint").hidden,
+      JSON.stringify({ checked: restoredBoxes.map((box) => box.checked), disabled: restoredBoxes.map((box) => box.disabled),
+        format: document.querySelector("#audiobookFormat").value, formatDisabled: document.querySelector("#audiobookFormat").disabled,
+        hint: document.querySelector("#audiobookStopHint").hidden }));
+    document.querySelectorAll("#audiobookList .audiobook-item")[0].click();
+    await sleep(30);
+    check("finished job selected before open files", document.querySelector("#audiobookTitle").textContent === "Buch" &&
+      !document.querySelector("#audiobookFilesNote").hidden && !document.querySelector("#audiobookOpenFilesBtn").hidden,
+      document.querySelector("#audiobookTitle").textContent);
     document.querySelector("#audiobookOpenFilesBtn").click();
     await sleep(30);
     check("open files button switches to Files tab", !document.querySelector("#tab-files").hidden);
@@ -413,7 +522,7 @@ server.listen(0, "127.0.0.1", () => {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "realtts-audiobook-ui-"));
   const child = spawn(CHROME, [
     "--headless=new", "--disable-gpu", "--no-sandbox", "--mute-audio",
-    "--user-data-dir=" + profile, "--virtual-time-budget=12000",
+    "--user-data-dir=" + profile, "--virtual-time-budget=30000",
     "--dump-dom", `http://127.0.0.1:${port}/`
   ], { stdio: ["ignore", "pipe", "pipe"] });
   let out = "", errOut = "";

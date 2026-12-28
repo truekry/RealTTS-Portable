@@ -1639,14 +1639,16 @@ test("audiobook progress uses 0-based chapter index and completed segment count,
 
 test("audiobook actions reflect job state and empty chapters are excluded from selection", () => {
   const states = {
-    imported: { start: true, editable: true, pause: false, resume: false, cancel: false, retry: false },
-    queued: { start: false, editable: false, pause: true, resume: false, cancel: true, retry: false },
-    generating: { start: false, editable: false, pause: true, resume: false, cancel: true, retry: false },
-    paused: { start: false, editable: false, pause: false, resume: true, cancel: true, retry: false },
-    exporting: { start: false, editable: false, pause: true, resume: false, cancel: true, retry: false },
-    error: { start: false, editable: false, pause: false, resume: false, cancel: true, retry: true },
-    cancelled: { start: false, editable: false, pause: false, resume: false, cancel: false, retry: true },
-    done: { start: false, editable: false, pause: false, resume: false, cancel: false, retry: false },
+    imported: { start: true, editable: true, pause: false, stop: false, resume: false, cancel: true, retry: false },
+    queued: { start: false, editable: false, pause: true, stop: true, resume: false, cancel: true, retry: false },
+    generating: { start: false, editable: false, pause: true, stop: true, resume: false, cancel: true, retry: false },
+    paused: { start: false, editable: false, pause: false, stop: true, resume: true, cancel: true, retry: false },
+    exporting: { start: false, editable: false, pause: true, stop: true, resume: false, cancel: true, retry: false },
+    stopping: { start: false, editable: false, pause: false, stop: false, resume: false, cancel: true, retry: false },
+    stopped: { start: false, editable: false, pause: false, stop: false, resume: true, cancel: true, retry: false },
+    error: { start: false, editable: false, pause: false, stop: false, resume: false, cancel: true, retry: true },
+    cancelled: { start: false, editable: false, pause: false, stop: false, resume: false, cancel: false, retry: false },
+    done: { start: false, editable: false, pause: false, stop: false, resume: false, cancel: false, retry: false },
   };
   for (const [state, expected] of Object.entries(states)) {
     assert.deepEqual(audiobookActions({ state }), { ...expected, editable: expected.editable });
@@ -1707,8 +1709,8 @@ test("static UI wires Audiobook tab, host thermal status, temperature limit and 
   assert.ok(html.includes('id="tab-audiobook"'));
   for (const id of [
     "audiobookDropZone", "audiobookChooseBtn", "audiobookFileInput", "audiobookList",
-    "audiobookDetail", "audiobookStartBtn", "audiobookPauseBtn", "audiobookResumeBtn",
-    "audiobookRetryBtn", "audiobookCancelBtn", "audiobookStatusState", "audiobookStatusTitle",
+    "audiobookDetail", "audiobookStartBtn", "audiobookPauseBtn", "audiobookStopBtn", "audiobookStopHint",
+    "audiobookResumeBtn", "audiobookRetryBtn", "audiobookCancelBtn", "audiobookStatusState", "audiobookStatusTitle",
     "audiobookStatusChapter", "audiobookStatusChapterPos", "audiobookStatusSegment",
     "audiobookStatusTemps", "audiobookStatusPause", "audiobookStatusProgress",
     "audiobookProgressBar", "audiobookError", "audiobookChapters", "audiobookSelectAllBtn",
@@ -1742,9 +1744,32 @@ test("static UI wires Audiobook tab, host thermal status, temperature limit and 
   assert.ok(!app.slice(app.indexOf('async function apiImportAudiobook'), app.indexOf('async function importAudiobooks')).includes("JSON.stringify"));
   assert.ok(app.includes('"/api/audiobook/start"'));
   assert.ok(app.includes('"/api/audiobook/action"'));
-  assert.ok(app.includes('{ id: String(job.id), action: name, keep }'));
-  assert.ok(app.includes("askAudiobookCancelKeep"));
+  assert.ok(app.includes('{ id: String(job.id), action: name }'));
+  assert.equal(/\/api\/audiobook\/action[^\n]*keep/.test(app), false, "audiobook actions must not send keep");
+  assert.equal(app.includes("askAudiobookCancelKeep") || app.includes("cancelKeepConfirm") || app.includes("cancelDeleteConfirm"),
+    false, "cancel must have a single confirmation without a keep option");
+  assert.ok(app.includes('t("audiobook.cancelConfirm"'));
+  const actionsStart = html.indexOf('class="studio-actions audiobook-actions"');
+  const actionsSlice = html.slice(actionsStart, html.indexOf("</div>", actionsStart));
+  const actionOrder = ['id="audiobookPauseBtn"', 'id="audiobookStopBtn"', 'id="audiobookCancelBtn"']
+    .map((needle) => actionsSlice.indexOf(needle));
+  assert.ok(actionOrder.every((pos) => pos >= 0) && actionOrder[1] > actionOrder[0] && actionOrder[1] < actionOrder[2],
+    "Stop button must sit between Pause and Cancel");
+  const stopButton = (actionsSlice.match(/<button[^>]*id="audiobookStopBtn"[^>]*>[\s\S]*?<\/button>/) || [""])[0];
+  assert.ok(stopButton.includes('data-i18n="audiobook.stop"'), "Stop button i18n key missing");
+  assert.equal(stopButton.replace(/<[^>]+>/g, "").trim(), "Stop", "Stop button must be labelled exactly Stop");
+  const stopHintTag = (html.match(/<p[^>]*id="audiobookStopHint"[^>]*>/) || [""])[0];
+  assert.ok(stopHintTag.includes('data-i18n="audiobook.stopHint"') && /\bhidden\b/.test(stopHintTag),
+    "Stop hint must be hidden initially and use its i18n key");
+  for (const key of ["audiobook.stop", "audiobook.stopHint", "audiobook.cancelConfirm",
+    "audiobook.state.stopping", "audiobook.state.stopped"]) {
+    assert.ok(app.includes(`"${key}":`), `missing i18n key ${key}`);
+  }
+  assert.ok(/if \(stopHint\) stopHint\.hidden = !actions\.stop;/.test(app),
+    "Stop hint must only be shown while Stop is available");
   assert.ok(app.includes('buildAudiobookStartPayload(job.id, chapters, draft.format, collected.params)'));
+  assert.ok(app.includes("job.selected_chapters") && app.includes('job.format === "m4b"') && app.includes('job.format === "wav_zip"'),
+    "locked audiobook jobs must use server selected_chapters and format");
   assert.ok(app.includes("emptyChapterIndices") && app.includes("defaultAudiobookSelection") && app.includes("normalizeAudiobookSelection"));
   assert.ok(app.includes("input.disabled = item.empty || !editable"));
   assert.ok(app.includes('t("audiobook.emptyChapter")'));

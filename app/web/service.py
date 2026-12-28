@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import stat
 import threading
 import time
 import uuid
@@ -30,7 +31,7 @@ from core.prepared_files import MAX_PREPARED_TEXT_CHARS, TEXT_TOO_LONG_MESSAGE, 
 from core.settings import Settings
 from core.tasks import TaskCallbacks, TaskController
 from core.thermal import INVALID_ENABLED_MESSAGE, ThermalMonitor, validate_temperature_limit
-from core.util import clamp, exception_type as _exception_type
+from core.util import clamp, exception_type as _exception_type, is_link_path
 from engines.base import Voice
 from engines.registry import create_engine
 from model_manager.manager import ModelManager
@@ -250,6 +251,7 @@ class AppService:
             thermal_enabled=lambda: bool(getattr(self.thermal, "enabled", True)),
             output_dir=self._audiobook_output_dir,
             register_output=self._register_audiobook_output,
+            discard_unregistered=self._discard_unregistered_audiobook_output,
         )
 
     # -- startup -----------------------------------------------------------------
@@ -346,6 +348,45 @@ class AppService:
             path, title=title, author=author, format=format, duration_seconds=duration_seconds,
         )
 
+    def _discard_unregistered_audiobook_output(self, path, identity) -> None:
+        try:
+            candidate = Path(path)
+            base = Path(self._audiobook_output_dir())
+            if (
+                candidate.parent != base
+                or is_link_path(base)
+                or is_link_path(candidate)
+                or candidate.parent.resolve() != base.resolve()
+                or not candidate.name.lower().endswith((".zip", ".m4b"))
+                or not isinstance(identity, list)
+                or len(identity) != 4
+                or any(isinstance(value, bool) or not isinstance(value, int) for value in identity)
+            ):
+                return
+            store = getattr(self, "audiobook_files", None)
+            if store is None:
+                return
+            try:
+                entries = store.list()
+            except Exception as exc:  # noqa: BLE001 - index read failure must not delete
+                logging.warning("Hörbuch-Dateiliste nicht lesbar (%s)", _exception_type(exc))
+                return
+            filename = candidate.name.casefold()
+            if any(str(entry.get("filename") or "").casefold() == filename for entry in entries):
+                return
+            info = os.lstat(candidate)
+        except (OSError, TypeError, ValueError):
+            return
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] != identity
+        ):
+            return
+        try:
+            candidate.unlink()
+        except OSError as exc:
+            logging.warning("Unregistrierte Hörbuchausgabe nicht löschbar (%s)", _exception_type(exc))
+
     def _thermal_checkpoint(self, cancelled=None, gpu_ids=()) -> None:
         self.thermal.checkpoint(gpu_ids=gpu_ids, cancelled=cancelled)
 
@@ -375,7 +416,7 @@ class AppService:
             logging.error("Hörbuch-Steuerung fehlgeschlagen (%s)", _exception_type(exc))
 
     def _audiobook_public(self, job: dict) -> dict:
-        return {
+        public = {
             "id": str(job.get("id", "")),
             "title": str(job.get("title", "")),
             "author": str(job.get("author", "")),
@@ -387,6 +428,13 @@ class AppService:
             "segments": int(job.get("segments", 0)),
             "error": _sanitize_shared_error(str(job.get("error") or "")),
         }
+        selected = job.get("selected_chapters")
+        if isinstance(selected, list):
+            public["selected_chapters"] = list(selected)
+        fmt = job.get("format")
+        if fmt in ("wav_zip", "m4b"):
+            public["format"] = fmt
+        return public
 
     def _cancel_prepare_timer_locked(self) -> None:
         timer = self._prepare_timer
@@ -1237,13 +1285,18 @@ class AppService:
         if not isinstance(action, str) or not action.strip():
             raise ApiError("Aktion fehlt.")
         action = action.strip().lower()
-        if action not in ("pause", "resume", "cancel", "retry"):
+        if action not in ("pause", "resume", "stop", "cancel", "retry"):
             raise ApiError("Unbekannte Aktion.")
         if "keep" in data and not isinstance(data.get("keep"), bool):
             raise ApiError("Ungültiger keep-Wert (true oder false erwartet).")
-        keep = bool(data.get("keep", False))
+        if action == "cancel" and data.get("keep") is True:
+            raise ApiError(
+                "Abbrechen löscht den Auftrag endgültig. Zum Anhalten mit späterem Fortsetzen "
+                "bitte die Aktion 'stop' verwenden.",
+                400,
+            )
         try:
-            public = self._audiobook_jobs.action(job_id, action, keep)
+            public = self._audiobook_jobs.action(job_id, action)
         except AudiobookJobError as exc:
             raise ApiError(str(exc), exc.status) from None
         self._kick_audiobooks()

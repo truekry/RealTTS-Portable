@@ -100,6 +100,8 @@ def _epub_bytes() -> bytes:
 
 
 class _FakeEngine:
+    hook = None
+
     def __init__(self, model: dict) -> None:
         self.model = model
         self.texts: list[str] = []
@@ -114,6 +116,9 @@ class _FakeEngine:
     def synthesize_stream(self, text: str, voice: Voice, cancel: threading.Event,
                           instruct: str = "", generation=None):
         self.texts.append(text)
+        hook = type(self).hook
+        if callable(hook):
+            hook(self, text, len(self.texts), cancel)
         if cancel.is_set():
             return
         yield AudioChunk(pcm=b"\x10\x00" * 2400, sample_rate=24000)
@@ -139,6 +144,7 @@ class _FakeThermal:
 
 class AudiobookHttpIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
+        _FakeEngine.hook = None
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
@@ -191,6 +197,30 @@ class AudiobookHttpIntegrationTests(unittest.TestCase):
             "POST", path, json.dumps(payload).encode("utf-8"),
             {"Content-Type": "application/json"},
         )
+
+    def _wait_job_state(self, job_id: str, states, timeout: float = 12.0) -> dict:
+        if isinstance(states, str):
+            states = {states}
+        deadline = time.monotonic() + timeout
+        job = None
+        while time.monotonic() < deadline:
+            job = next((item for item in self.service.snapshot()["audiobooks"]
+                        if item["id"] == job_id), None)
+            if job is not None and job["state"] in states:
+                return job
+            time.sleep(0.02)
+        self.fail(f"Zustand {states} nicht erreicht: {job}")
+
+    def _upload_epub(self, filename: str = "Die Reise.epub") -> dict:
+        status, _headers, body = self._request(
+            "POST", "/api/audiobook/import", _epub_bytes(),
+            {
+                "Content-Type": "application/epub+zip",
+                "X-Filename": urllib.parse.quote(filename),
+            },
+        )
+        self.assertEqual(status, 200, body)
+        return json.loads(body)
 
     def test_upload_start_export_and_files_download(self) -> None:
         status, _headers, body = self._request(
@@ -295,6 +325,77 @@ class AudiobookHttpIntegrationTests(unittest.TestCase):
                 time.sleep(0.02)
         self.assertEqual(job["state"], "done", job)
         self.assertTrue((self.root / "cache" / "audiobook_files" / "Die Reise.zip").is_file())
+
+    def test_http_stop_resume_job(self) -> None:
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        entered = threading.Event()
+
+        def hook(engine, text, call_index, cancel):
+            if call_index == 1:
+                entered.set()
+                gate.wait(10.0)
+
+        _FakeEngine.hook = hook
+        self.addCleanup(lambda: setattr(_FakeEngine, "hook", None))
+        imported = self._upload_epub()
+        status, _headers, body = self._json_post("/api/audiobook/start", {
+            "id": imported["id"], "chapters": [0, 1], "format": "zip",
+            "voice_id": "fake:de",
+        })
+        self.assertEqual(status, 200, body)
+        self._wait(entered.is_set, message="Synthese nicht erreicht")
+
+        status, _headers, body = self._json_post("/api/audiobook/action", {
+            "id": imported["id"], "action": "stop",
+        })
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["state"], "stopping")
+        gate.set()
+        stopped = self._wait_job_state(imported["id"], "stopped")
+        self.assertEqual(stopped["error"], "")
+        status, _headers, body = self._json_post("/api/audiobook/action", {
+            "id": imported["id"], "action": "resume",
+        })
+        self.assertEqual(status, 200, body)
+        self.assertIn(json.loads(body)["state"], ("queued", "generating", "exporting"))
+        done = self._wait_job_state(imported["id"], "done")
+        self.assertEqual(done["error"], "")
+        self.assertTrue((self.root / "cache" / "audiobook_files" / "Die Reise.zip").is_file())
+
+    def test_http_cancel_keep_protection_and_removal(self) -> None:
+        imported = self._upload_epub()
+        job_dir = self.root / "cache" / "audiobooks" / imported["id"]
+        self.assertTrue(job_dir.is_dir())
+        status, _headers, body = self._json_post("/api/audiobook/action", {
+            "id": imported["id"], "action": "cancel", "keep": True,
+        })
+        self.assertEqual(status, 400, body)
+        self.assertTrue(job_dir.is_dir())
+        status, _headers, body = self._json_post("/api/audiobook/action", {
+            "id": imported["id"], "action": "cancel", "keep": False,
+        })
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["state"], "cancelled")
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            present = any(item["id"] == imported["id"]
+                          for item in self.service.snapshot()["audiobooks"])
+            if not present:
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("Abgebrochener Auftrag nicht entfernt")
+        self.assertFalse(job_dir.exists())
+
+    def _wait(self, predicate, timeout: float = 10.0, message: str = "Bedingung nicht erfüllt"):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            value = predicate()
+            if value:
+                return value
+            time.sleep(0.01)
+        self.fail(message)
 
 
 if __name__ == "__main__":

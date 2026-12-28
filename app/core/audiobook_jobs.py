@@ -2,8 +2,9 @@
 
 The manager owns one worker at a time (default: no parallel GPU synthesis), reserves the
 engine through callbacks before a worker starts and persists progress atomically after each
-validated segment.  Validated segments are reused after pause or errors within the running
-app; per-job scratch folders are never restored and are discarded at startup or after done.
+validated segment.  Retained jobs are restored from JobStore.load_all() on startup without
+autostart; stopped and paused jobs keep validated segments for explicit resume.  Cancelled
+jobs delete their job folder and any own export that was not registered yet.
 """
 
 from __future__ import annotations
@@ -55,6 +56,10 @@ class AudiobookJobError(RuntimeError):
 
 
 class _JobCancelled(Exception):
+    pass
+
+
+class _JobStopped(Exception):
     pass
 
 
@@ -289,11 +294,13 @@ class _Runtime:
     def __init__(self, job_id: str) -> None:
         self.job_id = job_id
         self.cancel_event = threading.Event()
+        self.stop_event = threading.Event()
         self.pause_event = threading.Event()
         self.wake = threading.Event()
         self.thread: threading.Thread | None = None
-        self.keep_intermediates = True
+        self.cancel_record: dict | None = None
         self.shutdown_requested = False
+        self.final_progress: dict | None = None
         self.phase = "generating"
         self.gpu_ids: tuple[str, ...] = ()
 
@@ -302,7 +309,8 @@ class AudiobookJobManager:
     """Persistent queue and worker for audiobook jobs (one active worker at a time)."""
 
     def __init__(self, *, try_acquire_engine, release_engine, thermal_checkpoint=None,
-                 thermal_enabled=None, output_dir=None, register_output=None, root=None) -> None:
+                 thermal_enabled=None, output_dir=None, register_output=None,
+                 discard_unregistered=None, root=None) -> None:
         self._store = JobStore(root)
         self._try_acquire = try_acquire_engine
         self._release_engine = release_engine
@@ -310,22 +318,16 @@ class AudiobookJobManager:
         self._thermal_enabled = thermal_enabled
         self._output_dir = output_dir
         self._register_output = register_output
+        self._discard_unregistered = discard_unregistered
         self._lock = threading.RLock()
-        self._jobs: dict[str, dict] = {}
-        self._order: list[str] = []
+        records = self._store.load_all()
+        self._jobs: dict[str, dict] = {record["id"]: record for record in records}
+        self._order: list[str] = list(self._jobs)
         self._queue: list[str] = []
         self._runtimes: dict[str, _Runtime] = {}
         self._shutting_down = False
-        self._discard_existing()
 
     # -- loading / persistence -------------------------------------------------------
-    def _discard_existing(self) -> None:
-        # Job folders are scratch data only; finished outputs live in cache/audiobook_files.
-        try:
-            self._store.discard_all()
-        except Exception as exc:  # noqa: BLE001 - startup must not fail on locked leftovers
-            logging.warning("Alte Hörbuch-Auftragsordner nicht bereinigt (%s)", exception_type(exc))
-
     def _save_locked(self, record: dict) -> None:
         record["updated_at"] = now_iso()
         self._store.save(record)
@@ -333,7 +335,7 @@ class AudiobookJobManager:
     # -- public view -----------------------------------------------------------------
     def _public_record(self, record: dict) -> dict:
         progress = record.get("progress") if isinstance(record.get("progress"), Mapping) else {}
-        return {
+        public = {
             "id": record["id"],
             "title": record.get("title", ""),
             "author": record.get("author", ""),
@@ -345,6 +347,18 @@ class AudiobookJobManager:
             "segments": int(progress.get("segments", 0)),
             "error": str(record.get("error") or ""),
         }
+        settings = record.get("settings")
+        if isinstance(settings, Mapping):
+            chapters = settings.get("chapters")
+            if isinstance(chapters, (list, tuple)):
+                public["selected_chapters"] = [
+                    int(index) for index in chapters
+                    if isinstance(index, int) and not isinstance(index, bool)
+                ]
+            else:
+                public["selected_chapters"] = []
+            public["format"] = str(settings.get("format") or "")
+        return public
 
     def list_public(self) -> list[dict]:
         with self._lock:
@@ -480,9 +494,8 @@ class AudiobookJobManager:
                 self._queue.append(job_id)
             return self._public_record(record)
 
-    def action(self, job_id: str, action: str, keep: bool = False) -> dict:
+    def action(self, job_id: str, action: str) -> dict:
         job_id = str(job_id)
-        cleanup_now = False
         with self._lock:
             record = self._jobs.get(job_id)
             if record is None:
@@ -506,9 +519,11 @@ class AudiobookJobManager:
                 self._save_locked(record)
                 return self._public_record(record)
             if action == "resume":
-                if state != "paused":
-                    raise AudiobookJobError("Auftrag ist nicht pausiert.", 409)
+                if state not in ("paused", "stopped"):
+                    raise AudiobookJobError("Auftrag kann nicht fortgesetzt werden.", 409)
                 if runtime is not None:
+                    if state != "paused":
+                        raise AudiobookJobError("Auftrag wird noch beendet.", 409)
                     runtime.pause_event.clear()
                     runtime.wake.set()
                     resume_state = record.get("resume_state") or "generating"
@@ -523,47 +538,34 @@ class AudiobookJobManager:
                 record["pause_reason"] = ""
                 record["resume_state"] = ""
                 record["error"] = ""
+                record["delete_requested"] = False
                 if job_id not in self._queue:
                     self._queue.append(job_id)
                 self._save_locked(record)
                 return self._public_record(record)
-            if action == "cancel":
-                if state == "done":
-                    raise AudiobookJobError("Auftrag ist bereits abgeschlossen.", 409)
-                if state == "imported":
-                    record["state"] = "cancelled"
-                    record["pause_reason"] = ""
-                    record["resume_state"] = ""
-                    self._save_locked(record)
+            if action == "stop":
+                if state in ("stopping", "stopped"):
                     return self._public_record(record)
-                if state == "cancelled" and runtime is None:
-                    if not keep:
-                        cleanup_now = self._has_intermediates(record)
-                    if cleanup_now:
-                        self._cleanup_intermediates_locked(record)
-                        self._save_locked(record)
-                    return self._public_record(record)
-                record["state"] = "cancelled"
+                if state not in ("queued", "generating", "paused", "exporting"):
+                    raise AudiobookJobError("Auftrag kann nicht gestoppt werden.", 409)
                 record["pause_reason"] = ""
                 record["resume_state"] = ""
                 record["error"] = ""
                 if runtime is not None:
-                    runtime.keep_intermediates = bool(keep)
-                    runtime.cancel_event.set()
+                    record["state"] = "stopping"
+                    runtime.stop_event.set()
                     runtime.pause_event.clear()
                     runtime.wake.set()
-                    self._save_locked(record)
-                    return self._public_record(record)
-                if job_id in self._queue:
-                    self._queue.remove(job_id)
-                if not keep and self._has_intermediates(record):
-                    self._cleanup_intermediates_locked(record)
+                else:
+                    if job_id in self._queue:
+                        self._queue.remove(job_id)
+                    record["state"] = "stopped"
                 self._save_locked(record)
                 return self._public_record(record)
             if action == "retry":
                 if runtime is not None:
                     raise AudiobookJobError("Auftrag wird noch beendet.", 409)
-                if state not in ("error", "cancelled"):
+                if state != "error":
                     raise AudiobookJobError("Auftrag kann nicht wiederholt werden.", 409)
                 if not isinstance(record.get("settings"), Mapping):
                     raise AudiobookJobError("Auftrag wurde nicht gestartet.", 409)
@@ -571,40 +573,41 @@ class AudiobookJobManager:
                 record["error"] = ""
                 record["pause_reason"] = ""
                 record["resume_state"] = ""
+                record["delete_requested"] = False
                 record["retry_count"] = int(record.get("retry_count", 0)) + 1
                 if job_id not in self._queue:
                     self._queue.append(job_id)
                 self._save_locked(record)
                 return self._public_record(record)
-            raise AudiobookJobError("Unbekannte Aktion.", 400)
-
-    def _has_intermediates(self, record: dict) -> bool:
-        return bool(record.get("segments") or record.get("chapter_files"))
-
-    def _cleanup_intermediates_locked(self, record: dict) -> None:
-        job_dir = self._store.job_dir(record["id"])
-        for name in ("segments", "chapters"):
-            target = job_dir / name
-            if target.exists() or is_link_path(target):
-                try:
-                    if target.is_dir() and not is_link_path(target):
-                        shutil.rmtree(target)
-                    else:
-                        target.unlink()
-                except OSError as exc:
-                    logging.warning("Zwischendateien nicht entfernbar (%s)", exception_type(exc))
-        record["segments"] = {}
-        record["chapter_files"] = {}
-
-    def _remove_intermediates(self, job_id: str) -> None:
-        with self._lock:
-            record = self._jobs.get(job_id)
-            if record is not None and self._has_intermediates(record):
-                self._cleanup_intermediates_locked(record)
+            if action == "cancel":
+                if state == "done":
+                    raise AudiobookJobError("Auftrag ist bereits abgeschlossen.", 409)
+                record["state"] = "cancelled"
+                record["pause_reason"] = ""
+                record["resume_state"] = ""
+                record["error"] = ""
+                record["delete_requested"] = True
                 try:
                     self._save_locked(record)
                 except OSError as exc:
-                    logging.warning("Manifest nach Bereinigung nicht speicherbar (%s)", exception_type(exc))
+                    logging.warning(
+                        "Abbruchstatus nicht speicherbar (%s, %s)", job_id, exception_type(exc),
+                    )
+                public = self._public_record(record)
+                if job_id in self._queue:
+                    self._queue.remove(job_id)
+                self._jobs.pop(job_id, None)
+                if job_id in self._order:
+                    self._order.remove(job_id)
+                if runtime is not None:
+                    runtime.cancel_record = record
+                    runtime.cancel_event.set()
+                    runtime.pause_event.clear()
+                    runtime.wake.set()
+                    return public
+                self._cleanup_cancelled(record)
+                return public
+            raise AudiobookJobError("Unbekannte Aktion.", 400)
 
     # -- scheduling ------------------------------------------------------------------
     def kick(self) -> None:
@@ -687,54 +690,76 @@ class AudiobookJobManager:
             self._worker_body(runtime)
             outcome = "done"
         except _JobCancelled:
-            outcome = "cancelled"
+            outcome = "cancelled" if runtime.cancel_record is not None else "stopped"
+        except _JobStopped:
+            outcome = "stopped"
         except _JobFailed as exc:
-            if runtime.cancel_event.is_set():
+            if runtime.cancel_record is not None:
                 outcome = "cancelled"
+            elif runtime.stop_event.is_set() or runtime.shutdown_requested:
+                outcome = "stopped"
             else:
                 logging.error("Hörbuchauftrag fehlgeschlagen (%s)", job_id)
                 self._fail_job(job_id, _safe_error(exc))
         except Exception as exc:  # noqa: BLE001
-            if runtime.cancel_event.is_set():
+            if runtime.cancel_record is not None:
                 outcome = "cancelled"
+            elif runtime.stop_event.is_set() or runtime.shutdown_requested:
+                outcome = "stopped"
             else:
                 logging.error("Hörbuchauftrag fehlgeschlagen (%s, %s)", job_id, exception_type(exc))
                 self._fail_job(job_id, _safe_error(exc))
         finally:
-            cleanup = False
-            with self._lock:
-                record = self._jobs.get(job_id)
-                shutdown = runtime.shutdown_requested or self._shutting_down
-                if outcome == "cancelled":
-                    if shutdown:
-                        # No resume after restart: scratch folders are discarded on next start.
-                        if record is not None and record.get("state") not in (
-                                "done", "error", "cancelled", "imported"):
-                            record["state"] = "cancelled"
-                            record["pause_reason"] = ""
-                            record["resume_state"] = ""
-                    else:
-                        if record is not None:
-                            record["state"] = "cancelled"
-                            record["pause_reason"] = ""
-                            record["resume_state"] = ""
-                            try:
-                                self._save_locked(record)
-                            except OSError:
-                                pass
-                        cleanup = not runtime.keep_intermediates
-                elif outcome == "done":
-                    if record is not None and record.get("state") != "done":
-                        # Safety net; normal path stores done after registration.
-                        pass
-            if cleanup:
-                self._remove_intermediates(job_id)
-            with self._lock:
-                self._runtimes.pop(job_id, None)
+            # Release the engine outside the manager lock before publishing completion.
             try:
                 self._release_engine(job_id)
             except Exception as exc:  # noqa: BLE001
                 logging.warning("Engine-Reservierung nicht freigegeben (%s)", exception_type(exc))
+            with self._lock:
+                record = self._jobs.get(job_id)
+                if runtime.cancel_record is not None:
+                    self._cleanup_cancelled(runtime.cancel_record)
+                else:
+                    shutdown = runtime.shutdown_requested or self._shutting_down
+                    aborting = (
+                        runtime.cancel_event.is_set() or runtime.stop_event.is_set()
+                        or (record is not None
+                            and record.get("state") in ("stopping", "stopped", "cancelled"))
+                    )
+                    if (outcome == "done" and record is not None and not aborting
+                            and record.get("state") != "done"):
+                        record["state"] = "done"
+                        record["error"] = ""
+                        record["pause_reason"] = ""
+                        record["resume_state"] = ""
+                        record["delete_requested"] = False
+                        if runtime.final_progress is not None:
+                            record["progress"] = dict(runtime.final_progress)
+                        try:
+                            self._save_locked(record)
+                        except OSError as exc:
+                            logging.warning(
+                                "Fertigstatus nicht speicherbar (%s, %s)",
+                                job_id, exception_type(exc),
+                            )
+                        self._store.discard_terminal(record)
+                        record["segments"] = {}
+                        record["chapter_files"] = {}
+                    elif outcome in ("stopped", "cancelled", "done") or shutdown:
+                        if record is not None and record.get("state") not in (
+                                "done", "error", "cancelled", "imported"):
+                            record["state"] = "stopped"
+                            record["pause_reason"] = ""
+                            record["resume_state"] = ""
+                            record["delete_requested"] = False
+                            try:
+                                self._save_locked(record)
+                            except OSError as exc:
+                                logging.warning(
+                                    "Stoppzustand nicht speicherbar (%s, %s)",
+                                    job_id, exception_type(exc),
+                                )
+                self._runtimes.pop(job_id, None)
             self.kick()
 
     def _fail_job(self, job_id: str, message: str) -> None:
@@ -742,7 +767,7 @@ class AudiobookJobManager:
             record = self._jobs.get(job_id)
             if record is None:
                 return
-            if record.get("state") in ("cancelled", "done"):
+            if record.get("state") in ("cancelled", "done", "stopping"):
                 return
             record["state"] = "error"
             record["error"] = message[:MAX_ERROR_CHARS]
@@ -782,16 +807,25 @@ class AudiobookJobManager:
                     return True
             return False
 
+        def should_abort() -> bool:
+            return is_cancelled() or runtime.stop_event.is_set()
+
         while True:
             if is_cancelled():
                 raise _JobCancelled()
+            if runtime.stop_event.is_set():
+                raise _JobStopped()
             while runtime.pause_event.is_set():
                 if is_cancelled():
                     raise _JobCancelled()
+                if runtime.stop_event.is_set():
+                    raise _JobStopped()
                 runtime.wake.wait(0.1)
                 runtime.wake.clear()
             if is_cancelled():
                 raise _JobCancelled()
+            if runtime.stop_event.is_set():
+                raise _JobStopped()
             if runtime.pause_event.is_set():
                 continue
             use_thermal = self._thermal_checkpoint is not None and (
@@ -800,16 +834,19 @@ class AudiobookJobManager:
             if use_thermal:
                 with self._lock:
                     record = self._jobs.get(job_id)
-                    if record is not None and record.get("state") not in ("cancelled", "error", "done"):
+                    if record is not None and record.get("state") not in (
+                            "cancelled", "error", "done", "stopping", "stopped"):
                         record["state"] = "paused"
                         record["pause_reason"] = "thermal"
             thermal_error: BaseException | None = None
             try:
                 if use_thermal:
-                    self._thermal_checkpoint(is_cancelled, runtime.gpu_ids)
+                    self._thermal_checkpoint(should_abort, runtime.gpu_ids)
             except Exception as exc:  # noqa: BLE001
                 if is_cancelled():
                     raise _JobCancelled() from exc
+                if runtime.stop_event.is_set():
+                    raise _JobStopped() from exc
                 thermal_error = exc
             finally:
                 if use_thermal:
@@ -819,7 +856,8 @@ class AudiobookJobManager:
                                 and record.get("state") == "paused"
                                 and record.get("pause_reason") == "thermal"
                                 and not runtime.pause_event.is_set()
-                                and not runtime.cancel_event.is_set()):
+                                and not runtime.cancel_event.is_set()
+                                and not runtime.stop_event.is_set()):
                             record["state"] = phase
                             record["pause_reason"] = ""
             if thermal_error is not None:
@@ -828,6 +866,8 @@ class AudiobookJobManager:
                 ) from thermal_error
             if is_cancelled():
                 raise _JobCancelled()
+            if runtime.stop_event.is_set():
+                raise _JobStopped()
             if runtime.pause_event.is_set():
                 continue
             return
@@ -870,6 +910,15 @@ class AudiobookJobManager:
         with self._lock:
             record = self._jobs.get(job_id)
             if record is None:
+                return
+            current = record.get("state")
+            if current in ("stopping", "stopped", "cancelled") and state in ("generating", "exporting"):
+                return
+            if current == "paused" and state in ("generating", "exporting"):
+                if state == "exporting" and record.get("resume_state") != "exporting":
+                    record["resume_state"] = "exporting"
+                    if persist:
+                        self._save_locked(record)
                 return
             record["state"] = state
             if error is not None:
@@ -980,7 +1029,7 @@ class AudiobookJobManager:
                 "segment": int(completed_segments),
                 "segments": int(total_segments),
             }
-            if record.get("state") not in ("paused", "cancelled", "error"):
+            if record.get("state") not in ("paused", "stopping", "stopped", "cancelled", "error"):
                 record["state"] = "generating"
             record["error"] = ""
             try:
@@ -1050,20 +1099,73 @@ class AudiobookJobManager:
                 "Veröffentlichung in der Dateiliste fehlgeschlagen: " + _safe_error(exc)
             ) from exc
 
-    def _discard_job_dir(self, job_id: str) -> None:
-        """Best-effort scratch cleanup after done; failures never undo the finished export."""
+    def _resolve_output_dir(self) -> Path:
+        output_dir_cb = self._output_dir
+        return Path(output_dir_cb() if callable(output_dir_cb) else output_dir_cb)
+
+    @staticmethod
+    def _stat_identity(path: Path) -> list[int] | None:
         try:
-            self._store.discard(job_id)
-        except Exception as exc:  # noqa: BLE001
-            logging.warning(
-                "Hörbuch-Auftragsordner nicht entfernbar (%s, %s)",
-                job_id, exception_type(exc),
-            )
-        with self._lock:
-            record = self._jobs.get(job_id)
-            if record is not None:
-                record["segments"] = {}
-                record["chapter_files"] = {}
+            info = path.stat()
+        except OSError:
+            return None
+        return [int(info.st_dev), int(info.st_ino), int(info.st_size), int(info.st_mtime_ns)]
+
+    @staticmethod
+    def _valid_file_identity(identity) -> bool:
+        return (
+            isinstance(identity, list) and len(identity) == 4
+            and all(isinstance(value, int) and not isinstance(value, bool) for value in identity)
+        )
+
+    def _cleanup_cancelled(self, record: dict) -> None:
+        """Remove a cancelled job folder and its own unregistered export (if any)."""
+        job_id = str(record.get("id") or "")
+        output = record.get("output")
+        if (self._discard_unregistered is not None and isinstance(output, Mapping)
+                and not output.get("registered")):
+            identity = output.get("file_identity")
+            name = output.get("filename")
+            if self._valid_file_identity(identity) and isinstance(name, str) and name:
+                try:
+                    output_dir = self._resolve_output_dir()
+                except Exception as exc:  # noqa: BLE001 - cleanup must not break cancel
+                    logging.warning(
+                        "Ausgabeverzeichnis für Abbruch nicht ermittelbar (%s, %s)",
+                        job_id, exception_type(exc),
+                    )
+                else:
+                    candidate = self._output_candidate(output_dir, name)
+                    if candidate is not None and self._stat_identity(candidate) == identity:
+                        try:
+                            self._discard_unregistered(candidate, list(identity))
+                        except Exception as exc:  # noqa: BLE001 - never alter exports further
+                            logging.warning(
+                                "Unregistrierte Exportdatei nicht entfernbar (%s, %s)",
+                                job_id, exception_type(exc),
+                            )
+        self._store.discard_terminal(record)
+
+    def _output_candidate(self, output_dir: Path, name: str) -> Path | None:
+        """Return a plain existing file inside output_dir, never a linked or traversing path."""
+        if not isinstance(name, str) or not name or name in (".", ".."):
+            return None
+        if "/" in name or "\\" in name:
+            return None
+        pure = Path(name)
+        if pure.is_absolute() or pure.name != name:
+            return None
+        candidate = output_dir / name
+        try:
+            if is_link_path(output_dir) or not output_dir.is_dir():
+                return None
+            if is_link_path(candidate) or not candidate.is_file():
+                return None
+            if candidate.resolve().parent != output_dir.resolve():
+                return None
+        except OSError:
+            return None
+        return candidate
 
     def _worker_body(self, runtime: _Runtime) -> None:
         job_id = runtime.job_id
@@ -1217,6 +1319,8 @@ class AudiobookJobManager:
                 for plan in plans:
                     if runtime.cancel_event.is_set():
                         raise _JobCancelled()
+                    if runtime.stop_event.is_set():
+                        raise _JobStopped()
                     ready_count = sum(1 for item in plan["segments"] if item["ready"])
                     self._update_progress(job_id, {
                         "chapter": plan["chapter"], "segment": ready_count,
@@ -1227,12 +1331,16 @@ class AudiobookJobManager:
                             continue
                         if runtime.cancel_event.is_set():
                             raise _JobCancelled()
+                        if runtime.stop_event.is_set():
+                            raise _JobStopped()
                         self._checkpoint(runtime, "generating")
                         seg_path = self._job_file(job_dir, segment["file"])
                         last_error: BaseException | None = None
                         for attempt in range(MAX_SEGMENT_ATTEMPTS):
                             if runtime.cancel_event.is_set():
                                 raise _JobCancelled()
+                            if runtime.stop_event.is_set():
+                                raise _JobStopped()
                             try:
                                 stats = self._synthesize_segment(
                                     runtime, adapter, voice, segment["spoken"], instruct,
@@ -1260,6 +1368,10 @@ class AudiobookJobManager:
                             job_id, plan["chapter"], segment["index"], segment["key"],
                             segment["file"], stats, len(plan["segments"]), completed,
                         )
+                        if runtime.cancel_event.is_set():
+                            raise _JobCancelled()
+                        if runtime.stop_event.is_set():
+                            raise _JobStopped()
             finally:
                 if adapter is not None:
                     try:
@@ -1271,6 +1383,8 @@ class AudiobookJobManager:
         self._checkpoint(runtime, "exporting")
         if runtime.cancel_event.is_set():
             raise _JobCancelled()
+        if runtime.stop_event.is_set():
+            raise _JobStopped()
         self._set_state(job_id, "exporting")
         runtime.phase = "exporting"
         chapters_dir = job_dir / "chapters"
@@ -1286,6 +1400,8 @@ class AudiobookJobManager:
             self._checkpoint(runtime, "exporting")
             if runtime.cancel_event.is_set():
                 raise _JobCancelled()
+            if runtime.stop_event.is_set():
+                raise _JobStopped()
             relative = f"chapters/{plan['chapter']:03d}.wav"
             out_path = self._job_file(job_dir, relative)
             stats = self._assemble_chapter(job_dir, plan, pauses, out_path)
@@ -1301,9 +1417,8 @@ class AudiobookJobManager:
                 self._save_locked(record)
             except OSError as exc:
                 raise _JobFailed("Auftragsdauer konnte nicht gespeichert werden.") from exc
-        output_dir_cb = self._output_dir
         try:
-            output_dir = Path(output_dir_cb() if callable(output_dir_cb) else output_dir_cb)
+            output_dir = self._resolve_output_dir()
         except Exception as exc:  # noqa: BLE001
             raise _JobFailed("Ausgabeverzeichnis konnte nicht ermittelt werden.") from exc
         with self._lock:
@@ -1315,9 +1430,10 @@ class AudiobookJobManager:
         published: Path | None = None
         if isinstance(output_info, Mapping):
             stored_name = str(output_info.get("filename") or "")
-            candidate = (output_dir / stored_name) if stored_name else None
-            if (candidate is not None and output_info.get("format") == fmt
-                    and candidate.is_file() and not is_link_path(candidate)):
+            candidate = None
+            if output_info.get("format") == fmt:
+                candidate = self._output_candidate(output_dir, stored_name)
+            if candidate is not None:
                 if output_info.get("exported"):
                     published = candidate
                 elif (not output_info.get("preexisting")
@@ -1364,6 +1480,8 @@ class AudiobookJobManager:
                 self._checkpoint(runtime, "exporting", cancelled)
                 if runtime.cancel_event.is_set():
                     raise _JobCancelled()
+                if runtime.stop_event.is_set():
+                    raise _JobStopped()
 
             try:
                 export_module = _module("core.audiobook_export")
@@ -1373,11 +1491,13 @@ class AudiobookJobManager:
                 result = export_book(
                     title, author, pairs, fmt, output_dir, export_checkpoint,
                 )
-            except _JobCancelled:
+            except (_JobCancelled, _JobStopped):
                 raise
             except Exception as exc:  # noqa: BLE001
                 if runtime.cancel_event.is_set():
                     raise _JobCancelled() from exc
+                if runtime.stop_event.is_set():
+                    raise _JobStopped() from exc
                 raise _JobFailed("Export fehlgeschlagen: " + _safe_error(exc)) from exc
             if result is None:
                 raise _JobFailed("Export lieferte keine Datei.")
@@ -1392,52 +1512,86 @@ class AudiobookJobManager:
                     raise _JobFailed("Exportdatei liegt außerhalb des Ausgabeverzeichnisses.")
             except OSError as exc:
                 raise _JobFailed("Exportdatei konnte nicht geprüft werden.") from exc
+            identity = self._stat_identity(published)
+            if identity is None:
+                raise _JobFailed("Exportdatei konnte nicht geprüft werden.")
             with self._lock:
                 rec = self._jobs.get(job_id)
                 if rec is None:
-                    raise _JobFailed("Auftrag nicht gefunden.")
-                info = rec.get("output") if isinstance(rec.get("output"), dict) else dict(intent)
-                info.update({
-                    "filename": published.name,
-                    "format": fmt,
-                    "duration_seconds": duration_seconds,
-                    "exported": True,
-                    "registered": False,
-                })
-                rec["output"] = info
-                try:
-                    self._save_locked(rec)
-                except OSError as exc:
-                    raise _JobFailed("Exportstatus konnte nicht gespeichert werden.") from exc
+                    if runtime.cancel_record is None:
+                        raise _JobFailed("Auftrag nicht gefunden.")
+                    target = runtime.cancel_record
+                    info = (target.get("output") if isinstance(target.get("output"), dict)
+                            else dict(intent))
+                    info.update({
+                        "filename": published.name,
+                        "format": fmt,
+                        "duration_seconds": duration_seconds,
+                        "exported": True,
+                        "registered": False,
+                        "file_identity": identity,
+                    })
+                    target["output"] = info
+                else:
+                    info = (rec.get("output") if isinstance(rec.get("output"), dict)
+                            else dict(intent))
+                    info.update({
+                        "filename": published.name,
+                        "format": fmt,
+                        "duration_seconds": duration_seconds,
+                        "exported": True,
+                        "registered": False,
+                        "file_identity": identity,
+                    })
+                    rec["output"] = info
+                    try:
+                        self._save_locked(rec)
+                    except OSError as exc:
+                        raise _JobFailed("Exportstatus konnte nicht gespeichert werden.") from exc
         with self._lock:
             rec = self._jobs.get(job_id)
-            output_info = rec.get("output") if rec is not None and isinstance(rec.get("output"), Mapping) else {}
-            already_registered = bool(output_info.get("registered"))
-            duration_seconds = float(rec.get("duration_seconds", 0.0) or 0.0) if rec is not None else 0.0
+            if rec is not None:
+                output_info = rec.get("output") if isinstance(rec.get("output"), Mapping) else {}
+                already_registered = bool(output_info.get("registered"))
+                duration_seconds = float(rec.get("duration_seconds", 0.0) or 0.0)
+            else:
+                cancel_output = (runtime.cancel_record.get("output")
+                                 if runtime.cancel_record is not None else None)
+                output_info = cancel_output if isinstance(cancel_output, Mapping) else {}
+                already_registered = bool(output_info.get("registered"))
+                duration_seconds = float(output_info.get("duration_seconds", 0.0) or 0.0)
         if not already_registered:
             self._checkpoint(runtime, "exporting")
             if runtime.cancel_event.is_set():
                 raise _JobCancelled()
+            if runtime.stop_event.is_set():
+                raise _JobStopped()
             self._register_published(published, record_snapshot, fmt, duration_seconds)
             with self._lock:
                 rec = self._jobs.get(job_id)
                 if rec is not None and isinstance(rec.get("output"), dict):
                     rec["output"]["registered"] = True
-        # Scratch data is not needed after done; drop it before releasing done visibility.
-        with self._lock:
-            rec = self._jobs.get(job_id)
-            if rec is not None:
-                rec["state"] = "done"
-                rec["error"] = ""
-                rec["pause_reason"] = ""
-                rec["resume_state"] = ""
-                last = plans[-1]
-                rec["progress"] = {
-                    "chapter": int(last["chapter"]),
-                    "segment": len(last["segments"]),
-                    "segments": len(last["segments"]),
-                }
-            self._discard_job_dir(job_id)
+                    try:
+                        self._save_locked(rec)
+                    except OSError as exc:
+                        logging.warning(
+                            "Registrierstatus nicht speicherbar (%s, %s)",
+                            job_id, exception_type(exc),
+                        )
+                elif runtime.cancel_record is not None:
+                    cancel_output = runtime.cancel_record.get("output")
+                    if isinstance(cancel_output, dict):
+                        cancel_output["registered"] = True
+        if runtime.cancel_event.is_set():
+            raise _JobCancelled()
+        if runtime.stop_event.is_set():
+            raise _JobStopped()
+        last = plans[-1]
+        runtime.final_progress = {
+            "chapter": int(last["chapter"]),
+            "segment": len(last["segments"]),
+            "segments": len(last["segments"]),
+        }
 
 
 def _sha256_file(path: Path) -> str:

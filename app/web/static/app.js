@@ -1,4 +1,4 @@
-/* RealTTS Portable 1.5 - browser frontend: client-side Web Audio playback, light/dark themes */
+/* RealTTS Portable 1.5.1 - browser frontend: client-side Web Audio playback, light/dark themes */
 (() => {
   "use strict";
 
@@ -367,10 +367,11 @@
       "audiobook.start": "Start",
       "audiobook.pause": "Pause",
       "audiobook.resume": "Resume",
+      "audiobook.stop": "Stop",
       "audiobook.retry": "Retry",
       "audiobook.cancel": "Cancel",
-      "audiobook.cancelKeepConfirm": "Cancel this audiobook job and keep the intermediate data for later resume?",
-      "audiobook.cancelDeleteConfirm": "Discard the intermediate data and cancel the job?",
+      "audiobook.stopHint": "Stop finishes the current chunk first. The job can be resumed even after a restart.",
+      "audiobook.cancelConfirm": "Cancel audiobook job “{title}” and permanently delete all associated intermediate data?",
       "audiobook.state.imported": "Imported",
       "audiobook.state.queued": "Queued",
       "audiobook.state.generating": "Generating",
@@ -379,6 +380,8 @@
       "audiobook.state.pausedThermal": "Paused – temperature",
       "audiobook.state.pausedSensor": "Paused – sensor error",
       "audiobook.state.exporting": "Exporting",
+      "audiobook.state.stopping": "Stopping",
+      "audiobook.state.stopped": "Stopped",
       "audiobook.state.error": "Error",
       "audiobook.state.cancelled": "Cancelled",
       "audiobook.state.done": "Done",
@@ -780,10 +783,11 @@
       "audiobook.start": "Start",
       "audiobook.pause": "Pause",
       "audiobook.resume": "Fortsetzen",
+      "audiobook.stop": "Stop",
       "audiobook.retry": "Wiederholen",
       "audiobook.cancel": "Abbrechen",
-      "audiobook.cancelKeepConfirm": "Hörbuch-Auftrag abbrechen und Zwischendaten für eine spätere Wiederaufnahme behalten?",
-      "audiobook.cancelDeleteConfirm": "Zwischendaten löschen und den Auftrag abbrechen?",
+      "audiobook.stopHint": "Stop speichert den aktuellen Chunk noch vollständig. Der Auftrag kann auch nach einem Neustart fortgesetzt werden.",
+      "audiobook.cancelConfirm": "Hörbuchauftrag „{title}“ abbrechen und alle zugehörigen Zwischendaten dauerhaft löschen?",
       "audiobook.state.imported": "Importiert",
       "audiobook.state.queued": "Warteschlange",
       "audiobook.state.generating": "Generiert",
@@ -792,6 +796,8 @@
       "audiobook.state.pausedThermal": "Pausiert – Temperatur",
       "audiobook.state.pausedSensor": "Pausiert – Sensorfehler",
       "audiobook.state.exporting": "Exportiert",
+      "audiobook.state.stopping": "Wird gestoppt",
+      "audiobook.state.stopped": "Gestoppt",
       "audiobook.state.error": "Fehler",
       "audiobook.state.cancelled": "Abgebrochen",
       "audiobook.state.done": "Fertig",
@@ -3847,6 +3853,8 @@
       queued: [t("audiobook.state.queued"), "warn", "loading"],
       generating: [t("audiobook.state.generating"), "active", "playing"],
       exporting: [t("audiobook.state.exporting"), "warn", "loading"],
+      stopping: [t("audiobook.state.stopping"), "warn", "loading"],
+      stopped: [t("audiobook.state.stopped"), "feature", "idle"],
       error: [t("audiobook.state.error"), "danger", "error"],
       cancelled: [t("audiobook.state.cancelled"), "feature", "idle"],
       done: [t("audiobook.state.done"), "installed", "done"],
@@ -3869,6 +3877,14 @@
     } else {
       draft.selected = normalizeAudiobookSelection(job, draft.selected);
       if (draft.format !== "zip" && draft.format !== "m4b") draft.format = "zip";
+    }
+    // Started jobs keep the server-side selection and format after a browser restart.
+    if (audiobookState(job) !== "imported") {
+      const selected = Array.isArray(job.selected_chapters)
+        ? normalizeAudiobookSelection(job, job.selected_chapters) : draft.selected;
+      const format = job.format === "m4b" ? "m4b"
+        : (job.format === "wav_zip" || job.format === "zip") ? "zip" : draft.format;
+      return { selected, format };
     }
     return draft;
   }
@@ -4049,27 +4065,24 @@
       renderAudiobook(ui.snapshot);
     }
   }
-  function askAudiobookCancelKeep() {
-    if (window.confirm(t("audiobook.cancelKeepConfirm"))) return true;
-    if (window.confirm(t("audiobook.cancelDeleteConfirm"))) return false;
-    return null;
-  }
   async function onAudiobookAction(name) {
     const job = selectedAudiobook();
     if (!job || ui.audiobookBusy) return;
     const actions = audiobookActions(job);
-    const allowed = { pause: actions.pause, resume: actions.resume, cancel: actions.cancel, retry: actions.retry }[name];
+    const allowed = {
+      pause: actions.pause, stop: actions.stop, resume: actions.resume,
+      cancel: actions.cancel, retry: actions.retry,
+    }[name];
     if (!allowed) return;
-    let keep = true;
     if (name === "cancel") {
-      const decision = askAudiobookCancelKeep();
-      if (decision === null) return;
-      keep = decision;
+      const rawTitle = String(job.title || "").trim();
+      const shortTitle = rawTitle.length > 60 ? `${rawTitle.slice(0, 57)}…` : rawTitle;
+      if (!window.confirm(t("audiobook.cancelConfirm", { title: shortTitle || t("audiobook.untitled") }))) return;
     }
     ui.audiobookBusy = true;
     renderAudiobook(ui.snapshot);
     try {
-      await action("/api/audiobook/action", { id: String(job.id), action: name, keep });
+      await action("/api/audiobook/action", { id: String(job.id), action: name });
     } finally {
       ui.audiobookBusy = false;
       renderAudiobook(ui.snapshot);
@@ -4337,6 +4350,8 @@
     const busy = ui.audiobookBusy || ui.audiobookImporting;
     const startBtn = $("audiobookStartBtn");
     const pauseBtn = $("audiobookPauseBtn");
+    const stopBtn = $("audiobookStopBtn");
+    const stopHint = $("audiobookStopHint");
     const resumeBtn = $("audiobookResumeBtn");
     const retryBtn = $("audiobookRetryBtn");
     const cancelBtn = $("audiobookCancelBtn");
@@ -4344,6 +4359,9 @@
     startBtn.disabled = !actions.start || busy;
     pauseBtn.hidden = !actions.pause;
     pauseBtn.disabled = !actions.pause || busy;
+    stopBtn.hidden = !actions.stop;
+    stopBtn.disabled = !actions.stop || busy;
+    if (stopHint) stopHint.hidden = !actions.stop;
     resumeBtn.hidden = !actions.resume;
     resumeBtn.disabled = !actions.resume || busy;
     retryBtn.hidden = !actions.retry;
@@ -4712,6 +4730,7 @@
   });
   $("audiobookStartBtn").addEventListener("click", onAudiobookStart);
   $("audiobookPauseBtn").addEventListener("click", () => onAudiobookAction("pause"));
+  $("audiobookStopBtn").addEventListener("click", () => onAudiobookAction("stop"));
   $("audiobookResumeBtn").addEventListener("click", () => onAudiobookAction("resume"));
   $("audiobookRetryBtn").addEventListener("click", () => onAudiobookAction("retry"));
   $("audiobookCancelBtn").addEventListener("click", () => onAudiobookAction("cancel"));
